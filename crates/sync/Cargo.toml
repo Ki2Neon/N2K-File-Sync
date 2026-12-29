@@ -6,7 +6,9 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-blake3 = "1.8"
+blake3 = { version = "1.8", features = ["rayon"] }
+rayon = "1.12"
+rusqlite = { version = "0.37", features = ["bundled"] }
 cap-std = "4.0"
 cap-fs-ext = "4.0"
 ignore = "0.4.35"

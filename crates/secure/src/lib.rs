@@ -80,6 +80,12 @@ enum State {
 }
 
 impl<S: Read + Write> Session<S> {
+    /// Batch bulk USB transfers after authentication. The caller must still
+    /// flush at every turn boundary and finish the session on success.
+    pub fn enable_usb_batching(&mut self) {
+        self.channel.enable_usb_batching();
+    }
+
     fn check_access(&self) -> io::Result<()> {
         if self.state == State::Rejected {
             return Err(io::ErrorKind::PermissionDenied.into());

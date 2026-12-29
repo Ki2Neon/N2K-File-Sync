@@ -26,6 +26,9 @@ pub use host::{DeviceInfo, devices, open, open_auto};
 // read. Both peers always receive an entire USB transfer, even if rustls
 // currently wants just a few bytes of the next record.
 const BUFFER_SIZE: usize = 16 * 1024;
+// PC -> Android, fast sync v1. This is still a short USB transfer. Only
+// use its full length if the current TLS write has at least one more byte.
+const CONTINUATION: usize = BUFFER_SIZE - 1;
 const POLL: Duration = Duration::from_millis(100);
 const IDLE: Duration = Duration::from_secs(180);
 
@@ -80,10 +83,14 @@ impl<'a> Packet<'a> {
                 break;
             }
         }
-        Self {
-            parts,
-            len: transfer_len(available),
-        }
+        // Split an exact final 16,383-byte tail as 16,382 + 1. Legacy
+        // peers see the same ciphertext and do not rely on packet sizes.
+        let len = if available == CONTINUATION {
+            CONTINUATION - 1
+        } else {
+            transfer_len(available)
+        };
+        Self { parts, len }
     }
 
     fn copy_to(&self, mut append: impl FnMut(&[u8])) {
@@ -101,6 +108,10 @@ impl<'a> Packet<'a> {
 
 trait Transport: Send {
     fn receive(&mut self, cancel: &AtomicBool, since: Option<Instant>) -> io::Result<&[u8]>;
+    #[cfg(any(target_os = "android", test))]
+    fn prefetch(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn send(&mut self, data: &Packet<'_>, cancel: &AtomicBool) -> io::Result<()>;
     fn drain(&mut self, cancel: &AtomicBool) -> io::Result<()>;
 }
@@ -123,6 +134,8 @@ pub struct UsbStream {
     pos: usize,
     failed: bool,
     read_state: ReadState,
+    #[cfg(any(target_os = "android", test))]
+    read_ahead: Option<Arc<AtomicBool>>,
 }
 
 impl UsbStream {
@@ -134,7 +147,17 @@ impl UsbStream {
             pos: 0,
             failed: false,
             read_state: ReadState::Initial,
+            #[cfg(any(target_os = "android", test))]
+            read_ahead: None,
         }
+    }
+
+    /// On the accessory side only. Set the signal after both authenticated
+    /// peers negotiate fast sync v1 and use complete TLS writes. An earlier
+    /// PC may end a turn at any length, so never speculate during pairing.
+    #[cfg(any(target_os = "android", test))]
+    pub fn read_ahead_when(&mut self, enabled: Arc<AtomicBool>) {
+        self.read_ahead = Some(enabled);
     }
 
     /// Allow an idle, attached peer to initiate a session at any time.
@@ -180,6 +203,15 @@ impl Read for UsbStream {
         self.remaining.clear();
         self.remaining.extend_from_slice(&packet[n..]);
         self.pos = 0;
+        #[cfg(any(target_os = "android", test))]
+        if packet.len() == CONTINUATION
+            && self
+                .read_ahead
+                .as_ref()
+                .is_some_and(|v| v.load(Ordering::Acquire))
+        {
+            self.io.prefetch().inspect_err(|_| self.failed = true)?;
+        }
         Ok(n)
     }
 }

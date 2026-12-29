@@ -39,6 +39,7 @@ enum Modal {
     Remove(String, Option<String>),
     Name,
     Clear,
+    RestoreHistory,
     Entry(Box<Entry>),
     Pair,
     #[cfg(target_os = "android")]

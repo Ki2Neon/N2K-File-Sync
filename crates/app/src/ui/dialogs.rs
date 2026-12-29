@@ -23,6 +23,7 @@ pub(super) fn Overlay() -> Element {
                     Modal::Name => rsx!{ Name {} },
                     Modal::Remove(id,peer)=>rsx!{ Remove {id,peer} },
                     Modal::Clear=>rsx!{ Clear {} },
+                    Modal::RestoreHistory=>rsx!{ RestoreHistory {} },
                     Modal::Entry(item)=>rsx!{ Details { item:*item } },
                     #[cfg(target_os="android")]
                     Modal::Browse=>rsx!{ picker::Picker {} },
@@ -160,6 +161,41 @@ fn Name() -> Element {
         },
             input { autofocus:true, aria_label:"端末名", value:"{name}", maxlength:32, placeholder:"端末名", oninput:move |e| name.set(e.value()) }
             div { class:"actions end", button { class:"primary", r#type:"submit", disabled:name.read().trim().is_empty(), "保存" } }
+        }
+    }
+}
+
+#[component]
+fn RestoreHistory() -> Element {
+    let mut ui = use_context::<Ui>();
+    let resident = ui.prefs.read().resident;
+    let busy = *ui.busy.read();
+    rsx! {
+        h2 { id:"dialog-title", "共通履歴を旧形式に変換" }
+        p { class:"message", "ファイルの競合判定に使う記録を、旧版で読める形式に戻す。同期ファイルと画面に表示する履歴はそのまま残る。" }
+        if resident {
+            p { class:"notice warn", "設定で「バックグラウンドで自動同期」をオフにしてから実行する。" }
+        } else {
+            p { class:"message", "変換後は同期せずにアプリを終了する。新版で同期すると再び新形式に移行する。" }
+        }
+        div { class:"actions end",
+            button { class:"outline", disabled:busy, onclick:move |_| ui.back(), "キャンセル" }
+            button { class:"primary", disabled:resident || busy, onclick:move |_| {
+                ui.busy.set(true);
+                spawn_forever(async move {
+                    let result = tokio::task::spawn_blocking(move || ui.engine.restore_legacy_history()).await;
+                    ui.busy.set(false);
+                    match result {
+                        Ok(Ok(count)) => {
+                            ui.modal.set(Modal::None);
+                            ui.notify(if count == 0 { "変換が必要な共通履歴はない".into() }
+                                else {format!("共通履歴を{count}件変換した。同期せずにアプリを終了する")});
+                        }
+                        Ok(Err(e))=>ui.error(e),
+                        Err(e)=>ui.error(e),
+                    }
+                });
+            }, if busy { "変換中" } else { "変換する" } }
         }
     }
 }

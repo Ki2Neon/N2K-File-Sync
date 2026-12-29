@@ -625,13 +625,17 @@ fn upgrading_a_legacy_link_preserves_the_baseline_and_counts_empty_syncs() -> Re
         .filter_map(|f| f.ok().map(|e| e.path()))
         .find(|p| p.extension().is_some_and(|ext| ext == "bin"))
         .unwrap();
+    assert!(fs::read(&history)?.starts_with(b"SQLite format 3\0"));
+    assert_eq!(n2k_sync::restore_legacy_history(&pair.host.state_dir)?, 1);
     assert!(fs::read(&history)?.starts_with(b"N2KBASE1"));
     pair.policy(DEFAULT, false);
     fs::write(pair.guest.root.join("memo"), "update")?;
     assert_eq!(pair.good()?.0.conflicts, 0);
     assert_eq!(fs::read(path)?, b"update");
+    assert_eq!(n2k_sync::restore_legacy_history(&pair.host.state_dir)?, 1);
     assert!(fs::read(&history)?.starts_with(b"N2KBASE2"));
     pair.good()?;
+    assert_eq!(n2k_sync::restore_legacy_history(&pair.host.state_dir)?, 1);
     assert_eq!(
         u64::from_le_bytes(fs::read(&history)?[8..16].try_into()?),
         2

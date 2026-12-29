@@ -43,6 +43,29 @@ fn run(pair: &Pair, host: &Delta, guest: &Delta) -> Result<ResultPair> {
 }
 
 #[test]
+fn sparse_history_corruption_stops_both_peers_before_publication() -> Result<()> {
+    let pair = Pair::new()?;
+    let left = pair.host.root.join("memo");
+    let right = pair.guest.root.join("memo");
+    fs::write(&left, "original")?;
+    let empty = hints(&[]);
+    run(&pair, &empty, &empty)?;
+    let path = fs::read_dir(pair.host.state_dir.join("sync"))?
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .find(|p| p.extension().is_some_and(|x| x == "bin"))
+        .unwrap();
+    let changed =
+        rusqlite::Connection::open(path)?.execute("UPDATE files SET hash=zeroblob(32)", [])?;
+    assert_eq!(changed, 1);
+    fs::write(&right, "update")?;
+    let error = run(&pair, &empty, &hints(&["memo"])).unwrap_err();
+    assert!(format!("{error:#}").contains("同期履歴の整合性エラー"));
+    assert_eq!(fs::read(left)?, b"original");
+    assert_eq!(fs::read(right)?, b"update");
+    Ok(())
+}
+
+#[test]
 fn direct_delta_uses_fresh_phone_baseline_and_keeps_unscanned_direct_siblings() -> Result<()> {
     let (a, b, direct) = super::policy::linked_pcs()?;
     let empty = hints(&[]);

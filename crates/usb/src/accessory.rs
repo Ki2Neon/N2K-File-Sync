@@ -145,15 +145,29 @@ fn run(
 }
 
 impl Transport for Accessory {
+    fn prefetch(&mut self) -> io::Result<()> {
+        // UsbStream has already copied the packet and any unread tail.
+        // None means this single buffer is now owned by the fd worker.
+        let buffer = self.last.take().ok_or_else(disconnected)?;
+        self.submit(Request::Read(buffer))
+    }
+
     fn receive(&mut self, cancel: &AtomicBool, since: Option<Instant>) -> io::Result<&[u8]> {
         debug_assert_eq!(self.spare.len(), QUEUE_DEPTH);
-        let buffer = self.last.take().ok_or_else(disconnected)?;
-        self.submit(Request::Read(buffer))?;
+        if self.last.is_some() {
+            self.prefetch()?;
+        }
         let (data, n) = self.wait(cancel, since)?;
         Ok(&self.last.insert(data)[..n])
     }
 
     fn send(&mut self, data: &Packet<'_>, cancel: &AtomicBool) -> io::Result<()> {
+        if self.last.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "USB 受信が完了する前に送信へ切り替わった",
+            ));
+        }
         let mut buffer = match self.spare.pop() {
             Some(buffer) => buffer,
             None => self.wait(cancel, Some(Instant::now()))?.0,

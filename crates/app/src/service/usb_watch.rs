@@ -90,6 +90,7 @@ impl Engine {
                 Hello::UsbDone => return Ok(None),
                 resume @ Hello::Resume { .. } => return Ok(Some(resume)),
                 Hello::Pair { .. } => bail!("USB 変更照会中は機器を追加できない"),
+                Hello::Lane { .. } => bail!("USB では追加接続できない"),
             }
         }
         bail!("USB 変更照会の回数が上限を超えた")
@@ -329,7 +330,8 @@ mod phone {
             }
             let engine = self.clone();
             thread::spawn(move || {
-                let result = platform::open_usb(control.stop.clone())
+                let result = control
+                    .open_usb()
                     .and_then(|s| engine.watch_phone(s, &control));
                 let mut data = engine.inner();
                 let watch = &mut data.schedule.usb_watch;

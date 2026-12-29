@@ -277,6 +277,7 @@ pub fn write_manifest(
     w: &mut dyn Write,
     manifest: &Manifest,
     preapproved: bool,
+    header_only: bool,
     cancel: &AtomicBool,
 ) -> Result<()> {
     w.write_all(&u32::try_from(manifest.len())?.to_le_bytes())?;
@@ -288,8 +289,13 @@ pub fn write_manifest(
         match entry {
             Entry::Dir => w.write_all(&[0])?,
             Entry::File(file) => {
-                w.write_all(&[1 + file.previous.flags()])?;
+                let deferred = u8::from(file.deferred.is_some()) << 2;
+                w.write_all(&[1 + file.previous.flags() + deferred])?;
                 w.write_all(&file.size.to_le_bytes())?;
+                if header_only {
+                    file.previous.write(w)?;
+                    continue;
+                }
                 w.write_all(&file.hash)?;
                 file.previous.write(w)?;
                 for chunk in file.blocks.chunks(1024) {
@@ -307,6 +313,7 @@ pub fn read_manifest(
     selected: Option<&str>,
     approved: Option<Paths>,
     relay: bool,
+    header_only: bool,
     cancel: &AtomicBool,
 ) -> Result<Manifest> {
     let count = u32::from_le_bytes(read(r)?) as usize;
@@ -351,12 +358,12 @@ pub fn read_manifest(
         );
         let entry = match kind {
             0 if selected.is_none() => Entry::Dir,
-            1..=4 => {
+            1..=8 if header_only || kind <= 4 => {
                 let size = u64::from_le_bytes(read(r)?);
                 let count = budget.blocks(size)?;
-                let hash = read(r)?;
-                let previous = Previous::read(r, kind - 1, relay)?;
-                let mut blocks = vec![[0u8; 32]; count];
+                let hash = if header_only { [0; 32] } else { read(r)? };
+                let previous = Previous::read(r, (kind - 1) & 3, relay)?;
+                let mut blocks = vec![[0u8; 32]; if header_only { 0 } else { count }];
                 for chunk in blocks.chunks_mut(1024) {
                     check(cancel)?;
                     r.read_exact(chunk.as_flattened_mut())?;
@@ -367,6 +374,8 @@ pub fn read_manifest(
                     previous,
                     blocks,
                     modified: None,
+                    identity: None,
+                    deferred: (kind > 4).then(std::sync::OnceLock::new),
                 })
             }
             _ => bail!("ファイルの種類が不正 {name}"),
@@ -377,6 +386,91 @@ pub fn read_manifest(
         );
     }
     Ok(files)
+}
+
+/// Fast sync v1. All lists are in the approved BTree order. Counts and
+/// lengths are derived from the bounded headers, never from a data frame.
+pub fn digests<S: Read + Write>(
+    stream: &mut BufReader<&mut S>,
+    host: bool,
+    mine: &Manifest,
+    peer: &mut Manifest,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    exchange(
+        stream,
+        host,
+        |w| {
+            for entry in mine.values() {
+                check(cancel)?;
+                if let Entry::File(file) = entry
+                    && file.deferred.is_none()
+                {
+                    w.write_all(&file.hash)?;
+                }
+            }
+            Ok(())
+        },
+        |r| {
+            for entry in peer.values_mut() {
+                check(cancel)?;
+                if let Entry::File(file) = entry
+                    && file.deferred.is_none()
+                {
+                    file.hash = read(r)?;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    // Equal content already has local block hashes. For a missing destination
+    // also supply the index if the source could not defer its read.
+    let needs = |path: &str, file: &Record, other: &Manifest| {
+        file.size > crate::BLOCK as u64
+            && file.deferred.is_none()
+            && !matches!(other.get(path), Some(Entry::File(f)) if f.hash == file.hash)
+    };
+    let outgoing: Vec<_> = mine
+        .iter()
+        .filter_map(|(path, entry)| match entry {
+            Entry::File(f) if needs(path, f, peer) => Some(f),
+            _ => None,
+        })
+        .collect();
+    let incoming: Vec<_> = peer
+        .iter_mut()
+        .filter_map(|(path, entry)| match entry {
+            Entry::File(f) if needs(path, f, mine) => Some(f),
+            _ => None,
+        })
+        .collect();
+    if outgoing.is_empty() && incoming.is_empty() {
+        return Ok(());
+    }
+    exchange(
+        stream,
+        host,
+        |w| {
+            for f in outgoing {
+                for chunk in f.blocks.chunks(1024) {
+                    check(cancel)?;
+                    w.write_all(chunk.as_flattened())?;
+                }
+            }
+            Ok(())
+        },
+        |r| {
+            for f in incoming {
+                f.blocks
+                    .resize(f.size.div_ceil(crate::BLOCK as u64) as usize, [0; 32]);
+                for chunk in f.blocks.chunks_mut(1024) {
+                    check(cancel)?;
+                    r.read_exact(chunk.as_flattened_mut())?;
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]
@@ -420,6 +514,31 @@ mod tests {
         write_name(&mut data, path).unwrap();
         data.push(kind);
         data
+    }
+
+    #[test]
+    fn matching_whole_hashes_skip_both_block_lists() -> Result<()> {
+        let cancel = AtomicBool::new(false);
+        let mut bytes = header(1, "same", 1);
+        bytes.extend((crate::BLOCK as u64 + 1).to_le_bytes());
+        let mut peer = read_manifest(&mut bytes.as_slice(), None, None, false, true, &cancel)?;
+        bytes.extend([7; 32]);
+        bytes.extend([8; 64]);
+        let mine = read_manifest(&mut bytes.as_slice(), None, None, false, false, &cancel)?;
+        // Host writes its digest, then reads the peer's from the next 32 bytes.
+        let mut stream = std::io::Cursor::new([[0; 32], [7; 32]].concat());
+        digests(
+            &mut BufReader::new(&mut stream),
+            true,
+            &mine,
+            &mut peer,
+            &cancel,
+        )?;
+        assert_eq!(stream.into_inner(), [7; 64]);
+        assert!(
+            matches!(&peer["same"], Entry::File(f) if f.hash == [7; 32] && f.blocks.is_empty())
+        );
+        Ok(())
     }
 
     #[test]
@@ -486,13 +605,40 @@ mod tests {
         let approved = || Some(Paths::from([("folder".to_owned(), true)]));
         let mut data = 1u32.to_le_bytes().to_vec();
         data.push(0);
-        let good = read_manifest(&mut data.as_slice(), None, approved(), false, &cancel)?;
+        let good = read_manifest(
+            &mut data.as_slice(),
+            None,
+            approved(),
+            false,
+            false,
+            &cancel,
+        )?;
         assert!(matches!(good.get("folder"), Some(Entry::Dir)));
         data[4] = 1;
         data.extend_from_slice(&[0; 40]);
-        assert!(read_manifest(&mut data.as_slice(), None, approved(), false, &cancel).is_err());
+        assert!(
+            read_manifest(
+                &mut data.as_slice(),
+                None,
+                approved(),
+                false,
+                false,
+                &cancel
+            )
+            .is_err()
+        );
         data[0] = 2;
-        assert!(read_manifest(&mut data.as_slice(), None, approved(), false, &cancel).is_err());
+        assert!(
+            read_manifest(
+                &mut data.as_slice(),
+                None,
+                approved(),
+                false,
+                false,
+                &cancel
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -512,12 +658,32 @@ mod tests {
             header(1, "file", 255),
             header(1, "partial", 1),
         ] {
-            assert!(read_manifest(&mut data.as_slice(), None, None, false, &cancel).is_err());
+            assert!(
+                read_manifest(&mut data.as_slice(), None, None, false, false, &cancel).is_err()
+            );
         }
         let data = header(1, "injected", 0);
-        assert!(read_manifest(&mut data.as_slice(), Some("only"), None, false, &cancel).is_err());
         assert!(
-            read_manifest(&mut data.as_slice(), Some("injected"), None, false, &cancel).is_err()
+            read_manifest(
+                &mut data.as_slice(),
+                Some("only"),
+                None,
+                false,
+                false,
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(
+            read_manifest(
+                &mut data.as_slice(),
+                Some("injected"),
+                None,
+                false,
+                false,
+                &cancel
+            )
+            .is_err()
         );
     }
 }

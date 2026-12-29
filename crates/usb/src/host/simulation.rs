@@ -188,6 +188,43 @@ fn host_skips_zlp_and_fails_closed_on_short_write() {
 }
 
 #[test]
+fn phone_reads_the_next_packet_during_decryption_and_stops_at_the_turn() -> Result<()> {
+    let stop = Arc::<AtomicBool>::default();
+    let (mut pc, phone) = pair(stop.clone());
+    let mut phone = crate::accessory::stream(phone, Arc::default());
+    phone.read_ahead_when(Arc::new(AtomicBool::new(true)));
+    let data = vec![7; BUFFER_SIZE];
+    pc.write_all(&data)?;
+    let mut got = vec![0; data.len()];
+    phone.read_exact(&mut got[..1])?;
+    // The driver acks only packets the accessory worker has accepted. The
+    // caller is still consuming the first one, with no second read issued.
+    let (done, ack) = channel();
+    let host = thread::spawn(move || {
+        let _ = done.send(pc.flush());
+        pc
+    });
+    let completed = ack.recv_timeout(Duration::from_secs(3));
+    if completed.is_err() {
+        stop.store(true, Ordering::Release);
+    }
+    let mut pc = host.join().unwrap();
+    completed??;
+    phone.read_exact(&mut got[1..])?;
+    assert_eq!(got, data);
+    // An exact 16,383-byte tail must not leave an fd read outstanding.
+    pc.write_all(&data[1..])?;
+    phone.read_exact(&mut got[1..])?;
+    pc.flush()?;
+    phone.write_all(b"ok")?;
+    phone.flush()?;
+    let mut reply = [0; 2];
+    pc.read_exact(&mut reply)?;
+    assert_eq!(&reply, b"ok");
+    Ok(())
+}
+
+#[test]
 fn host_read_and_flush_stop_on_cancel() {
     for writing in [false, true] {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -227,10 +264,15 @@ fn secure_session_over_packet_io_with_blocking_host_writes() -> anyhow::Result<(
     let host_id = n2k_secure::local_id(&host_dir)?;
     let guest_id = n2k_secure::local_id(&guest_dir)?;
     let len = 2 * 1024 * 1024 + 123;
+    let (queued, first_packet) = channel();
     let guest = thread::spawn(move || -> anyhow::Result<String> {
         let mut session = n2k_secure::establish(phone, false, &guest_dir, "Android", |peer| {
             peer.id == host_id
         })?;
+        session.enable_usb_batching();
+        // A short write must return while the phone has not yet read the
+        // packet. A drain after every TLS write would deadlock this turn.
+        first_packet.recv_timeout(Duration::from_secs(5))?;
         let mut data = vec![0; len];
         session.read_exact(&mut data)?;
         data.reverse();
@@ -241,8 +283,11 @@ fn secure_session_over_packet_io_with_blocking_host_writes() -> anyhow::Result<(
     });
     let mut server =
         n2k_secure::establish(host, true, &host_dir, "PC", |peer| peer.id == guest_id)?;
+    server.enable_usb_batching();
     let mut sent: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
-    server.write_all(&sent)?;
+    server.write_all(&sent[..4096])?;
+    queued.send(())?;
+    server.write_all(&sent[4096..])?;
     server.flush()?;
     let mut echoed = vec![0; len];
     server.read_exact(&mut echoed)?;
@@ -258,19 +303,55 @@ fn encrypted_folder_sync_then_reconnect_on_same_cable_for_one_changed_block() ->
     use n2k_sync::{Mode, Options, Summary};
     use std::{fs, path::Path};
 
-    fn run(stream: UsbStream, opts: Options) -> Result<(Summary, String)> {
+    struct Usb;
+    impl n2k_sync::LaneSetup for Usb {
+        fn open(
+            &mut self,
+            _: &mut dyn n2k_sync::Duplex,
+            _: u64,
+        ) -> Result<Vec<Box<dyn n2k_sync::Lane>>> {
+            Ok(vec![])
+        }
+    }
+    fn run(stream: UsbStream, opts: Options, fast: bool) -> Result<(Summary, String)> {
         let name = if opts.is_host { "PC" } else { "Android" };
+        let enabled = Arc::<AtomicBool>::default();
+        let mut stream = stream;
+        if !opts.is_host {
+            stream.read_ahead_when(enabled.clone());
+        }
         let mut session =
             n2k_secure::establish(stream, opts.is_host, &opts.state_dir, name, |peer| {
                 peer.id == opts.peer_id
             })?;
-        let summary = n2k_sync::sync(&mut session, &opts, |_| {}, &AtomicBool::new(false))?;
+        session.enable_usb_batching();
+        let cancel = AtomicBool::new(false);
+        let summary = if fast {
+            enabled.store(true, Ordering::Release);
+            let delta = n2k_sync::Delta {
+                full: true,
+                paths: vec![],
+            };
+            n2k_sync::sync_fast(
+                &mut session,
+                &opts,
+                None,
+                None,
+                &delta,
+                |_| {},
+                &cancel,
+                &mut Usb,
+            )?
+            .0
+        } else {
+            n2k_sync::sync(&mut session, &opts, |_| {}, &cancel)?
+        };
         session.finish()?;
         Ok((summary, session.peer.code))
     }
 
     let reconnect = cable();
-    let round = |root: &Path| -> Result<Summary> {
+    let round = |root: &Path, fast: bool| -> Result<Summary> {
         let (mut pc, phone) = reconnect(Arc::default());
         let mut phone = crate::accessory::stream(phone, Arc::default());
         pc.wait_for_peer();
@@ -293,8 +374,8 @@ fn encrypted_folder_sync_then_reconnect_on_same_cable_for_one_changed_block() ->
         };
         let host = options("pc", "phone")?;
         let guest = options("phone", "pc")?;
-        let guest_thread = thread::spawn(move || run(phone, guest));
-        let host_result = run(pc, host);
+        let guest_thread = thread::spawn(move || run(phone, guest, fast));
+        let host_result = run(pc, host, fast);
         let guest_result = guest_thread.join().unwrap();
         let (local, code) = host_result?;
         let (remote, other_code) = guest_result?;
@@ -313,7 +394,7 @@ fn encrypted_folder_sync_then_reconnect_on_same_cable_for_one_changed_block() ->
     let mut big: Vec<u8> = (0..(2 * MIB + 123)).map(|n| (n % 251) as u8).collect();
     fs::write(pc.join("資料/data.bin"), &big)?;
     fs::write(phone.join("メモ.txt"), "hello")?;
-    let first = round(root.path())?;
+    let first = round(root.path(), true)?;
     assert_eq!(first.sent_bytes, big.len() as u64);
     assert_eq!(first.received_bytes, 5);
     assert!(phone.join("資料/空").is_dir());
@@ -322,12 +403,12 @@ fn encrypted_folder_sync_then_reconnect_on_same_cable_for_one_changed_block() ->
 
     big[MIB + 42] ^= 1;
     fs::write(pc.join("資料/data.bin"), &big)?;
-    let delta = round(root.path())?;
+    let delta = round(root.path(), true)?;
     assert_eq!(delta.sent_bytes, MIB as u64);
     assert_eq!(delta.received_bytes, 0);
     assert_eq!(delta.reused_bytes, (MIB + 123) as u64);
     assert!(fs::read(phone.join("資料/data.bin"))? == big);
-    let again = round(root.path())?;
+    let again = round(root.path(), false)?;
     assert_eq!(again.sent_bytes + again.received_bytes, 0);
     Ok(())
 }

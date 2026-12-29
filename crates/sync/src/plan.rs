@@ -233,6 +233,20 @@ impl<'a> Plan<'a> {
         Ok(plan)
     }
 
+    /// A deferred digest belongs to a previously absent destination. No
+    /// placeholder may enter a committed common baseline.
+    pub fn resolve_deferred(&mut self) -> Result<()> {
+        for job in self.to_host.jobs.iter().chain(&self.to_guest.jobs) {
+            if let Some(value) = &job.from.deferred {
+                let hashes = value
+                    .get()
+                    .ok_or_else(|| anyhow::anyhow!("ファイルの照合が完了していない"))?;
+                self.common.insert(job.target.clone(), hashes.hash);
+            }
+        }
+        Ok(())
+    }
+
     /// Detect incompatible plans before either endpoint starts to write.
     pub fn fingerprint(&self) -> Digest {
         fn name(h: &mut blake3::Hasher, s: &str) {
@@ -253,6 +267,9 @@ impl<'a> Plan<'a> {
                 name(&mut h, job.source);
                 name(&mut h, &job.target);
                 name(&mut h, job.backup.as_deref().unwrap_or(""));
+                if job.from.deferred.is_some() {
+                    h.update(b"stream-digest-v1");
+                }
                 h.update(&job.from.hash)
                     .update(&job.from.size.to_le_bytes())
                     .update(&job.bytes.to_le_bytes());

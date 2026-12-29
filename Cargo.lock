@@ -2884,6 +2884,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "n2k-dist"
+version = "0.1.0"
+
+[[package]]
 name = "n2k-secure"
 version = "0.1.0"
 dependencies = [

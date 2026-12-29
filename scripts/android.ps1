@@ -69,11 +69,22 @@ try {
     & $gradle @gradleArgs
     if ($LASTEXITCODE -ne 0) { throw 'Gradle build failed.' }
     $output = "$root\android\app\build\outputs\apk\$Variant"
-    $apk = Get-ChildItem -LiteralPath $output -Filter '*.apk' | Select-Object -First 1
-    if (!$apk) { throw "No APK in $output" }
+    $metadata = Get-Content -LiteralPath "$output\output-metadata.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($metadata.variantName -ne $Variant -or $metadata.elements.Count -ne 1) {
+        throw "Expected a single $Variant APK in $output."
+    }
+    $apk = $metadata.elements[0].outputFile
+    if (!$apk -or [IO.Path]::GetFileName($apk) -ne $apk -or $apk -notlike '*.apk') {
+        throw "Invalid APK filename in $output\output-metadata.json."
+    }
+    $version = $metadata.elements[0].versionName
+    if (!$version -or $version -notmatch '^[0-9A-Za-z][0-9A-Za-z._+-]*$') {
+        throw "Invalid versionName in $output\output-metadata.json."
+    }
+    $abiSuffix = if ($Abi -eq 'all') { '' } else { "-$Abi" }
     New-Item -ItemType Directory -Force -Path "$root\dist" | Out-Null
-    $file = "$root\dist\n2k-$Abi-$Variant.apk"
-    Copy-Item -LiteralPath $apk.FullName -Destination $file -Force
+    $file = "$root\dist\n2k-$version$abiSuffix-$Variant.apk"
+    Copy-Item -LiteralPath "$output\$apk" -Destination $file -Force
     Write-Output $file
 } finally {
     Pop-Location

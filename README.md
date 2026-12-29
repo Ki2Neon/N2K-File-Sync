@@ -115,18 +115,38 @@ USB は確認できた登録端末を自動で選ぶ。端末のシリアル番�
 
 Windows PowerShell または PowerShell 7 でリポジトリ直下から実行する。Rust 1.94.1 の MSVC ツールチェーン、Visual Studio の C++ ビルドツール、Windows SDK、CMake、Ninja、WebView2 Runtime を用いた。
 
+Windows x64 の本体・インストーラーと Android の APK をまとめて生成する。初回は下記の Windows と Android のビルド環境を両方用意する。追加の Cargo プラグインは不要。
+
 ~~~powershell
-.\scripts\windows.ps1
+cargo dist
 ~~~
+
+| 出力 | 内容 |
+| --- | --- |
+| `dist\n2k.exe` | Windows x64 の実行ファイル |
+| `dist\N2K-<バージョン>-x64-Setup.exe` | [NSIS インストーラー](scripts/N2K.nsi) |
+| `dist\n2k-<バージョン>-local.apk` | arm64-v8a と x86_64 を含む最適化済みの APK。開発用の鍵で署名 |
+
+`cargo dist` は [Windows](scripts/windows.ps1) → [Android](scripts/android.ps1) の順で実行し、失敗した時点で停止する。失敗した場合、`dist` に前回の出力が残ることがある。
+
+### Windows
+
+[NSIS 3](https://nsis.sourceforge.io/) を標準の場所にインストールするか、`makensis.exe` のあるフォルダーを PATH に追加する。Windows 版だけを作るには `.\scripts\windows.ps1 -Installer` を実行する。インストール先はユーザーごとの `%LOCALAPPDATA%\Programs\N2K`。スタートメニューに登録する。WebView2 Runtime と Visual C++ ランタイム x64 は別途必要。
+
+本体だけを作る場合は NSIS 不要。`.\scripts\windows.ps1` に `-Versioned` を付けると `dist\n2k-<バージョン>.exe` を生成する。
+
+### Android
 
 Android は JDK 17 と Android SDK が必要。JAVA_HOME を JDK に設定する。未設定の場合、ビルドスクリプトは [Android Studio のプロジェクト用 JDK 設定](https://developer.android.com/build/jdks)（android/.gradle/config.properties の java.home）、PATH、標準配置の Android Studio の jbr の順に参照する。ANDROID_HOME の初期値は %LOCALAPPDATA%\Android\Sdk。SDK Platform 37、Build Tools 37、NDK 28.2.13676358 をインストールする。Gradle Wrapper は同梱。
 
+初回に Rust のターゲットを追加する。
+
 ~~~powershell
 rustup target add aarch64-linux-android x86_64-linux-android
-.\scripts\android.ps1 -Abi all -Variant local
 ~~~
 
-- 出力先は dist。Windows は n2k.exe を出力する。配布用にバージョンを付ける場合は -Versioned を指定する。Android は n2k-all-local.apk を生成する。Android 実機だけなら -Abi arm64-v8a、エミュレーターだけなら -Abi x86_64 も指定できる。
+- Android 版だけを作るには `.\scripts\android.ps1 -Abi all -Variant local` を実行する。ファイル名のバージョンには Gradle の `versionName` を使う。
+- `-Abi arm64-v8a` または `-Abi x86_64` を指定した場合は、`n2k-0.4.0-arm64-v8a-local.apk` のように対象の CPU もファイル名に入る。
 - -Variant debug は開発用。-Variant release は未署名 APK。公開用署名は別に行う。
 - [Dioxus 画面・接続制御](crates/app/src) と [Android の権限・USB 連携](android/app/src/main/kotlin/io/n2k/sync/MainActivity.kt) を含む。Android のビルドスクリプトが Wry の Kotlin コードと Rust の共有ライブラリを生成してから Gradle を実行する。
 

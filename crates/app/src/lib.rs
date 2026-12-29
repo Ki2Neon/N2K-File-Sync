@@ -95,16 +95,20 @@ pub fn launch() {
     }
     let config = options();
     let config = {
+        #[cfg(windows)]
+        use dioxus_desktop::tao::platform::windows::WindowBuilderExtWindows;
         use dioxus_desktop::{LogicalSize, WindowBuilder, icon_from_memory};
+        let icon: dioxus_desktop::tao::window::Icon =
+            icon_from_memory(include_bytes!("../assets/n2k.ico")).expect("embedded icon");
         let window = WindowBuilder::new()
             .with_title("N2K")
             .with_inner_size(LogicalSize::new(940., 780.))
             .with_min_inner_size(LogicalSize::new(420., 490.));
         #[cfg(windows)]
-        let window = window.with_visible(!to_tray);
-        let config = config.with_window(window).with_icon(
-            icon_from_memory(include_bytes!("../assets/n2k.ico")).expect("embedded icon"),
-        );
+        let window = window
+            .with_visible(!to_tray)
+            .with_taskbar_icon(Some(icon.clone()));
+        let config = config.with_window(window).with_icon(icon);
         if let Ok(info) = platform::info() {
             config.with_data_directory(info.state.join("WebView"))
         } else {

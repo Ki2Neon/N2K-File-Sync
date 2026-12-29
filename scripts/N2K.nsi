@@ -8,7 +8,7 @@ ManifestSupportedOS all
 !include "x64.nsh"
 !include "WordFunc.nsh"
 
-; Compile from the distribution directory so only the selected binary is packaged.
+; Package only the selected binary and its Start menu icon.
 !cd "..\dist"
 !ifndef APP_EXE
   !define APP_EXE "n2k.exe"
@@ -16,6 +16,7 @@ ManifestSupportedOS all
 !getdllversion "${APP_EXE}" V_
 !define VERSION "${V_1}.${V_2}.${V_3}"
 !define APPDIR "$LOCALAPPDATA\Programs\N2K"
+!define APP_ICON "N2K-fish.ico"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\N2K"
 !define RUN "Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -63,18 +64,22 @@ Section "N2K"
   SetRegView 64
   SetOutPath "$INSTDIR"
   File "/oname=n2k.exe" "${APP_EXE}"
+  ; A separate icon path avoids reusing the cached icon for n2k.exe on upgrade.
+  File "/oname=${APP_ICON}" "${MUI_ICON}"
   ClearErrors
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  CreateShortcut "$SMPROGRAMS\N2K.lnk" "$INSTDIR\n2k.exe"
+  CreateShortcut "$SMPROGRAMS\N2K.lnk" "$INSTDIR\n2k.exe" "" "$INSTDIR\${APP_ICON}" 0
   WriteRegStr HKCU "${ARP}" "DisplayName" "N2K"
   WriteRegStr HKCU "${ARP}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${ARP}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${ARP}" "DisplayIcon" "$INSTDIR\n2k.exe"
+  WriteRegStr HKCU "${ARP}" "DisplayIcon" "$INSTDIR\${APP_ICON},0"
   WriteRegStr HKCU "${ARP}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "${ARP}" "NoModify" 1
   WriteRegDWORD HKCU "${ARP}" "NoRepair" 1
   IfErrors 0 +2
     Abort "ショートカットまたはアンインストール情報を登録できませんでした。"
+  ; SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT
+  System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x2005, w "$SMPROGRAMS\N2K.lnk", p 0)'
 SectionEnd
 
 Section "Uninstall"
@@ -94,6 +99,7 @@ Section "Uninstall"
     DeleteRegValue HKCU "${RUN}" "N2K"
   ${EndIf}
   Delete "$SMPROGRAMS\N2K.lnk"
+  Delete "$INSTDIR\${APP_ICON}"
   DeleteRegKey HKCU "${ARP}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

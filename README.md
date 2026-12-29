@@ -2,20 +2,20 @@
 
 <div align="center">
 
-**[操作画面を見る](https://ki2neon.github.io/N2K-File-Sync/)　・　[同期デモを試す](https://ki2neon.github.io/N2K-File-Sync/#demo)　・　[使い方](#同期を始める)　・　[リリースノート](https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.4.0)**
+**[操作画面を見る](https://ki2neon.github.io/N2K-File-Sync/)　・　[同期デモを試す](https://ki2neon.github.io/N2K-File-Sync/#demo)　・　[使い方](#同期を始める)　・　[リリースノート](https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.4.1)**
 
 </div>
 
-# N2K 0.4.0
+# N2K
 
 Windows と Android のファイル同期アプリ。写真や仕事の資料を自分の端末だけで共有できる。アカウントやクラウドは不要。
 
 | ダウンロード | 動作条件 |
 | --- | --- |
-| **[Windows インストーラー](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/N2K-0.4.0-x64-Setup.exe)** ・ [単体版 EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/n2k.exe) | x64、[WebView2 Runtime](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/) と [Visual C++ ランタイム x64](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist) |
-| **[Android APK](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/N2K-0.4.0-Android.apk)** | Android 11 以降、arm64-v8a または x86_64 |
+| **[Windows 0.4.1 インストーラー](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.1/N2K-0.4.1-x64-Setup.exe)** ・ [単体版 EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.1/n2k.exe) | x64、[WebView2 Runtime](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/) と [Visual C++ ランタイム x64](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist) |
+| **[Android 0.4.0 APK](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/N2K-0.4.0-Android.apk)** | Android 11 以降、arm64-v8a または x86_64 |
 
-[SHA-256 で照合](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/SHA256SUMS.txt) ・ [検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)
+SHA-256 で照合　[Windows](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.1/SHA256SUMS.txt) ・ [Android](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/SHA256SUMS.txt) ・ [検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)
 
 Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開発用の local 版からは上書きできない。** 旧版の削除前に[更新時の注意](#以前の版からの更新)を確認する。
 
@@ -40,7 +40,7 @@ Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開�
 
 **この端末のアプリを旧版に戻す場合**は、先に「設定」で自動同期をオフにする。同期と機器登録の終了後、「設定」→「共通履歴を旧形式に変換」→「変換する」を実行する。完了したら同期せずにアプリを終了し、旧版に戻す。変換を中断した場合は再実行する。相手端末だけが旧版なら変換は不要。
 
-**同期する端末をすべて 0.4.0 に更新する。** 初回の優先端末や除外設定を照合できない旧版との新規登録・同期は停止する。0.2〜0.3 の登録、保存先、端末鍵、履歴を引き継げる。既存のファイルを自動で移動することはない。
+**同期する端末をすべて 0.4.0 以降に更新する。** Windows 0.4.1 はタスクバーとスタートメニューのアイコンを修正した。Android は 0.4.0 のまま使える。初回の優先端末や除外設定を照合できない旧版との新規登録・同期は停止する。0.2〜0.3 の登録、保存先、端末鍵、履歴を引き継げる。既存のファイルを自動で移動することはない。
 
 - Windows は転送終了後に旧版をトレイから終了し、同じ場所の `n2k.exe` を更新する。ファイル名や場所が変わると、[Windows ファイアウォールのアプリ規則](https://learn.microsoft.com/windows/security/operating-system-security/network-security/windows-firewall/rules)が引き継がれず、改めて確認が出る場合がある。Windows 版は未署名。
 - Android は同じ署名の APK を上書きする。開発用署名の local 版から配布版へ切り替える場合は、各同期先のファイルを別の場所に退避し、機器を登録し直す準備をしてから旧版を削除する。アンインストールすると端末鍵や、旧版の `Android/media/io.n2k.sync/Sync` 内のデータを失う可能性がある。別の鍵で署名した APK には上書きできない。

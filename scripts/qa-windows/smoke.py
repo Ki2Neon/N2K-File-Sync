@@ -128,6 +128,7 @@ def smoke(a, b):
     b.start(port)
     home = a.ui("home")
     assert home["targets"] == 3 and home["bottom"] < 2 and home["theme"] == "auto", home
+    a.expect_icons()
     a.ui("shot", "targets")
     enroll(a, b, check_qr=True)
     a.ui("shot", "paired")
@@ -142,6 +143,7 @@ def smoke(a, b):
     a.expect_window(False)
     a.command("show")
     a.expect_window(True)
+    a.expect_icons()
     for label, filename in [("機器", "devices"), ("履歴", "history"), ("設定", "settings")]:
         a.click(label)
         a.ui("shot", filename)

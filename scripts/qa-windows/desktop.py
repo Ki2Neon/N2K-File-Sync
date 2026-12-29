@@ -200,6 +200,20 @@ class Desktop:
             time.sleep(0.1)
         raise AssertionError(f"Unexpected window state for {self.directory.name}")
 
+    def expect_icons(self):
+        """Tao sets the title bar and taskbar icons separately on Windows."""
+        assert self.running()
+        previous = checked(get_desktop(current_thread()))
+        checked(set_desktop(self.handle))
+        try:
+            hwnd = self.windows()["Window Class"]
+            for kind, label in enumerate(("ICON_SMALL", "ICON_BIG")):
+                handle = C.c_size_t()
+                checked(send_timeout(hwnd, 0x007F, kind, None, 2, 3500, C.byref(handle)))
+                assert handle.value, f"WM_GETICON returned no {label}"
+        finally:
+            checked(set_desktop(previous))
+
     def pick(self, path=None):
         """Use the app's own common dialog. Never move the real input cursor."""
         assert self.running()

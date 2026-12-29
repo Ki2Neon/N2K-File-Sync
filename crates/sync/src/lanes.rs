@@ -5,7 +5,6 @@ use std::{
     io::{self, BufReader, Read, Write},
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
-    time::SystemTime,
 };
 
 use crate::{BLOCK, BUFFER, Digest, Monitor, Plan, Root, Summary, transfer};
@@ -52,7 +51,7 @@ pub(crate) fn execute<S: Read + Write>(
     plan: &Plan<'_>,
     monitor: &mut Monitor<'_>,
     peer_root: Digest,
-    published: Option<&mut Vec<Option<SystemTime>>>,
+    published: Option<&mut Vec<transfer::Published>>,
 ) -> Result<Summary> {
     let lanes = match setup {
         None => vec![],

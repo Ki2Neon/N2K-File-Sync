@@ -18,6 +18,7 @@ mod delta;
 mod documents;
 mod fast;
 mod gitignore;
+mod one_way;
 mod policy;
 
 const MIB: usize = 1024 * 1024;
@@ -53,6 +54,7 @@ impl Pair {
                 is_host,
                 gitignore: false,
                 policy: None,
+                one_way: None,
                 relay: None,
             })
         };

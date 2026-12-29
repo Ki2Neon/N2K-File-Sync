@@ -12,6 +12,7 @@ pub mod inventory;
 mod lanes;
 mod manifest;
 mod names;
+mod one_way;
 mod plan;
 mod transfer;
 mod wire;
@@ -35,12 +36,13 @@ use crate::{
     wire::Hello,
 };
 pub use delta::{Delta, DeltaReport, IndexedFile};
-pub use disk::validate_destination_file;
+pub use disk::{ReceiverFiles, validate_destination_file};
 pub use documents::{DocumentStage, DocumentTree, validate_document_file};
 pub use gitignore::gitignore_ancestors;
 pub use history::restore_legacy_history;
 pub use lanes::{Duplex, Lane, LaneSetup};
 pub use names::component as validate_file_name;
+pub use one_way::{OneWay, SourceFile};
 
 type Digest = [u8; 32];
 const BUFFER: usize = 256 * 1024;
@@ -118,6 +120,8 @@ pub struct Options {
     pub gitignore: bool,
     /// None retains the legacy exchange, including its combined exclusions.
     pub policy: Option<Policy>,
+    /// Optional per-destination selection. Only for one-way folder grants.
+    pub one_way: Option<OneWay>,
     /// Optional shared baseline for a direct connection. Never changes
     /// the scope, credentials, or destination of the direct session.
     pub relay: Option<Relay>,
@@ -392,7 +396,9 @@ fn run<S: Read + Write>(
             &mut stream,
             host,
             request,
-            !history.exists()? || (selection.is_some() && !request.paths.is_empty()),
+            !history.exists()?
+                || ((selection.is_some() || options.one_way.is_some())
+                    && !request.paths.is_empty()),
             cancel,
         )?,
         None => delta::Scan::Full,
@@ -411,6 +417,10 @@ fn run<S: Read + Write>(
         delta::Scan::Full => None,
         delta::Scan::Partial(scope) => {
             ensure!(selection.is_none(), "単一ファイルを差分の範囲にできない");
+            ensure!(
+                options.one_way.is_none(),
+                "片方向の同期範囲を部分走査で判定できない"
+            );
             Some(scope)
         }
     };
@@ -436,9 +446,10 @@ fn run<S: Read + Write>(
     };
     let filtered = gitignore || filter.exclude_git;
     let full = scope.is_none();
-    let preapproved = filtered || !full;
+    let preapproved = filtered || !full || options.one_way.is_some();
+    let mut window = None;
     let (approved, mut peer_approved, checks) = if preapproved {
-        let Some((ours, theirs, checks)) = gitignore::select(
+        let Some((mut ours, mut theirs, checks)) = gitignore::select(
             &mut stream,
             host,
             &root,
@@ -464,6 +475,21 @@ fn run<S: Read + Write>(
                 },
             ));
         };
+        if let Some(policy) = options.one_way {
+            let (from, to) = if source {
+                (&mut ours, &mut theirs)
+            } else {
+                (&mut theirs, &mut ours)
+            };
+            window = Some(policy.select(
+                &mut stream,
+                host,
+                source.then_some(&root),
+                from,
+                to,
+                &mut monitor,
+            )?);
+        }
         (Some(ours), Some(theirs), checks)
     } else {
         (None, None, gitignore::Checks::default())
@@ -562,7 +588,20 @@ fn run<S: Read + Write>(
             ),
         }
     }
-    let mut plan = Plan::build(resolution, pc, guest, cancel)?;
+    let reserved = window
+        .as_mut()
+        .map(|w| std::mem::take(&mut w.reserved))
+        .unwrap_or_default();
+    let mut plan = Plan::build(resolution, pc, guest, reserved, cancel)?;
+    if let Some(window) = &window {
+        window.verify(
+            if source { &mine } else { &theirs },
+            source,
+            &history,
+            &mut plan,
+            cancel,
+        )?;
+    }
     history.validate(&plan, scope.as_ref(), cancel)?;
     wire::agree(&mut stream, host, &plan.fingerprint())?;
     let mut published = Vec::new();
@@ -577,6 +616,17 @@ fn run<S: Read + Write>(
         delta.map(|_| &mut published),
     )?;
     monitor.at(Phase::Finishing, "")?;
+    if let Some(window) = &window {
+        if source {
+            window.recheck(&root, cancel, || {
+                wire::scan_status(&mut stream, host, false, cancel)
+            })?;
+            checks.verify(&root, cancel, || {
+                wire::scan_status(&mut stream, host, false, cancel)
+            })?;
+        }
+        wire::scan_status(&mut stream, host, true, cancel)?;
+    }
     plan.resolve_deferred()?;
     let changed = history.merge(&plan, scope, cancel)?;
     let staged = changed.then(|| history.stage(cancel)).transpose()?;
@@ -586,7 +636,14 @@ fn run<S: Read + Write>(
     }
     wire::agree(&mut stream, host, b"saved")?;
     let details = if delta.is_some() {
-        DeltaReport::new(full, host, &plan, &mine, &theirs, published)
+        let mut details = DeltaReport::new(full, host, &plan, &mine, &theirs, published);
+        if let Some(window) = window {
+            details.source_files = Some(window.files);
+            details.source_absent = window.absent;
+            details.receiver_existing = Some(window.receiver_existing);
+            details.source_time = Some(window.time);
+        }
+        details
     } else {
         DeltaReport::default()
     };

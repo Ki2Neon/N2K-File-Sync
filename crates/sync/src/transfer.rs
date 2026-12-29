@@ -20,6 +20,12 @@ use crate::{
     wire,
 };
 
+#[derive(Debug, Default)]
+pub struct Published {
+    pub modified: Option<SystemTime>,
+    pub version: Option<Digest>,
+}
+
 pub fn execute<S: Read + Write>(
     stream: &mut BufReader<&mut S>,
     host: bool,
@@ -27,7 +33,7 @@ pub fn execute<S: Read + Write>(
     plan: &Plan<'_>,
     monitor: &mut Monitor<'_>,
     peer_root: Digest,
-    published: Option<&mut Vec<Option<SystemTime>>>,
+    published: Option<&mut Vec<Published>>,
 ) -> Result<Summary> {
     let (send, receive) = if host {
         (&plan.to_guest, &plan.to_host)
@@ -105,7 +111,7 @@ fn read_batch<S: Read + Write>(
     batch: &Batch<'_>,
     monitor: &mut Monitor<'_>,
     buffers: &mut pipeline::Buffers,
-    mut published: Option<&mut Vec<Option<SystemTime>>>,
+    mut published: Option<&mut Vec<Published>>,
 ) -> Result<()> {
     check(monitor.cancel)?;
     ensure!(&wire::read::<1>(r)? == b"B", "転送開始を確認できない");
@@ -117,10 +123,10 @@ fn read_batch<S: Read + Write>(
             continue;
         }
         monitor.at(Phase::Receiving, &job.target)?;
-        let modified = receive(r, root, job, monitor, buffers, published.is_some())
+        let result = receive(r, root, job, monitor, buffers, published.is_some())
             .with_context(|| format!("受信失敗 {}", job.target))?;
-        if let Some(times) = &mut published {
-            times.push(modified);
+        if let Some(items) = &mut published {
+            items.push(result);
         }
         monitor.progress.completed_files += 1;
         jobs = rest;
@@ -265,8 +271,8 @@ fn receive<S: Read + Write>(
     job: &Job<'_>,
     monitor: &mut Monitor<'_>,
     buffers: &mut pipeline::Buffers,
-    record_time: bool,
-) -> Result<Option<SystemTime>> {
+    record: bool,
+) -> Result<Published> {
     let (dir, name) = root.parent(&job.target)?;
     let mut stage = Stage::new(&dir)?;
     let mut previous = if job.to.is_some() {
@@ -311,9 +317,9 @@ fn receive<S: Read + Write>(
     check(monitor.cancel)?;
     if job.target != job.source {
         preserve(stage, &dir, name, job.from, monitor, buffers)?;
-        return Ok(None);
+        return Ok(Published::default());
     }
-    publish(stage, &dir, name, job.to.is_some(), record_time)
+    publish(stage, &dir, name, job.to.is_some(), record)
 }
 
 fn publish(
@@ -321,27 +327,41 @@ fn publish(
     dir: &Folder,
     name: &str,
     replace: bool,
-    record_time: bool,
-) -> Result<Option<SystemTime>> {
-    // A provider rename preserves the staged inode. Read only its metadata,
-    // before handing the descriptor back. Windows finalizes mtime at close.
-    let modified = if record_time && matches!(dir, Folder::Documents(_)) {
-        stage.file().metadata().and_then(|m| m.modified()).ok()
-    } else {
-        None
-    };
+    record: bool,
+) -> Result<Published> {
+    // Keep proof from the held handle. A name-only lookup after all transfers
+    // could accidentally claim a user replacement, even with the same bytes.
+    let staged = record
+        .then(|| Metadata::from_file(stage.file()).ok())
+        .flatten();
     stage
         .persist(name, replace)
         .context("同名ファイルの作成または変更を検出したか、書き込みが許可されていない")?;
-    if record_time && let Folder::Native(native) = dir {
-        return Ok(native
+    let Some(staged) = staged else {
+        return Ok(Published::default());
+    };
+    // Windows finalizes mtime on close. The local Android provider verifies
+    // the renamed file in rw mode, but r mode can expose a different device.
+    // Capture the latter as cleanup also uses a read-only descriptor.
+    let metadata = match dir {
+        Folder::Native(folder) => folder
             .dir
             .symlink_metadata(name)
-            .and_then(|m| m.modified())
             .ok()
-            .map(|m| m.into_std()));
-    }
-    Ok(modified)
+            .filter(|m| m.dev() == staged.dev() && m.ino() == staged.ino()),
+        Folder::Documents(_) => dir
+            .read_file(name)
+            .ok()
+            .and_then(|file| file.metadata().ok())
+            .filter(|m| m.dev() != staged.dev() || m.ino() == staged.ino()),
+    };
+    let Some(md) = metadata.filter(|md| md.len() == staged.len()) else {
+        return Ok(Published::default());
+    };
+    Ok(Published {
+        modified: md.modified().ok().map(|time| time.into_std()),
+        version: crate::disk::identity(&md).ok(),
+    })
 }
 
 /// An individual-file selection does not enumerate adjacent conflict copies.

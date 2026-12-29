@@ -1,0 +1,439 @@
+use super::{HalfDuplex, Pair, plain, selected};
+use anyhow::Result;
+use n2k_sync::{
+    Delta, DeltaReport, Duplex, Lane, LaneSetup, Mode, OneWay, Options, Phase, Policy, Summary,
+    sync_delta, sync_fast,
+};
+use std::{
+    fs,
+    path::Path,
+    sync::atomic::AtomicBool,
+    thread,
+    time::{Duration, SystemTime},
+};
+
+const LIMITED: OneWay = OneWay {
+    days: Some(2),
+    max_bytes: Some(4),
+    mirror_deletes: false,
+};
+
+fn configure(pair: &mut Pair, host: bool, limit: Option<OneWay>) {
+    pair.mode(if host {
+        Mode::HostToGuest
+    } else {
+        Mode::GuestToHost
+    });
+    pair.policy(
+        Policy {
+            source_is_host: host,
+            prefer_source: true,
+            exclude_git: true,
+        },
+        true,
+    );
+    pair.host.one_way = limit;
+    pair.guest.one_way = limit;
+}
+
+struct Primary;
+
+impl LaneSetup for Primary {
+    fn open(&mut self, _: &mut dyn Duplex, _: u64) -> Result<Vec<Box<dyn Lane>>> {
+        Ok(vec![])
+    }
+}
+
+type Sync = (Summary, DeltaReport);
+
+fn run(pair: &Pair, fast: bool, request: Delta) -> Result<(Sync, Sync)> {
+    let (mut a, mut b) = HalfDuplex::pair();
+    let side = |stream: &mut HalfDuplex, opts: &Options, hints: &Delta| {
+        let stop = AtomicBool::new(false);
+        if fast {
+            sync_fast(stream, opts, None, None, hints, |_| {}, &stop, &mut Primary)
+        } else {
+            sync_delta(stream, opts, None, None, hints, |_| {}, &stop)
+        }
+    };
+    let (host, guest) = thread::scope(|s| {
+        let h = s.spawn(move || side(&mut a, &pair.host, &request));
+        let g = side(&mut b, &pair.guest, &Delta::default());
+        (h.join().unwrap(), g)
+    });
+    match (host, guest) {
+        (Ok(a), Ok(b)) => {
+            assert_eq!(a.1.source_files, b.1.source_files);
+            assert_eq!(a.1.source_absent, b.1.source_absent);
+            assert_eq!(a.1.receiver_existing, b.1.receiver_existing);
+            assert_eq!(a.1.source_time, b.1.source_time);
+            Ok(if pair.host.mode == Mode::HostToGuest {
+                (a, b)
+            } else {
+                (b, a)
+            })
+        }
+        (a, b) => anyhow::bail!("host {a:?}, guest {b:?}"),
+    }
+}
+
+fn write(root: &Path, path: &str, bytes: &str, age: u64) -> Result<()> {
+    let file = root.join(path);
+    fs::write(&file, bytes)?;
+    fs::File::options()
+        .write(true)
+        .open(file)?
+        .set_modified(SystemTime::now() - Duration::from_secs(age))?;
+    Ok(())
+}
+
+fn full() -> Delta {
+    Delta {
+        full: true,
+        paths: vec![],
+    }
+}
+
+fn hint(path: &str) -> Delta {
+    Delta {
+        full: false,
+        paths: vec![path.into()],
+    }
+}
+
+#[test]
+fn both_directions_rank_after_git_and_rescan_the_whole_scope_on_hints() -> Result<()> {
+    for fast in [false, true] {
+        for host in [true, false] {
+            let mut p = Pair::new()?;
+            configure(&mut p, host, Some(LIMITED));
+            let (src, dst) = if host {
+                (&p.host.root, &p.guest.root)
+            } else {
+                (&p.guest.root, &p.host.root)
+            };
+            fs::create_dir(src.join("nested"))?;
+            fs::create_dir(src.join(".git"))?;
+            fs::create_dir(src.join("old"))?;
+            fs::create_dir(dst.join("only-here"))?;
+            fs::write(src.join(".git/config"), "excluded")?;
+            fs::write(src.join(".gitignore"), ".gitignore\nprivate\n")?;
+            fs::write(src.join("private"), "excluded")?;
+            fs::write(dst.join("private"), "mine")?;
+            fs::write(dst.join("only-here/local"), "other")?;
+            write(src, "nested/a", "abc", 60)?;
+            write(src, "b", "12", 120)?;
+            write(src, "c", "1", 180)?;
+            write(src, "old/x", "", 3 * 86_400)?;
+            let ((s, _), (_, r)) = run(&p, fast, Delta::default())?;
+            assert_eq!(s.sent_bytes, 3);
+            assert!(r.full && r.source_time.is_some());
+            assert_eq!(r.created_files, ["nested/a"]);
+            assert!(r.published_versions.contains_key("nested/a"));
+            assert_eq!(r.published_versions.len(), 1);
+            assert_eq!(r.source_absent, ["only-here/local"]);
+            assert_eq!(r.receiver_existing.unwrap(), ["only-here/local"]);
+            assert_eq!(r.checked, ["nested", "nested/a"]);
+            assert_eq!(
+                r.source_files
+                    .unwrap()
+                    .into_iter()
+                    .map(|f| (f.path, f.selected))
+                    .collect::<Vec<_>>(),
+                [
+                    ("nested/a".into(), true),
+                    ("b".into(), false),
+                    ("c".into(), false),
+                    ("old/x".into(), false)
+                ]
+            );
+            assert_eq!(fs::read(dst.join("nested/a"))?, b"abc");
+            for name in ["b", "c", "old", ".git", ".gitignore"] {
+                assert!(!dst.join(name).exists());
+            }
+            assert_eq!(fs::read(dst.join("private"))?, b"mine");
+            let ((_, idle), _) = run(&p, fast, Delta::default())?;
+            assert!(!idle.full && idle.source_files.is_none() && idle.source_time.is_none());
+            assert!(idle.source_absent.is_empty());
+            assert!(idle.receiver_existing.is_none());
+            // Do not give the next four bytes to older files on every poll.
+            let ((s, _), _) = run(&p, fast, full())?;
+            assert_eq!(s.sent_bytes, 0);
+            assert!(!dst.join("b").exists());
+            fs::remove_file(src.join("nested/a"))?;
+            let ((_, _), (_, r)) = run(&p, fast, hint("nested/a"))?;
+            assert!(r.full);
+            assert_eq!(r.created_files, ["b", "c"]);
+            assert!(r.published_versions.contains_key("b"));
+            assert!(r.published_versions.contains_key("c"));
+            assert_eq!(r.published_versions.len(), 2);
+            assert_eq!(r.source_absent, ["nested/a", "only-here/local"]);
+            assert_eq!(
+                r.receiver_existing.unwrap(),
+                ["nested/a", "only-here/local"]
+            );
+            assert_eq!(fs::read(dst.join("nested/a"))?, b"abc");
+            assert!(!dst.join("old").exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn kept_out_of_range_version_retains_its_real_baseline_and_creation_provenance() -> Result<()> {
+    let mut p = Pair::new()?;
+    configure(&mut p, true, None);
+    write(&p.host.root, "memo", "old", 600)?;
+    let (_, (_, r)) = run(&p, false, full())?;
+    assert_eq!(r.created_files, ["memo"]);
+    assert!(r.source_files.is_none());
+    configure(&mut p, true, Some(LIMITED));
+    write(&p.host.root, "other", "12345", 60)?;
+    let (_, (_, r)) = run(&p, true, full())?;
+    assert!(r.created_files.is_empty() && r.checked.is_empty());
+    assert!(r.source_files.unwrap().iter().all(|f| !f.selected));
+    assert_eq!(fs::read(p.guest.root.join("memo"))?, b"old");
+    write(&p.host.root, "memo", "new", 0)?;
+    let (_, (s, r)) = run(&p, false, hint("memo"))?;
+    assert!(r.created_files.is_empty());
+    assert_eq!(r.received, ["memo"]);
+    assert!(r.published_versions.contains_key("memo"));
+    assert_eq!(s.conflicts, 0);
+    assert_eq!(fs::read(p.guest.root.join("memo"))?, b"new");
+    Ok(())
+}
+
+#[test]
+fn receiver_missing_and_git_vetoed_copies_are_not_cleanup_candidates() -> Result<()> {
+    let mut p = Pair::new()?;
+    configure(&mut p, true, Some(LIMITED));
+    for name in ["gone", "kept", "ignored"] {
+        write(&p.host.root, name, "a", 600)?;
+    }
+    let (_, (_, r)) = run(&p, true, full())?;
+    assert_eq!(r.created_files, ["gone", "ignored", "kept"]);
+    assert!(r.receiver_existing.unwrap().is_empty());
+    fs::remove_file(p.guest.root.join("gone"))?;
+    fs::write(p.host.root.join(".gitignore"), ".gitignore\nignored\n")?;
+    write(&p.host.root, "new", "full", 0)?;
+    let (_, (_, r)) = run(&p, false, full())?;
+    assert_eq!(r.created_files, ["new"]);
+    assert_eq!(r.receiver_existing.unwrap(), ["kept"]);
+    assert!(r.source_absent.is_empty());
+    let mut out: Vec<_> = r
+        .source_files
+        .unwrap()
+        .into_iter()
+        .filter(|f| !f.selected)
+        .map(|f| f.path)
+        .collect();
+    out.sort();
+    assert_eq!(out, ["gone", "kept"]);
+    Ok(())
+}
+
+#[test]
+fn mirror_without_limits_reports_absence_but_never_claims_preexisting_files() -> Result<()> {
+    let mut p = Pair::new()?;
+    configure(
+        &mut p,
+        true,
+        Some(OneWay {
+            mirror_deletes: true,
+            ..OneWay::default()
+        }),
+    );
+    fs::create_dir(p.host.root.join("empty"))?;
+    fs::write(p.host.root.join("note"), "from sender")?;
+    fs::write(p.guest.root.join("note"), "local edits")?;
+    fs::write(p.guest.root.join("else"), "original")?;
+    let (_, (s, r)) = run(&p, true, full())?;
+    assert_eq!(s.conflicts, 1);
+    assert!(r.created_files.is_empty());
+    assert_eq!(r.published_versions.len(), 1);
+    assert!(r.published_versions.contains_key("note"));
+    assert!(p.guest.root.join("empty").is_dir());
+    assert_eq!(r.source_absent, ["else"]);
+    assert_eq!(r.receiver_existing.unwrap(), ["else", "note"]);
+    assert_eq!(fs::read(p.guest.root.join("else"))?, b"original");
+    assert_eq!(
+        fs::read(p.guest.root.join(&s.conflict_paths[0]))?,
+        b"local edits"
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_mismatched_or_file_settings_stop_before_publication() -> Result<()> {
+    let mut p = Pair::new()?;
+    fs::write(p.host.root.join("note"), "source")?;
+    for other in [
+        None,
+        Some(OneWay {
+            days: Some(1),
+            ..LIMITED
+        }),
+        Some(OneWay {
+            mirror_deletes: true,
+            ..LIMITED
+        }),
+        Some(OneWay {
+            max_bytes: Some(0),
+            ..LIMITED
+        }),
+    ] {
+        configure(&mut p, true, Some(LIMITED));
+        p.guest.one_way = other;
+        let (a, b) = p.run(plain, plain);
+        assert!(a.is_err() && b.is_err());
+    }
+    configure(&mut p, true, Some(LIMITED));
+    let (a, b) = p.run(plain, |s, o| selected(s, o, "note"));
+    assert!(a.is_err() && b.is_err());
+    p.mode(Mode::Both);
+    let (a, b) = p.run(plain, plain);
+    assert!(a.is_err() && b.is_err());
+    assert!(!p.guest.root.join("note").exists());
+    Ok(())
+}
+
+#[test]
+fn replacement_during_finish_cannot_acquire_the_publication_identity() -> Result<()> {
+    let mut p = Pair::new()?;
+    configure(&mut p, true, Some(LIMITED));
+    fs::write(p.host.root.join("item"), b"same")?;
+    let mut received = None;
+    let (a, b) = p.run(plain_delta, |mut stream, opts| {
+        let (stats, report) = sync_delta(
+            &mut stream,
+            opts,
+            None,
+            None,
+            &full(),
+            |progress| {
+                if progress.phase == Phase::Finishing {
+                    let target = opts.root.join("item");
+                    let time = fs::metadata(&target).unwrap().modified().unwrap();
+                    fs::rename(&target, opts.root.join("previous")).unwrap();
+                    fs::write(&target, b"same").unwrap();
+                    fs::File::options()
+                        .write(true)
+                        .open(&target)
+                        .unwrap()
+                        .set_modified(time)
+                        .unwrap();
+                }
+            },
+            &AtomicBool::new(false),
+        )?;
+        received = Some(report);
+        Ok(stats)
+    });
+    a?;
+    b?;
+    let report = received.unwrap();
+    let versions = report.published_versions;
+    let receiver = n2k_sync::ReceiverFiles::open(&p.guest, None)?;
+    assert!(!receiver.remove_if_unchanged(
+        "item",
+        &versions["item"],
+        &report.files[0].hash,
+        &AtomicBool::new(false),
+        #[cfg(windows)]
+        |_| panic!("replacement offered for deletion"),
+    )?);
+    assert_eq!(fs::read(p.guest.root.join("item"))?, b"same");
+    Ok(())
+}
+
+#[test]
+fn a_case_alias_never_becomes_evidence_for_mirrored_deletion() -> Result<()> {
+    let mut p = Pair::new()?;
+    configure(
+        &mut p,
+        true,
+        Some(OneWay {
+            mirror_deletes: true,
+            ..LIMITED
+        }),
+    );
+    fs::write(p.host.root.join("Memo"), "source")?;
+    fs::write(p.guest.root.join("memo"), "local")?;
+    let (a, b) = p.run(plain_delta, plain_delta);
+    assert!(a.is_err() && b.is_err());
+    assert_eq!(fs::read(p.guest.root.join("memo"))?, b"local");
+    Ok(())
+}
+
+#[test]
+fn a_capacity_change_during_transfer_invalidates_exclusion_evidence() -> Result<()> {
+    let mut p = Pair::new()?;
+    configure(&mut p, true, Some(LIMITED));
+    write(&p.host.root, "old", "old", 600)?;
+    write(&p.host.root, "new", "new", 60)?;
+    fs::write(p.guest.root.join("old"), "old")?;
+    let (a, b) = p.run(
+        |mut s, opts| {
+            sync_delta(
+                &mut s,
+                opts,
+                None,
+                None,
+                &full(),
+                |progress| {
+                    if progress.phase == Phase::Finishing {
+                        fs::remove_file(opts.root.join("new")).unwrap();
+                    }
+                },
+                &AtomicBool::new(false),
+            )
+            .map(|v| v.0)
+        },
+        plain_delta,
+    );
+    assert!(a.is_err() && b.is_err());
+    assert_eq!(fs::read(p.guest.root.join("old"))?, b"old");
+    Ok(())
+}
+
+#[test]
+fn late_source_creation_invalidates_absence_evidence() -> Result<()> {
+    let mut p = Pair::new()?;
+    configure(&mut p, true, Some(LIMITED));
+    fs::write(p.guest.root.join("note"), "already received")?;
+    let (a, b) = p.run(
+        |mut s, opts| {
+            sync_delta(
+                &mut s,
+                opts,
+                None,
+                None,
+                &full(),
+                |progress| {
+                    if progress.phase == Phase::Finishing {
+                        fs::write(opts.root.join("note"), "reappeared").unwrap();
+                    }
+                },
+                &AtomicBool::new(false),
+            )
+            .map(|v| v.0)
+        },
+        plain_delta,
+    );
+    assert!(a.is_err() && b.is_err());
+    assert_eq!(fs::read(p.guest.root.join("note"))?, b"already received");
+    Ok(())
+}
+
+fn plain_delta(mut stream: std::net::TcpStream, opts: &Options) -> super::Outcome {
+    sync_delta(
+        &mut stream,
+        opts,
+        None,
+        None,
+        &full(),
+        |_| {},
+        &AtomicBool::new(false),
+    )
+    .map(|v| v.0)
+}

@@ -11,6 +11,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod copies;
+pub(super) use copies::Reconcile;
+
 const DAY: i64 = 86_400;
 const ATTRS: i64 = 900;
 const SCHEMA: &str = "
@@ -39,6 +42,16 @@ CREATE TABLE IF NOT EXISTS links (
  id TEXT NOT NULL REFERENCES roots ON DELETE CASCADE, grant_id TEXT NOT NULL,
  ack INTEGER NOT NULL DEFAULT 0, interrupted INTEGER NOT NULL DEFAULT 1, filtered INTEGER NOT NULL,
  PRIMARY KEY(id,grant_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS windows (
+ id TEXT NOT NULL REFERENCES roots ON DELETE CASCADE, grant_id TEXT NOT NULL,
+ config BLOB NOT NULL, due INTEGER, PRIMARY KEY(id,grant_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS copies (
+ id TEXT NOT NULL REFERENCES roots ON DELETE CASCADE, grant_id TEXT NOT NULL,
+ peer_root BLOB NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, source_ns INTEGER,
+ version BLOB NOT NULL, digest BLOB NOT NULL,
+ PRIMARY KEY(id,path)
 ) WITHOUT ROWID;";
 
 // Replacing a row assigns it a fresh generation even if the same path is
@@ -157,6 +170,14 @@ fn prune_links(db: &Connection, t: &Target) -> Result<()> {
             "DELETE FROM links WHERE id=? AND grant_id=?",
             params![t.id, grant],
         )?;
+        db.execute(
+            "DELETE FROM windows WHERE id=? AND grant_id=?",
+            params![t.id, grant],
+        )?;
+        db.execute(
+            "DELETE FROM copies WHERE id=? AND grant_id=?",
+            params![t.id, grant],
+        )?;
     }
     Ok(())
 }
@@ -272,8 +293,12 @@ impl Index {
             )
             .optional()?
             .unwrap_or((0, true, 0));
-        let mut full =
-            force || interrupted || previous != filtered || b.last.is_none() || b.excluded;
+        let mut full = force
+            || interrupted
+            || previous != filtered
+            || b.last.is_none()
+            || b.excluded
+            || copies::due(&tx, &t.id, b)?;
         let mut paths = Vec::new();
         let mut through = ack;
         let mut bytes = 0;
@@ -436,6 +461,18 @@ impl Index {
             "DELETE FROM links WHERE id=? AND grant_id=?",
             params![t.id, b.grant],
         )?;
+        // The old protocol cannot identify paths shared with this peer.
+        // Its full scan may have used any managed copy as a second source.
+        if t.devices.len() > 1 {
+            tx.execute(
+                "DELETE FROM copies WHERE id=? AND grant_id<>?",
+                params![t.id, b.grant],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM windows WHERE id=? AND grant_id=?",
+            params![t.id, b.grant],
+        )?;
         if received {
             note(&tx, &t.id, "")?;
         }
@@ -474,6 +511,7 @@ fn inventory_options(t: &Target, platform: &Platform) -> n2k_sync::Options {
             exclude_git: t.exclude_git,
             prefer_source: true,
         }),
+        one_way: None,
         relay: None,
     }
 }

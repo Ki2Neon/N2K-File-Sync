@@ -324,7 +324,7 @@ impl Engine {
         let mut due = Vec::new();
         let mut probe = None;
         for target in data.prefs.targets.iter().filter(|t| t.enabled) {
-            for b in target.devices.iter().filter(|b| b.enabled && !b.host) {
+            for b in target.devices.iter().filter(|b| b.available() && !b.host) {
                 // An Android change query can reuse its USB session for a
                 // due transfer. Do not claim the same route or fd twice.
                 if b.link == Link::Usb && data.usb.is_some() {
@@ -858,6 +858,8 @@ mod tests {
             peer: peer.into(),
             name: peer.into(),
             mobile: host,
+            rules: Default::default(),
+            keep_expired: false,
             via: None,
             peer_root: None,
             source: None,

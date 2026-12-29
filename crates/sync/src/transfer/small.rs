@@ -1,6 +1,6 @@
 //! Independent single-block files have no checkpoint turns or conflict
 //! copies. Overlap their disk operations on Windows while
-//! keeping the wire and the published-mtime vector in agreed job order.
+//! keeping the wire and publication evidence in agreed job order.
 use std::{
     collections::VecDeque,
     sync::{atomic::Ordering, mpsc::sync_channel},
@@ -124,9 +124,9 @@ pub(super) fn receive(
     jobs: &[Job<'_>],
     monitor: &mut Monitor<'_>,
     buffers: &mut pipeline::Buffers,
-    mut published: Option<&mut Vec<Option<SystemTime>>>,
+    mut published: Option<&mut Vec<Published>>,
 ) -> Result<()> {
-    let record_time = published.is_some();
+    let record = published.is_some();
     let cancel = monitor.cancel;
     run(
         jobs,
@@ -162,11 +162,11 @@ pub(super) fn receive(
             check(cancel)?;
             check(stop)?;
             remember(job.from, hashes)?;
-            publish(stage, &dir, name, job.to.is_some(), record_time)
+            publish(stage, &dir, name, job.to.is_some(), record)
         },
-        |_, _, modified, _| {
-            if let Some(times) = &mut published {
-                times.push(modified);
+        |_, _, result, _| {
+            if let Some(items) = &mut published {
+                items.push(result);
             }
             Ok(())
         },

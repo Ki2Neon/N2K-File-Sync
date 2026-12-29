@@ -47,6 +47,11 @@ pub trait DocumentTree: Send + Sync {
     fn create_dir(&self, path: &str) -> Result<()>;
     /// Open a regular, seekable file at offset zero, with accurate metadata.
     fn open(&self, path: &str) -> Result<fs::File>;
+    /// Remove the exact regular file checked by the immediately preceding
+    /// open, or fail if its identity or version has changed. Never recursive.
+    fn remove_verified(&self, _path: &str) -> Result<()> {
+        anyhow::bail!("この保存先では安全な削除ができない")
+    }
     /// Create a new empty temporary file in the given directory.
     fn stage(&self, parent: &str) -> Result<Box<dyn DocumentStage>>;
 }
@@ -164,6 +169,10 @@ impl DocumentFolder {
         let mut file = self.tree.open(&names::join(&self.parent, name))?;
         ensure!(file.stream_position()? == 0, "ファイルの先頭を開けない");
         Ok(File::from_std(file))
+    }
+
+    pub fn remove_verified(&self, name: &str) -> Result<()> {
+        self.tree.remove_verified(&names::join(&self.parent, name))
     }
 
     pub fn stage(&self) -> Result<Box<dyn DocumentStage>> {

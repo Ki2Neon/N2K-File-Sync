@@ -3,8 +3,9 @@
 use super::*;
 use n2k_secure::{Peer, Session};
 use protocol::{Hello, read, send};
+use std::sync::mpsc;
 #[cfg(any(target_os = "android", test))]
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 
 #[cfg(not(target_os = "android"))]
 fn make_code() -> Result<String> {
@@ -120,6 +121,23 @@ impl Invite {
     }
 }
 
+// A normal first message keeps its original wire format. Only a PC waiting
+// for a phone's source asks the peer to send the offer instead.
+#[derive(Serialize, Deserialize)]
+enum First {
+    RequestSource,
+    #[serde(untagged)]
+    Offer(Offer),
+}
+
+// The TCP listener / USB host stays the PC even when the phone sends Offer.
+struct Route {
+    host: bool,
+    qr: bool,
+    addr: Option<SocketAddrV4>,
+    usb_key: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Offer {
     id: String,
@@ -176,7 +194,18 @@ impl PairTarget {
         let policy = peer_features
             .policy
             .context("相手の N2K を更新してから登録する")?;
+        let remote = peer_features.one_way.unwrap_or_default();
+        remote.validate()?;
+        ensure!(
+            !remote.active()
+                || peer_source && peer_direction != Direction::Both && self.kind == Kind::Folder,
+            "相手の送信条件が同期方向または種類と一致しない"
+        );
         if self.source {
+            ensure!(
+                !self.rules.active() || peer_features.one_way.is_some(),
+                "送信条件を利用するには相手の N2K を更新する"
+            );
             let direction = self.direction(host);
             ensure!(!host || direction == peer_direction, "同期方向が一致しない");
             Ok(direction)
@@ -192,6 +221,8 @@ impl PairTarget {
                 "同期先からだけ送信する設定は無効"
             );
             self.item.set_policy(peer_features.gitignore, policy);
+            self.rules = remote;
+            self.keep_expired &= remote.limited();
             Ok(peer_direction)
         }
     }
@@ -231,7 +262,7 @@ impl Engine {
             offer,
             busy: false,
             staging: None,
-            default_kind: None,
+            destination: None,
             #[cfg(any(target_os = "android", test))]
             folder_choice: None,
             control: control.clone(),
@@ -267,6 +298,21 @@ impl Engine {
     ) -> Result<()> {
         target.finalize_selection()?;
         ensure!(target.item.enabled, "一時停止を解除してから機器を追加する");
+        self.invite(Some(target), method, usb_id)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn receive_from_phone(&self, usb_id: Option<String>) -> Result<()> {
+        self.invite(None, Method::Qr, usb_id)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn invite(
+        &self,
+        target: Option<PairTarget>,
+        method: Method,
+        usb_id: Option<String>,
+    ) -> Result<()> {
         ensure!(
             usb_id.is_none() || method == Method::Qr,
             "USB は QR で登録する"
@@ -323,18 +369,24 @@ impl Engine {
     pub fn join(self: &Arc<Self>, id: &str, code: String) -> Result<()> {
         let mut target = PairTarget::existing(self.settings().target(id)?.clone());
         target.source = false;
-        self.join_target(target, code)
+        self.join_target(Some(target), code)
     }
 
     #[cfg(not(target_os = "android"))]
-    pub fn join_target(self: &Arc<Self>, mut target: PairTarget, code: String) -> Result<()> {
-        target.finalize_selection()?;
+    pub fn join_target(
+        self: &Arc<Self>,
+        mut target: Option<PairTarget>,
+        code: String,
+    ) -> Result<()> {
+        if let Some(t) = &mut target {
+            t.finalize_selection()?;
+            ensure!(t.item.enabled, "一時停止中の同期対象");
+        }
         let code = code.to_ascii_uppercase();
         ensure!(
             code.len() == 4 && code.bytes().all(|b| b.is_ascii_alphanumeric()),
             "半角英数字 4 文字を入力"
         );
-        ensure!(target.item.enabled, "一時停止中の同期対象");
         let control = self.begin(None, PairView::Joining("同じ LAN 上の PC を検索中…".into()))?;
         let engine = self.clone();
         thread::spawn(move || {
@@ -347,8 +399,10 @@ impl Engine {
     }
 
     #[cfg(not(target_os = "android"))]
-    fn join_code(&self, target: PairTarget, code: String, control: &Control) -> Result<()> {
-        target.item.validate(&self.live_platform()?)?;
+    fn join_code(&self, target: Option<PairTarget>, code: String, control: &Control) -> Result<()> {
+        if let Some(t) = &target {
+            t.item.validate(&self.live_platform()?)?;
+        }
         let mut found = lan::discover(self.port, false, None)?;
         found.retain(|f| is_hex(&f.ticket, 32));
 
@@ -384,10 +438,11 @@ impl Engine {
             &mut session,
             &Hello::Pair {
                 handle: found[0].ticket.clone(),
+                can_offer: false,
             },
         )?;
         n2k_secure::verify_code(&mut session, &code)?;
-        self.guest_register(&mut session, Some(target), Some(addr), false, control)
+        self.guest_register(&mut session, target, Some(addr), false, control)
     }
 
     #[cfg(all(test, not(target_os = "android")))]
@@ -399,20 +454,14 @@ impl Engine {
                 Ok::<_, anyhow::Error>(pending)
             })
             .transpose()?;
-        self.scan_target(target, Some(Kind::Folder))
+        self.scan_target(target)
     }
 
     #[cfg(any(target_os = "android", test))]
-    pub fn scan_target(
-        self: &Arc<Self>,
-        mut target: Option<PairTarget>,
-        default_kind: Option<Kind>,
-    ) -> Result<()> {
+    pub fn scan_target(self: &Arc<Self>, mut target: Option<PairTarget>) -> Result<()> {
         if let Some(pending) = &mut target {
             pending.finalize_selection()?;
             ensure!(pending.item.enabled, "一時停止を解除してから登録する");
-        } else {
-            ensure!(default_kind.is_some(), "同期する種類が未指定");
         }
         #[cfg(target_os = "android")]
         let held = target.as_ref().and_then(|draft| draft.hold.clone());
@@ -429,7 +478,6 @@ impl Engine {
                 .filter(|p| p.control.same(&control))
                 .context("登録が中止された")?;
             pair.scans = Some(tx);
-            pair.default_kind = default_kind;
         }
         #[cfg(target_os = "android")]
         if let Err(e) = platform::scan_start() {
@@ -507,6 +555,7 @@ impl Engine {
                     &mut session,
                     &Hello::Pair {
                         handle: invite.handle,
+                        can_offer: true,
                     },
                 )?;
                 n2k_secure::confirm_qr(&mut session, &invite.secret, |_| confirm())?;
@@ -525,6 +574,7 @@ impl Engine {
                         &mut session,
                         &Hello::Pair {
                             handle: invite.handle,
+                            can_offer: true,
                         },
                     )?;
                     n2k_secure::confirm_qr(&mut session, &invite.secret, |_| confirm())?;
@@ -583,6 +633,7 @@ impl Engine {
         &self,
         session: &mut Session<S>,
         handle: &str,
+        can_offer: bool,
         addr: Option<SocketAddrV4>,
         control: &Control,
     ) -> Result<()> {
@@ -601,7 +652,7 @@ impl Engine {
             pair.control = control.clone();
             ticket.clone()
         };
-        let result = self.prove_host(session, &ticket, addr, control);
+        let result = self.prove_host(session, &ticket, can_offer, addr, control);
         if let Err(e) = &result {
             let mut data = self.inner();
             if let Some(pair) = data.pair.as_mut().filter(|p| p.control.same(control)) {
@@ -634,6 +685,7 @@ impl Engine {
         &self,
         session: &mut Session<S>,
         ticket: &Ticket,
+        can_offer: bool,
         addr: Option<SocketAddrV4>,
         control: &Control,
     ) -> Result<()> {
@@ -664,7 +716,29 @@ impl Engine {
         }
         control.check()?;
         control.timeout(180)?;
-        let mut local = ticket.target.clone();
+        let route = Route {
+            host: true,
+            qr: ticket.method == Method::Qr,
+            addr,
+            usb_key: ticket.usb_key.clone(),
+        };
+        if let Some(target) = &ticket.target {
+            return self.send_offer(session, target.clone(), route, control);
+        }
+        ensure!(route.qr && can_offer, "スマホの N2K を更新してから登録する");
+        send(session, &First::RequestSource)?;
+        let offer: Offer =
+            read(session).context("スマホで「同期を始める」から同期する項目を選ぶ")?;
+        self.accept_offer(session, offer, None, route, control)
+    }
+
+    fn send_offer<S: Read + Write>(
+        &self,
+        session: &mut Session<S>,
+        mut local: PairTarget,
+        route: Route,
+        control: &Control,
+    ) -> Result<()> {
         local.validate_selection()?;
         local.item.validate(&self.live_platform()?)?;
         let grant = random_hex(16)?;
@@ -682,20 +756,27 @@ impl Engine {
                 kind: local.kind,
                 source: local.source,
                 prefer_source: local.prefer_source,
-                direction: local.direction(true),
-                features: local.item.features(self.inner().prefs.instant),
+                direction: local.direction(route.host),
+                features: local
+                    .item
+                    .features(self.inner().prefs.instant)
+                    .with_rules(local.rules),
             },
         )?;
         {
             let mut data = self.inner();
             control.check()?;
-            data.status.pair = PairView::Joining("相手の保存先を確認中…".into());
+            data.status.pair = PairView::Joining(if local.source {
+                "相手の保存先を確認中…".into()
+            } else {
+                "相手の登録を確認中…".into()
+            });
             self.publish();
         }
         let guest: Accept =
             read(session).context("相手の登録を確認できない。同じ版の N2K でやり直す")?;
         ensure!(
-            guest.mobile == (ticket.method == Method::Qr),
+            guest.mobile == (route.host && route.qr),
             "登録方法と接続した機器の種類が一致しない"
         );
         ensure!(
@@ -722,30 +803,41 @@ impl Engine {
             local.source = false;
             local.item.validate(&self.live_platform()?)?;
         }
-        let direction = local.agree(true, guest.source, guest.direction, guest.features)?;
+        let direction = local.agree(route.host, guest.source, guest.direction, guest.features)?;
         ensure!(
-            !local.source || guest.prefer_source == local.prefer_source,
-            "初回の優先設定が一致しない"
+            !local.source
+                || (guest.prefer_source == local.prefer_source && direction == guest.direction),
+            "同期方向または初回の優先設定が一致しない"
         );
         if let Some(file) = &guest.file {
             local.item.limit_to(file)?;
         }
+        if !local.source {
+            self.confirm_rules(&mut local, &session.peer, control)?;
+        }
+        let addr = route.addr;
         let binding = Binding {
             peer: session.peer.id.clone(),
             name: session.peer.name.clone(),
             mobile: guest.mobile,
             via: None,
             peer_root: None,
-            host: true,
+            host: route.host,
             source: Some(local.source),
+            rules: local.rules,
+            keep_expired: local.keep_expired,
             prefer_source: guest.prefer_source,
             remote: guest.id,
             grant,
             direction,
-            link: ticket.link,
+            link: if addr.is_some() { Link::Lan } else { Link::Usb },
             address: addr.map(|a| a.ip().to_string()).unwrap_or_default(),
-            port: self.port,
-            usb_key: ticket.usb_key.clone(),
+            port: if route.host {
+                self.port
+            } else {
+                addr.map(|a| a.port()).unwrap_or(self.port)
+            },
+            usb_key: route.usb_key,
             remote_features: Some(guest.features),
             excluded: false,
             enabled: true,
@@ -766,7 +858,34 @@ impl Engine {
         control: &Control,
     ) -> Result<()> {
         control.timeout(180)?;
-        let offer: Offer = read(session).context("接続先の N2K を更新して登録し直す")?;
+        let route = Route {
+            host: false,
+            qr: mobile,
+            addr,
+            usb_key: None,
+        };
+        match read(session).context("接続先の N2K を更新して登録し直す")? {
+            First::RequestSource => {
+                ensure!(mobile, "スマホ以外からの登録要求");
+                let source = target
+                    .filter(|t| t.source)
+                    .context("両方が受信待ち。スマホの「同期を始める」から対象を選ぶ")?;
+                #[cfg(target_os = "android")]
+                platform::scan_state(7, "")?;
+                self.send_offer(session, source, route, control)
+            }
+            First::Offer(offer) => self.accept_offer(session, offer, target, route, control),
+        }
+    }
+
+    fn accept_offer<S: Read + Write>(
+        &self,
+        session: &mut Session<S>,
+        offer: Offer,
+        target: Option<PairTarget>,
+        route: Route,
+        control: &Control,
+    ) -> Result<()> {
         ensure!(
             is_hex(&offer.id, 32) && is_hex(&offer.grant, 32) && offer.label.len() <= 1024,
             "相手の登録内容が不正"
@@ -783,14 +902,6 @@ impl Engine {
                 offer.kind == chosen.kind,
                 "相手と同期対象の種類が異なる。ファイルかフォルダーかを確認する"
             );
-        } else {
-            ensure!(
-                self.inner()
-                    .pair
-                    .as_ref()
-                    .is_some_and(|p| p.control.same(control) && p.default_kind == Some(offer.kind)),
-                "相手と同期対象の種類が異なる。ファイルかフォルダーかを確認する"
-            );
         }
         // Re-scanning an existing pair should never create a second inbox
         // or silently move a grant from a different local location.
@@ -799,6 +910,7 @@ impl Engine {
                 .is_some_and(|b| b.remote == offer.id)
         });
         let mut inbox = NewInbox::default();
+        let ask = target.is_none() && existing.is_none();
         let mut local = match (existing, target) {
             (Some(previous), Some(chosen)) if previous.id != chosen.item.id => {
                 // Only an exact re-scan of the same single-file link may
@@ -821,11 +933,16 @@ impl Engine {
                 pending.source = false;
                 pending
             }
-            (None, None) => self.inbox_target(&offer, &session.peer.name, control, &mut inbox)?,
+            (None, None) => {
+                self.destination(&offer, &session.peer, route.host, control, &mut inbox)?
+            }
         };
         local.validate_selection()?;
         ensure!(offer.kind == local.kind, "登録済みの項目と種類が異なる");
-        let direction = local.agree(false, offer.source, offer.direction, offer.features)?;
+        let direction = local.agree(route.host, offer.source, offer.direction, offer.features)?;
+        if !ask && !local.source {
+            self.confirm_rules(&mut local, &session.peer, control)?;
+        }
         let prefer_source = if local.source {
             local.prefer_source
         } else {
@@ -835,6 +952,10 @@ impl Engine {
             item: mut target,
             previous,
             source,
+            rules,
+            keep_expired,
+            #[cfg(target_os = "android")]
+                hold: _hold,
             ..
         } = local;
         target.validate(&self.live_platform()?)?;
@@ -857,29 +978,38 @@ impl Engine {
             id: target.id.clone(),
             previous_host,
             grant: offer.grant.clone(),
-            mobile,
+            mobile: !route.host && route.qr,
             source,
             prefer_source,
             direction,
             file: (!target.directory()).then(|| target.label()),
-            features: target.features(self.inner().prefs.instant),
+            features: target
+                .features(self.inner().prefs.instant)
+                .with_rules(if source { rules } else { Default::default() }),
         };
+        let addr = route.addr;
         let binding = Binding {
             peer: session.peer.id.clone(),
             name: session.peer.name.clone(),
-            mobile: false,
+            mobile: route.host && route.qr,
             via: None,
             peer_root: None,
-            host: false,
+            host: route.host,
             source: Some(source),
+            rules,
+            keep_expired,
             prefer_source,
             remote,
             grant: offer.grant,
             direction,
             link: if addr.is_some() { Link::Lan } else { Link::Usb },
             address: addr.map(|a| a.ip().to_string()).unwrap_or_default(),
-            port: addr.map(|a| a.port()).unwrap_or(self.port),
-            usb_key: None,
+            port: if route.host {
+                self.port
+            } else {
+                addr.map(|a| a.port()).unwrap_or(self.port)
+            },
+            usb_key: route.usb_key,
             remote_features: Some(offer.features),
             excluded: false,
             enabled: true,
@@ -892,6 +1022,154 @@ impl Engine {
         session.finish()?;
         self.registered(control, pending, &session.peer)?;
         inbox.0 = None;
+        Ok(())
+    }
+
+    /// The picker is asynchronous, including when Android recreated the view.
+    /// Its result belongs only to the authenticated invitation that opened it.
+    pub fn choose_destination(&self, expires: Instant, choice: SaveTo, keep_expired: bool) {
+        let mut data = self.inner();
+        if let Some(tx) = data
+            .pair
+            .as_mut()
+            .filter(|p| p.expires == expires && expires > Instant::now())
+            .and_then(|p| p.destination.take())
+        {
+            data.status.pair = PairView::Joining("保存先を確認中…".into());
+            self.publish();
+            // Releasing an unused Android grant can take the engine lock.
+            drop(data);
+            let _ = tx.try_send((choice, keep_expired));
+        }
+    }
+
+    fn ask_destination(
+        &self,
+        control: &Control,
+        view: impl FnOnce(Instant) -> PairView,
+    ) -> Result<(SaveTo, bool)> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut state = self.inner();
+            let pair = state
+                .pair
+                .as_mut()
+                .filter(|p| p.control.same(control) && p.expires > Instant::now())
+                .context("登録が中止された")?;
+            control.check()?;
+            pair.destination = Some(tx);
+            state.status.pair = view(pair.expires);
+            self.publish();
+        }
+        #[cfg(target_os = "android")]
+        platform::scan_state(7, "")?;
+        let result = rx.recv().context("保存先の選択を中止した")?;
+        control.check()?;
+        Ok(result)
+    }
+
+    fn destination(
+        &self,
+        offer: &Offer,
+        peer: &Peer,
+        host: bool,
+        control: &Control,
+        _inbox: &mut NewInbox,
+    ) -> Result<PairTarget> {
+        let rules = offer.features.one_way.unwrap_or_default();
+        rules.validate()?;
+        let both = offer.direction == Direction::Both;
+        ensure!(
+            offer.source
+                && offer.features.policy.is_some()
+                && (both
+                    || offer.direction
+                        == if host {
+                            Direction::Pc
+                        } else {
+                            Direction::Phone
+                        })
+                && (!rules.active() || !both && offer.kind == Kind::Folder),
+            "同期元の設定を確認できない。両端の N2K を更新する"
+        );
+        let (choice, keep) = self.ask_destination(control, |expires| PairView::Destination {
+            label: offer.label.clone(),
+            kind: offer.kind,
+            peer: peer.name.clone(),
+            both,
+            rules,
+            keep_expired: false,
+            fixed: None,
+            expires,
+        })?;
+        let mut local = match choice {
+            SaveTo::Folder {
+                profile,
+                #[cfg(target_os = "android")]
+                hold,
+            } => {
+                #[cfg(target_os = "android")]
+                let profile = {
+                    let mut profile = profile;
+                    let uri = profile.tree_uri.as_deref().context("保存先の許可が必要")?;
+                    profile.root = platform::tree_label(uri)?.into();
+                    profile
+                };
+                #[allow(unused_mut)]
+                let mut target = self.prepare(profile, offer.kind, false)?;
+                #[cfg(target_os = "android")]
+                {
+                    target.hold = hold;
+                }
+                target
+            }
+            #[cfg(any(target_os = "android", test))]
+            SaveTo::Inbox {
+                #[cfg(target_os = "android")]
+                hold,
+            } => {
+                #[cfg(target_os = "android")]
+                if let Some(grant) = hold {
+                    platform::prepare_inbox(&grant.0)?;
+                }
+                self.inbox_target(offer, &peer.name, control, _inbox)?
+            }
+            SaveTo::Fixed => bail!("登録済みの保存先がない"),
+        };
+        local.keep_expired = keep && rules.limited();
+        Ok(local)
+    }
+
+    // An explicitly selected target already has a destination. Only a new
+    // restriction or deletion policy needs a decision from this receiver.
+    fn confirm_rules(&self, local: &mut PairTarget, peer: &Peer, control: &Control) -> Result<()> {
+        if !local.rules.active() {
+            return Ok(());
+        }
+        let previous = local
+            .item
+            .binding(&peer.id)
+            .filter(|d| d.source == Some(false));
+        let keep_expired = previous.is_some_and(|d| d.keep_expired) && local.rules.limited();
+        if previous.is_some_and(|d| d.rules == local.rules) {
+            local.keep_expired = keep_expired;
+            return Ok(());
+        }
+        let (choice, keep) = self.ask_destination(control, |expires| PairView::Destination {
+            label: local.item.label(),
+            kind: local.kind,
+            peer: peer.name.clone(),
+            both: false,
+            rules: local.rules,
+            keep_expired,
+            fixed: Some(local.item.profile.root.display().to_string()),
+            expires,
+        })?;
+        ensure!(
+            matches!(choice, SaveTo::Fixed),
+            "登録済みの保存先は変更できない"
+        );
+        local.keep_expired = keep && local.rules.limited();
         Ok(())
     }
 
@@ -936,6 +1214,7 @@ impl Engine {
         Ok(reuse)
     }
 
+    #[cfg(any(target_os = "android", test))]
     fn inbox_target(
         &self,
         offer: &Offer,

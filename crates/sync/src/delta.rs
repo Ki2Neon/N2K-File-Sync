@@ -2,7 +2,7 @@
 //! enumerates the parents and reads every selected file from its own storage.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{BufReader, Read, Write},
     sync::atomic::AtomicBool,
     time::SystemTime,
@@ -17,6 +17,7 @@ use crate::{
     manifest::{Budget, Entry, MAX_ENTRIES, MAX_NAMES, Manifest},
     names,
     plan::Plan,
+    transfer::Published,
     wire,
 };
 
@@ -44,6 +45,23 @@ pub struct DeltaReport {
     pub checked: Vec<String>,
     /// Names created or replaced here, including local conflict copies.
     pub received: Vec<String>,
+    /// Originals newly created here, excluding replacements, directories,
+    /// and conflict copies. Only populated after successful publication.
+    pub created_files: Vec<String>,
+    /// Local identity at publication, never sampled after an entire session.
+    /// Missing evidence cannot authorize cleanup, even for a newly created file.
+    pub published_versions: HashMap<String, [u8; 32]>,
+    /// Complete, Git-approved sender inventory for the negotiated one-way
+    /// selection. None on idle, excluded, and ordinary syncs.
+    pub source_files: Option<Vec<crate::SourceFile>>,
+    /// Approved receiver files absent from the sender's complete inventory.
+    /// Files excluded by Git rules or age/size are never classified as absent.
+    pub source_absent: Vec<String>,
+    /// Git-approved regular files already present on the receiver *before*
+    /// publication. A name missing on both sides may just be Git-ignored.
+    pub receiver_existing: Option<Vec<String>>,
+    /// Sender clock used for the age cutoff, never the receiving device clock.
+    pub source_time: Option<SystemTime>,
     /// Local file contents after successful publication.
     pub files: Vec<IndexedFile>,
 }
@@ -55,7 +73,7 @@ impl DeltaReport {
         plan: &Plan<'_>,
         mine: &Manifest,
         theirs: &Manifest,
-        published: Vec<Option<SystemTime>>,
+        published: Vec<Published>,
     ) -> Self {
         let mut contents = BTreeMap::new();
         for (path, entry) in mine {
@@ -69,9 +87,19 @@ impl DeltaReport {
             .iter()
             .map(|&s| s.to_owned())
             .collect::<Vec<_>>();
+        let mut created_files = Vec::new();
+        let mut published_versions = HashMap::new();
         debug_assert_eq!(receive.jobs.len(), published.len());
-        for (job, modified) in receive.jobs.iter().zip(published) {
+        for (job, Published { modified, version }) in receive.jobs.iter().zip(published) {
             received.push(job.target.clone());
+            if job.target == job.source {
+                if job.to.is_none() {
+                    created_files.push(job.target.clone());
+                }
+                if let Some(version) = version {
+                    published_versions.insert(job.target.clone(), version);
+                }
+            }
             contents.insert(&job.target, (job.from, modified));
             if let (Some(name), Some(old)) = (&job.backup, job.to) {
                 received.push(name.clone());
@@ -107,7 +135,10 @@ impl DeltaReport {
             full,
             checked,
             received,
+            created_files,
+            published_versions,
             files,
+            ..Self::default()
         }
     }
 }

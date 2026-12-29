@@ -1,5 +1,6 @@
 package io.n2k.sync
 
+import android.Manifest
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.app.Notification
@@ -10,9 +11,12 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.content.edit
 
 /** Keeps the Rust device listener alive with or without a Dioxus window. */
@@ -28,65 +32,13 @@ class SyncService : Service() {
     fun openTree(uri: String): DocumentTree = device.openTree(uri)
     fun openUsb(): Int = device.openUsb()
 
-    private fun promote() {
+    private fun promote(resident: Boolean) {
         val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(
-            NotificationChannel(CHANNEL, "自動同期", NotificationManager.IMPORTANCE_LOW)
-        )
-        val open = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            }, PendingIntent.FLAG_IMMUTABLE
-        )
-        val stop = PendingIntent.getService(
-            this, 1, Intent(this, SyncService::class.java).setAction(STOP),
-            PendingIntent.FLAG_IMMUTABLE
-        )
-        val notification = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_sync_notification)
-            .setContentTitle("自動同期を待機中")
-            .setContentText("登録した機器との接続を待ち受けています")
-            .setContentIntent(open)
-            .setCategory(Notification.CATEGORY_SERVICE)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setShowWhen(false)
-            .addAction(Notification.Action.Builder(null, "自動同期を停止", stop).build())
-            .apply {
-                if (Build.VERSION.SDK_INT >= 31) {
-                    setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-                }
-            }.build()
+        ensureChannel(manager)
+        manager.cancel(TEMPORARY)
+        val notification = notification(this, resident)
         startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         notificationHidden = !manager.areNotificationsEnabled()
-    }
-
-    override fun onCreate() {
-        super.onCreate()
-        if (!enabled(this)) {
-            stopSelf()
-            return
-        }
-        try {
-            // Promote before loading the library or doing any native work.
-            promote()
-            System.loadLibrary("n2k")
-            running = true
-            nativeService(true)
-            error = ""
-            announce(this)
-        } catch (_: LinkageError) {
-            failed("同期機能を読み込めない。アプリを更新して再起動")
-        } catch (_: RuntimeException) {
-            failed("Android が待受を開始できない。バックグラウンド実行の設定を確認")
-        }
-    }
-
-    private fun failed(message: String) {
-        running = false
-        error = message
-        announce(this)
-        stopSelf()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -95,25 +47,42 @@ class SyncService : Service() {
             // in the Rust settings and in the boot receiver's preference.
             remember(this, false)
             nativeStop()
+            transfer = null
         }
-        if (!running || !enabled(this)) {
-            stopSelf()
+        val resident = enabled(this)
+        if (!resident && transfer == null) {
+            stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (notificationHidden && getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
-            try {
-                promote()
-                error = ""
-            } catch (_: RuntimeException) {
-                error = NOTIFICATION_ERROR
+        try {
+            // A manual request needs foreground priority while connected, but
+            // must not enable the listener or change the boot preference.
+            promote(resident)
+            temporary = !resident
+            if (resident && !running) {
+                System.loadLibrary("n2k")
+                running = true
+                nativeService(true)
             }
-            announce(this)
+            if (resident) {
+                error = ""
+                announce(this)
+            }
+            return if (resident) START_STICKY else START_NOT_STICKY
+        } catch (_: LinkageError) {
+            error = "同期機能を読み込めない。アプリを更新して再起動"
+        } catch (_: RuntimeException) {
+            error = "Android が待受を開始できない。バックグラウンド実行の設定を確認"
         }
-        // A system restart can have a null Intent and no activity.
-        return START_STICKY
+        running = false
+        temporary = false
+        announce(this)
+        stopSelf(startId)
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        temporary = false
         if (running) {
             running = false
             nativeService(false)
@@ -129,6 +98,7 @@ class SyncService : Service() {
     companion object {
         private const val CHANNEL = "sync"
         private const val NOTIFICATION = 1
+        private const val TEMPORARY = 2
         private const val NOTIFICATION_ERROR = "通知を更新できない。アプリの設定から自動同期を再度オンにする"
         private const val STOP = "io.n2k.sync.STOP"
         const val CHANGED = "io.n2k.sync.RESIDENT_CHANGED"
@@ -136,7 +106,95 @@ class SyncService : Service() {
         @Volatile var running = false
             private set
         @Volatile private var error = ""
+        private var temporary = false
         private var notificationHidden = false
+        private val main = Handler(Looper.getMainLooper())
+        private data class Progress(val title: String, val text: String, val percent: Int)
+        private var transfer: Progress? = null
+
+        private fun ensureChannel(manager: NotificationManager) {
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL, "同期", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+
+        private fun notification(context: Context, resident: Boolean, foreground: Boolean = true): Notification {
+            val open = PendingIntent.getActivity(
+                context, 0, Intent(context, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }, PendingIntent.FLAG_IMMUTABLE
+            )
+            val current = transfer
+            return Notification.Builder(context, CHANNEL)
+                .setSmallIcon(R.drawable.ic_sync_notification)
+                .setContentTitle(current?.title ?: "自動同期を待機中")
+                .setContentText(current?.text ?: "登録した機器との接続を待ち受けています")
+                .setContentIntent(open)
+                .setCategory(if (current == null) Notification.CATEGORY_SERVICE else Notification.CATEGORY_PROGRESS)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .apply {
+                    if (current != null) {
+                        setProgress(100, current.percent.coerceIn(0, 100), current.percent < 0)
+                    }
+                    if (resident) {
+                        val stop = PendingIntent.getService(
+                            context, 1, Intent(context, SyncService::class.java).setAction(STOP),
+                            PendingIntent.FLAG_IMMUTABLE
+                        )
+                        addAction(Notification.Action.Builder(null, "自動同期を停止", stop).build())
+                    }
+                    if (!foreground) {
+                        // Fallback if Android refused foreground promotion.
+                        setTimeoutAfter(15_000)
+                    } else if (Build.VERSION.SDK_INT >= 31) {
+                        setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+                    }
+                }.build()
+        }
+
+        // Rust sends one update per second, independently of the WebView.
+        // Serialize with foreground-service startup, shutdown and permission changes.
+        fun updateProgress(context: Context, title: String, text: String, percent: Int) {
+            main.post {
+                val previous = transfer
+                transfer = if (title.isEmpty()) null else Progress(title, text, percent)
+                val manager = context.getSystemService(NotificationManager::class.java)
+                try {
+                    if (!running && transfer == null) {
+                        manager.cancel(TEMPORARY)
+                        if (temporary && !enabled(context)) {
+                            temporary = false
+                            context.stopService(Intent(context, SyncService::class.java))
+                        }
+                        return@post
+                    }
+                    val foreground = running || temporary
+                    if (!foreground && previous == null) {
+                        // Permission to show notifications is independent from
+                        // foreground execution. Try even if the user declined it.
+                        val started = runCatching {
+                            context.startForegroundService(Intent(context, SyncService::class.java))
+                        }.getOrNull()
+                        if (started != null) return@post
+                    }
+                    if (Build.VERSION.SDK_INT >= 33 &&
+                        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notificationHidden = true
+                        return@post
+                    }
+                    if (foreground && previous == transfer && !notificationHidden) return@post
+                    if (!foreground) ensureChannel(manager)
+                    manager.notify(if (foreground) NOTIFICATION else TEMPORARY, notification(context, running, foreground))
+                    notificationHidden = !manager.areNotificationsEnabled()
+                } catch (_: RuntimeException) {
+                    // Posting a notification must never interrupt the transfer.
+                    notificationHidden = true
+                }
+            }
+        }
 
         private fun prefs(context: Context) =
             context.getSharedPreferences("sync", Context.MODE_PRIVATE)
@@ -158,7 +216,7 @@ class SyncService : Service() {
             remember(context, enabled)
             error = ""
             if (enabled) start(context)
-            else context.stopService(Intent(context, SyncService::class.java))
+            else if (!temporary || transfer == null) context.stopService(Intent(context, SyncService::class.java))
         }
 
         fun restore(context: Context, action: String?) {
@@ -188,7 +246,7 @@ class SyncService : Service() {
         // Android does not retroactively show a notification posted before
         // the first permission grant. Repost only on a change of permission.
         fun refreshNotification(context: Context) {
-            if (!running) return
+            if (!running && !temporary) return
             if (!context.getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
                 notificationHidden = true
             } else if (notificationHidden) {

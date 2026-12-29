@@ -4,12 +4,17 @@ mod art;
 mod dialogs;
 mod home;
 mod library;
+mod limits;
 #[cfg(target_os = "android")]
 mod picker;
 
 use anyhow::Result;
 use dioxus::{core::spawn_forever, prelude::*};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crate::{
     data::{Entry, Link, Profile, Settings, Target, Theme, bytes, speed},
@@ -32,7 +37,8 @@ enum Modal {
     #[default]
     None,
     Add,
-    Start(Kind),
+    #[cfg(not(target_os = "android"))]
+    Receive(Method),
     Connect(Box<service::PairTarget>),
     #[cfg(not(target_os = "android"))]
     Usb(String, String),
@@ -49,9 +55,10 @@ enum Modal {
 }
 
 enum FolderAction {
-    Sync(Kind, bool),
+    Sync(Kind),
+    Receive(Instant, bool),
     #[cfg(target_os = "android")]
-    Authorize(Kind),
+    Authorize(Instant, bool),
     Relocate(Box<Target>),
 }
 
@@ -71,8 +78,7 @@ struct Destination {
 enum Selection {
     Draft(Box<service::PairTarget>),
     Confirm(Arc<Destination>),
-    #[cfg(target_os = "android")]
-    Authorized(Kind),
+    Received,
 }
 
 #[derive(Clone, Copy)]
@@ -151,11 +157,24 @@ impl Ui {
         }
     }
 
-    fn start(mut self, kind: Kind) {
-        if !MOBILE && kind == Kind::Folder {
-            self.pick_as(FolderAction::Sync(kind, true));
-        } else {
-            self.modal.set(Modal::Start(kind));
+    #[cfg(not(target_os = "android"))]
+    fn receive(mut self, method: Method) {
+        self.modal.set(Modal::Receive(method));
+    }
+
+    #[cfg(target_os = "android")]
+    fn receive(self, method: Method) {
+        debug_assert_eq!(method, Method::Qr);
+        self.pairing(self.engine.scan_target(None));
+    }
+
+    fn pairing(mut self, result: Result<()>) {
+        match result {
+            Ok(()) => {
+                self.modal.set(Modal::Pair);
+                self.refresh();
+            }
+            Err(e) => self.error(e),
         }
     }
 
@@ -168,7 +187,7 @@ impl Ui {
             Kind::File
         };
         profile.root = path;
-        self.process_selection(profile, FolderAction::Sync(kind, true));
+        self.process_selection(profile, FolderAction::Sync(kind));
     }
 
     fn process_selection(mut self, mut profile: Profile, action: FolderAction) {
@@ -184,22 +203,30 @@ impl Ui {
                     .clone()
                     .map(|uri| Arc::new(service::FolderGrant(uri)));
                 #[cfg(target_os = "android")]
-                if let FolderAction::Authorize(kind) = action {
-                    platform::prepare_inbox(
-                        profile
-                            .tree_uri
-                            .as_deref()
-                            .ok_or_else(|| anyhow::anyhow!("Documents の許可が必要"))?,
-                    )?;
-                    return Ok(Selection::Authorized(kind));
+                if let FolderAction::Authorize(expires, keep) = action {
+                    self.engine
+                        .choose_destination(expires, service::SaveTo::Inbox { hold }, keep);
+                    return Ok(Selection::Received);
+                }
+                if let FolderAction::Receive(expires, keep) = action {
+                    self.engine.choose_destination(
+                        expires,
+                        service::SaveTo::Folder {
+                            profile,
+                            #[cfg(target_os = "android")]
+                            hold,
+                        },
+                        keep,
+                    );
+                    return Ok(Selection::Received);
                 }
                 if let Some(uri) = &profile.tree_uri {
                     profile.root = platform::tree_label(uri)?.into();
                 }
                 Ok(match action {
-                    FolderAction::Sync(kind, source) => {
+                    FolderAction::Sync(kind) => {
                         #[allow(unused_mut)]
-                        let mut draft = self.engine.prepare(profile, kind, source)?;
+                        let mut draft = self.engine.prepare(profile, kind, true)?;
                         #[cfg(target_os = "android")]
                         {
                             draft.hold = hold;
@@ -207,7 +234,8 @@ impl Ui {
                         Selection::Draft(Box::new(draft))
                     }
                     #[cfg(target_os = "android")]
-                    FolderAction::Authorize(_) => unreachable!(),
+                    FolderAction::Authorize(..) => unreachable!(),
+                    FolderAction::Receive(..) => unreachable!(),
                     FolderAction::Relocate(before) => Selection::Confirm(Arc::new(Destination {
                         before: *before,
                         profile,
@@ -221,8 +249,7 @@ impl Ui {
             match result {
                 Ok(Ok(Selection::Draft(t))) => self.modal.set(Modal::Connect(t)),
                 Ok(Ok(Selection::Confirm(dest))) => self.modal.set(Modal::Relocate(dest)),
-                #[cfg(target_os = "android")]
-                Ok(Ok(Selection::Authorized(kind))) => self.scan_inbox(kind),
+                Ok(Ok(Selection::Received)) => self.refresh(),
                 Ok(Err(e)) => self.error(e),
                 Err(e) => self.error(e),
             }
@@ -276,23 +303,27 @@ impl Ui {
         }
         #[cfg(not(target_os = "android"))]
         {
-            if !matches!(*self.modal.peek(), Modal::Connect(_)) {
+            if !matches!(*self.modal.peek(), Modal::Connect(_) | Modal::Pair) {
                 self.modal.set(Modal::None);
             }
             self.busy.set(true);
             spawn_forever(async move {
                 let dialog = rfd::AsyncFileDialog::new();
                 let path = match &action {
-                    FolderAction::Sync(Kind::File, true) => {
+                    FolderAction::Sync(Kind::File) => {
                         dialog.set_title("同期するファイルを選択").pick_file().await
                     }
-                    FolderAction::Sync(_, source) => {
-                        let title = if *source {
-                            "同期するフォルダーを選択"
-                        } else {
-                            "受信したデータを保存するフォルダーを選択"
-                        };
-                        dialog.set_title(title).pick_folder().await
+                    FolderAction::Sync(Kind::Folder) => {
+                        dialog
+                            .set_title("同期するフォルダーを選択")
+                            .pick_folder()
+                            .await
+                    }
+                    FolderAction::Receive(..) => {
+                        dialog
+                            .set_title("受信したデータを保存するフォルダーを選択")
+                            .pick_folder()
+                            .await
                     }
                     FolderAction::Relocate(old) => {
                         let mut dialog = dialog.set_title("新しい保存先を選択");
@@ -312,7 +343,7 @@ impl Ui {
         }
         #[cfg(target_os = "android")]
         {
-            if matches!(action, FolderAction::Sync(Kind::File, true)) {
+            if matches!(action, FolderAction::Sync(Kind::File)) {
                 self.modal.set(Modal::Browse);
                 return;
             }
@@ -320,8 +351,14 @@ impl Ui {
                 FolderAction::Relocate(t) => t.profile.tree_uri.clone(),
                 _ => None,
             };
-            let inbox = matches!(action, FolderAction::Authorize(_));
-            *PICKER.lock().unwrap() = Some(action);
+            let inbox = matches!(action, FolderAction::Authorize(..));
+            {
+                let mut active = PICKER.lock().unwrap();
+                if active.is_some() {
+                    return;
+                }
+                *active = Some(action);
+            }
             let result = if inbox {
                 platform::choose_inbox()
             } else {
@@ -329,9 +366,17 @@ impl Ui {
             };
             if let Err(e) = result {
                 *PICKER.lock().unwrap() = None;
-                self.error(e);
+                self.picker_error(e);
             }
         }
+    }
+
+    #[cfg(target_os = "android")]
+    fn picker_error(self, e: impl std::fmt::Display) {
+        if *self.modal.peek() == Modal::Pair {
+            self.engine.cancel_pair();
+        }
+        self.error(e);
     }
 
     #[cfg(target_os = "android")]
@@ -344,6 +389,15 @@ impl Ui {
             return;
         }
         let action = PICKER.lock().unwrap().take();
+        if let Some(FolderAction::Receive(deadline, _) | FolderAction::Authorize(deadline, _)) =
+            &action
+            && !matches!(self.engine.snapshot().1.pair, PairView::Destination { expires, .. } if *deadline == expires)
+        {
+            if let Ok(Some(Some(uri))) = result {
+                drop(service::FolderGrant(uri));
+            }
+            return;
+        }
         match result {
             Ok(Some(Some(uri))) => {
                 if let Some(action) = action {
@@ -355,22 +409,20 @@ impl Ui {
                 }
             }
             Ok(_) => (),
-            Err(e) => self.error(e),
+            Err(e) if action.is_some() => self.picker_error(e),
+            Err(_) => (),
         }
     }
 
     #[cfg(target_os = "android")]
-    fn scan_inbox(mut self, kind: Kind) {
+    fn receive_inbox(self, expires: Instant, keep: bool) {
         match platform::inbox_authorized() {
-            Ok(false) => self.pick_as(FolderAction::Authorize(kind)),
-            Ok(true) => match self.engine.scan_target(None, Some(kind)) {
-                Ok(()) => {
-                    self.modal.set(Modal::Pair);
-                    self.refresh();
-                }
-                Err(e) => self.error(e),
-            },
-            Err(e) => self.error(e),
+            Ok(false) => self.pick_as(FolderAction::Authorize(expires, keep)),
+            Ok(true) => {
+                self.engine
+                    .choose_destination(expires, service::SaveTo::Inbox { hold: None }, keep)
+            }
+            Err(e) => self.picker_error(e),
         }
     }
 
@@ -408,7 +460,7 @@ impl Ui {
                 self.open(id.clone());
                 self.notify(format!("{name} を登録した"));
             }
-            PairView::Failed(_) => self.modal.set(Modal::Pair),
+            PairView::Failed(_) | PairView::Destination { .. } => self.modal.set(Modal::Pair),
             #[cfg(any(target_os = "android", test))]
             PairView::ExistingFolder { .. } => self.modal.set(Modal::Pair),
             #[cfg(target_os = "android")]

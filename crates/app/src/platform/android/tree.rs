@@ -267,6 +267,19 @@ impl DocumentTree for AndroidTree {
         })
     }
 
+    fn remove_verified(&self, path: &str) -> Result<()> {
+        call(&self.0, |env, tree| {
+            let path = env.new_string(path)?;
+            env.call_method(
+                tree,
+                "removeVerified",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&path)],
+            )?;
+            Ok(())
+        })
+    }
+
     fn stage(&self, parent: &str) -> Result<Box<dyn DocumentStage>> {
         let mut random = [0_u8; 16];
         getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("一時名を作成できない {e}"))?;

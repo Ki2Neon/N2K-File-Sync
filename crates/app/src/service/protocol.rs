@@ -18,6 +18,8 @@ pub(super) enum Hello {
     },
     Pair {
         handle: String,
+        #[serde(default)]
+        can_offer: bool,
     },
     UsbWatch {
         grants: Vec<String>,
@@ -62,6 +64,49 @@ pub(super) fn read<S: Read + ?Sized, T: DeserializeOwned>(stream: &mut S) -> Res
 
 fn link(addr: Option<SocketAddrV4>) -> Link {
     if addr.is_some() { Link::Lan } else { Link::Usb }
+}
+
+// When a receiver later enables a retention window, its filesystem mtime
+// is the delivery date, not the source date. Use only the approved, ordered
+// path list, never accept additional names. Active windows already carry
+// sender timestamps in their pre-transfer exchange.
+fn receipt_times<S: Read + Write>(
+    stream: &mut S,
+    detail: &n2k_sync::DeltaReport,
+    sender: bool,
+) -> Result<HashMap<String, i64>> {
+    let mut times = HashMap::new();
+    if detail.checked.is_empty() {
+        return Ok(times);
+    }
+    if sender {
+        let files = detail
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.modified))
+            .collect::<HashMap<_, _>>();
+        let mut out = std::io::BufWriter::new(stream);
+        for path in &detail.checked {
+            let time = files
+                .get(path.as_str())
+                .copied()
+                .flatten()
+                .and_then(n2k_sync::inventory::nanos)
+                .unwrap_or(-1);
+            out.write_all(&time.to_le_bytes())?;
+        }
+        out.flush()?;
+    } else {
+        let mut buf = vec![0; detail.checked.len() * 8];
+        stream.read_exact(&mut buf)?;
+        for (path, raw) in detail.checked.iter().zip(buf.chunks_exact(8)) {
+            let time = i64::from_le_bytes(raw.try_into()?);
+            if time >= 0 {
+                times.insert(path.clone(), time);
+            }
+        }
+    }
+    Ok(times)
 }
 
 /// Resolve policy from the authenticated source on every run. A stale cached
@@ -196,9 +241,9 @@ impl Engine {
                     &ticket,
                 );
             }
-            Hello::Pair { handle } => {
+            Hello::Pair { handle, can_offer } => {
                 ensure!(selected_usb.is_none(), "登録済みの USB 端末を選択する");
-                return self.host_pair(&mut session, &handle, addr, control);
+                return self.host_pair(&mut session, &handle, can_offer, addr, control);
             }
             Hello::UsbWatch { .. } | Hello::UsbDone => bail!("USB 変更照会の順序が不正"),
             Hello::Resume {
@@ -228,7 +273,11 @@ impl Engine {
             send(&mut session, &Reply::Unavailable)?;
             bail!("相手の N2K が同期設定に未対応");
         } else if remote_features.is_some() {
-            Reply::ReadyWith(target.features(self.inner().prefs.instant))
+            Reply::ReadyWith(
+                target
+                    .features(self.inner().prefs.instant)
+                    .with_rules(device.advertised()),
+            )
         } else if target.gitignore {
             self.incompatible(&key);
             send(&mut session, &Reply::Unavailable)?;
@@ -257,7 +306,8 @@ impl Engine {
         }
         let t = data.prefs.target(&key.0).ok()?;
         let b = t.binding(&key.1)?;
-        (t.enabled && b.enabled && b.host == host && b.link == link).then(|| (t.clone(), b.clone()))
+        (t.enabled && b.available() && b.host == host && b.link == link)
+            .then(|| (t.clone(), b.clone()))
     }
 
     pub(super) fn connect_peer<S: Read + Write>(
@@ -329,7 +379,9 @@ impl Engine {
             .transfer
             .try_lock()
             .map_err(|_| anyhow::anyhow!("ほかの対象を同期中"))?;
-        let local = target.features(self.inner().prefs.instant);
+        let local = target
+            .features(self.inner().prefs.instant)
+            .with_rules(binding.advertised());
         send(
             &mut session,
             &Hello::Resume {
@@ -402,18 +454,35 @@ impl Engine {
             data.schedule.dirty.remove(&key);
             full = data.schedule.take_full(&key);
             data.task = Some((key.clone(), control.clone()));
-            data.status.active = Some(Active {
-                target: key.0.clone(),
-                label: format!("{} と照合中", session.peer.name),
-                progress: None,
-            });
+            data.status.active = Some(Active::new(key.0.clone(), &session.peer.name));
             self.publish();
             data.schedule.priority.recent(&target, &device, started)
         };
         let mut refresh_rules = false;
         let mut exchange = direct::Exchange::default();
+        let mut cleanup = (0, 0);
         let result = (|| -> Result<Totals> {
             target.validate(&self.live_platform()?)?;
+            let peer_rules = remote_features.and_then(|f| f.one_way);
+            let rules = if device.sends() {
+                device.rules
+            } else {
+                peer_rules.unwrap_or_default()
+            };
+            rules.validate()?;
+            if device.rules.active() || rules.active() {
+                ensure!(
+                    peer_rules.is_some()
+                        && remote_features.is_some_and(|f| f.delta && f.policy.is_some()),
+                    "片方向の同期設定に対応する版に両端の N2K を更新する"
+                );
+                ensure!(
+                    device.via.is_none()
+                        && device.direction != Direction::Both
+                        && target.directory(),
+                    "同期範囲を指定できない登録"
+                );
+            }
             exchange = direct::Exchange::negotiate(
                 &mut session,
                 self,
@@ -443,22 +512,14 @@ impl Engine {
                 peer_id: format!("{}:{}", device.peer, device.grant),
                 is_host: device.host,
                 mode: device.direction.mode(),
+                one_way: rules.policy(),
                 relay: direct::baseline(&target, &device),
                 gitignore,
                 policy,
             };
             let report = |progress: n2k_sync::Progress| {
-                use n2k_sync::Phase::*;
-                let phase = match progress.phase {
-                    Scanning => "確認中",
-                    Comparing => "比較中",
-                    Sending => "送信中",
-                    Receiving => "受信中",
-                    Finishing => "完了処理中",
-                };
                 if let Some(active) = &mut self.inner().status.active {
-                    active.label = format!("{} · {phase}", device.name);
-                    active.progress = Some(progress);
+                    active.update(progress, &device.name, Instant::now());
                     self.changes.send_replace(());
                 }
             };
@@ -471,9 +532,11 @@ impl Engine {
                 // read. In that case let the normal bilateral filter decide.
                 let cold = self.prepare_index(&target, Some(control)).is_err();
                 control.check()?;
-                let ticket = self
-                    .index
-                    .begin(&target, &device, gitignore, policy, full || cold)?;
+                let mut effective = device.clone();
+                effective.rules = rules;
+                let ticket =
+                    self.index
+                        .begin(&target, &effective, gitignore, policy, full || cold)?;
                 let tree = index::tree(&profile)?;
                 let (summary, detail) = if remote_features.is_some_and(|f| f.fast_sync == 1) {
                     #[cfg(target_os = "android")]
@@ -507,8 +570,31 @@ impl Engine {
                         &control.stop,
                     )?
                 };
+                let source_times = if target.directory()
+                    && device.direction != Direction::Both
+                    && !rules.active()
+                    && peer_rules.is_some()
+                {
+                    receipt_times(&mut session, &detail, device.sends())?
+                } else {
+                    HashMap::new()
+                };
                 session.finish().context("相手の転送完了を確認できない")?;
                 refresh_rules = gitignore && summary.received_rules;
+                control.check()?;
+                if target.directory() {
+                    self.index.reconcile_copies(index::Reconcile {
+                        target: &target,
+                        device: &effective,
+                        options: &options,
+                        report: &detail,
+                        peer_root: summary.peer_root,
+                        started,
+                        source_times,
+                        control,
+                        counts: &mut cleanup,
+                    })?;
+                }
                 if self.index.finish(ticket, &target, &detail, refresh_rules)? {
                     self.wake_others(&target, Some(&device.peer));
                 }
@@ -548,12 +634,15 @@ impl Engine {
         } else {
             result.as_ref().err().map(|e| format!("{e:#}"))
         };
+        let mut totals = result.as_ref().ok().cloned().unwrap_or_default();
+        totals.deleted = cleanup.0;
+        totals.protected = cleanup.1;
         let entry = Entry {
             at: Entry::time(),
             profile,
             peer: session.peer.name.clone(),
             duration_ms: started.elapsed().as_millis() as u64,
-            totals: result.as_ref().ok().cloned().unwrap_or_default(),
+            totals,
             error,
         };
         self.complete(
@@ -604,6 +693,8 @@ impl Engine {
         let changed = (entry.error.is_none() && entry.totals.excluded != b.excluded)
             || entry.totals.sent > 0
             || entry.totals.received > 0
+            || entry.totals.deleted > 0
+            || entry.totals.protected > 0
             || entry.totals.folders > 0
             || entry.totals.conflicts > 0;
         let muted = entry
@@ -627,6 +718,15 @@ impl Engine {
                 self.invalidate_watches();
             }
             b.remote_features = remote_features;
+            if !b.sends()
+                && b.via.is_none()
+                && let Some(rules) = remote_features.and_then(|f| f.one_way)
+            {
+                b.rules = rules;
+                if b.mobile {
+                    t.restrict_routes(&device.peer, rules.active());
+                }
+            }
             let local_source = exchange
                 .source_is_host
                 .map(|host| host == device.host)

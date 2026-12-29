@@ -47,6 +47,8 @@ fn pair(dir: &Path) -> (Arc<Engine>, Arc<Engine>) {
                 peer: other.id.clone(),
                 name: other.platform.device.clone(),
                 mobile: host,
+                rules: Default::default(),
+                keep_expired: false,
                 via: None,
                 peer_root: None,
                 source: Some(host),

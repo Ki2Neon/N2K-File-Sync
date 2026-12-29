@@ -42,7 +42,10 @@ internal class AndroidDevice(private val app: Context) {
     fun platformInfo(): String {
         val shared = Environment.getExternalStorageDirectory()
         return JSONObject()
-            .put("state", File(app.noBackupFilesDir, "n2k").absolutePath)
+            // In the app's mount namespace /data/user/0 may point at
+            // /data/data. SQLite NOFOLLOW checks every parent component.
+            // Resolve only the OS-provided private base, never a DB file.
+            .put("state", File(app.noBackupFilesDir.canonicalFile, "n2k").absolutePath)
             .put("inbox", File(shared, SharedInbox.PATH).absolutePath)
             .put("shared", shared.absolutePath)
             .put("device", Build.MODEL)
@@ -173,6 +176,9 @@ internal class AndroidDevice(private val app: Context) {
     }
 
     fun scanState(step: Int, message: String) = ScannerBridge.state(step, message)
+
+    fun transferProgress(title: String, text: String, percent: Int) =
+        SyncService.updateProgress(app, title, text, percent)
 
     // Only the visible activity can supply a permission request. The service
     // can open an already authorized accessory, never a system dialog.

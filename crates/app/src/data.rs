@@ -234,10 +234,46 @@ pub struct SyncPolicy {
     pub version: PolicyVersion,
 }
 
+/// Chosen by the sender for this particular destination. Never inherited
+/// from another binding, even on the same target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendRules {
+    pub days: Option<u32>,
+    pub max_bytes: Option<u64>,
+    pub mirror_deletes: bool,
+}
+
+impl SendRules {
+    pub fn limited(self) -> bool {
+        self.days.is_some() || self.max_bytes.is_some()
+    }
+
+    pub fn active(self) -> bool {
+        self.limited() || self.mirror_deletes
+    }
+
+    pub fn validate(self) -> Result<()> {
+        ensure!(self.days != Some(0), "日数には1以上の整数を指定する");
+        ensure!(self.max_bytes != Some(0), "容量には0より大きい値を指定する");
+        Ok(())
+    }
+
+    pub fn policy(self) -> Option<n2k_sync::OneWay> {
+        self.active().then_some(n2k_sync::OneWay {
+            days: self.days,
+            max_bytes: self.max_bytes,
+            mirror_deletes: self.mirror_deletes,
+        })
+    }
+}
+
 /// Last preferences received over the authenticated channel. None on 0.2 peers.
 /// Hints used by the scheduler and UI, never a substitute for negotiation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Features {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_way: Option<SendRules>,
     #[serde(default)]
     pub delta: bool,
     #[serde(default)]
@@ -248,9 +284,19 @@ pub struct Features {
     pub policy: Option<SyncPolicy>,
 }
 
+impl Features {
+    pub fn with_rules(mut self, rules: SendRules) -> Self {
+        self.one_way = Some(rules);
+        self
+    }
+}
+
 /// A direct LAN grant was introduced by this specific mobile registration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bridge {
+    // Keep a paused route paused even if its introducing grant disappears.
+    #[serde(default)]
+    pub restricted: bool,
     pub peer: String,
     pub grant: String,
     /// Neither PC alone owns the target policy, so both must agree.
@@ -278,6 +324,10 @@ impl Bridge {
 /// transport and direction. Discovery hints are never authorization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
+    #[serde(default)]
+    pub rules: SendRules,
+    #[serde(default)]
+    pub keep_expired: bool,
     pub peer: String,
     pub name: String,
     pub mobile: bool,
@@ -313,6 +363,17 @@ pub struct Binding {
 }
 
 impl Binding {
+    pub fn available(&self) -> bool {
+        self.enabled && !self.via.as_ref().is_some_and(|v| v.restricted)
+    }
+
+    pub fn advertised(&self) -> SendRules {
+        if self.sends() {
+            self.rules
+        } else {
+            SendRules::default()
+        }
+    }
     pub fn sends(&self) -> bool {
         match self.direction {
             Direction::Both => true,
@@ -345,6 +406,16 @@ pub struct Target {
 }
 
 impl Target {
+    pub fn restrict_routes(&mut self, peer: &str, restricted: bool) {
+        for b in &mut self.devices {
+            if let Some(via) = &mut b.via
+                && via.peer == peer
+            {
+                via.restricted = restricted;
+            }
+        }
+    }
+
     pub fn create(platform: &Platform, profile: Profile) -> Result<Self> {
         profile.validate_path(platform)?;
         let scope = profile.scope()?;
@@ -379,6 +450,7 @@ impl Target {
 
     pub fn features(&self, instant: bool) -> Features {
         Features {
+            one_way: Some(SendRules::default()),
             delta: true,
             fast_sync: 1,
             gitignore: self.gitignore,
@@ -475,6 +547,7 @@ impl Target {
         Ok(Self::comparison_path(&path))
     }
 
+    #[cfg(any(target_os = "android", test))]
     pub fn contains_folder(&self, path: &Path) -> Result<bool> {
         Ok(self.directory() && Self::comparison_path(path).starts_with(self.selected_path()?))
     }
@@ -515,6 +588,10 @@ impl Target {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Totals {
     #[serde(default)]
+    pub deleted: u64,
+    #[serde(default)]
+    pub protected: u64,
+    #[serde(default)]
     pub excluded: bool,
     pub sent: u64,
     pub received: u64,
@@ -530,6 +607,8 @@ pub struct Totals {
 impl From<n2k_sync::Summary> for Totals {
     fn from(value: n2k_sync::Summary) -> Self {
         Self {
+            deleted: 0,
+            protected: 0,
             excluded: value.excluded,
             sent: value.sent_files,
             received: value.received_files,
@@ -552,6 +631,11 @@ impl Totals {
     pub fn caption(&self) -> String {
         if self.excluded {
             "対象全体を除外".into()
+        } else if self.deleted + self.protected > 0 {
+            format!(
+                "受信 {} 件　削除 {} 件　保護 {} 件",
+                self.received, self.deleted, self.protected
+            )
         } else if self.sent + self.received == 0 && self.folders == 0 && self.conflicts == 0 {
             "変更なし".into()
         } else {
@@ -781,6 +865,12 @@ impl Settings {
             }
             let mut devices = std::collections::HashSet::new();
             for b in &t.devices {
+                b.rules.validate()?;
+                ensure!(
+                    !b.rules.active()
+                        || (t.directory() && b.direction != Direction::Both && b.via.is_none()),
+                    "日数・容量・削除は片方向のフォルダー同期でのみ指定できる"
+                );
                 ensure!(
                     valid_id(&b.peer, 64)
                         && valid_id(&b.remote, 32)

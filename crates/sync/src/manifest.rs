@@ -293,6 +293,7 @@ fn native_new_files_skip_the_content_scan_but_existing_files_do_not() -> Result<
         mode: Mode::Both,
         gitignore: false,
         policy: None,
+        one_way: None,
         relay: None,
         peer_id: "other".into(),
     };

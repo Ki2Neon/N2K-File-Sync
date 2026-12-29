@@ -50,7 +50,7 @@ impl Priority {
             .devices
             .iter()
             .filter(|b| {
-                b.enabled
+                b.available()
                     && b.sends()
                     && b.via
                         .as_ref()
@@ -144,7 +144,7 @@ fn direct_grant(phone: &str, id: &str, host: &Binding, guest: &Binding) -> Strin
 }
 
 fn eligible(b: &Binding) -> bool {
-    b.enabled && !b.host && !b.mobile && b.via.is_none()
+    b.enabled && !b.host && !b.mobile && b.via.is_none() && !b.rules.active()
 }
 
 impl Introduction {
@@ -224,10 +224,13 @@ impl Introduction {
             "直接接続の同期元が登録内容と一致しない"
         );
         let b = Binding {
+            rules: Default::default(),
+            keep_expired: false,
             peer: self.peer,
             name: self.name,
             mobile: false,
             via: Some(Bridge {
+                restricted: false,
                 peer: mobile.peer.clone(),
                 grant: mobile.grant.clone(),
                 check_policy: self.check_policy,
@@ -319,7 +322,10 @@ impl Exchange {
                 exchange.choose_source(b.direction, upstream, guest_upstream);
                 return Ok(exchange);
             }
-            if b.mobile {
+            if b.mobile
+                && !b.rules.active()
+                && !remote.and_then(|f| f.one_way).is_some_and(|s| s.active())
+            {
                 send(
                     stream,
                     &Request::Introduce {
@@ -374,7 +380,11 @@ impl Exchange {
             // Only the Android QR guest may disclose a roster, never a PC
             // paired by code or one of the introduced LAN routes itself.
             ensure!(
-                (platform::MOBILE || cfg!(test)) && eligible(b),
+                (platform::MOBILE || cfg!(test))
+                    && b.enabled
+                    && !b.host
+                    && !b.mobile
+                    && b.via.is_none(),
                 "スマホの登録以外では機器の紹介はできない"
             );
             // The request may arrive long after the TLS handshake and SAF
@@ -466,6 +476,9 @@ pub(super) fn baseline(target: &Target, b: &Binding) -> Option<n2k_sync::Relay> 
 
 /// An explicit registration always supersedes a prior unpair or introduction.
 pub(super) fn replace_registration(target: &mut Target, new: &Binding) {
+    if new.mobile {
+        target.restrict_routes(&new.peer, new.rules.active());
+    }
     target.blocked_peers.retain(|id| *id != new.peer);
     target.devices.retain(|b| b.peer != new.peer);
 }

@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -15,6 +16,8 @@ if sys.platform != "win32" or not __debug__:
     raise SystemExit("Run with Python on Windows without -O")
 sys.dont_write_bytecode = True
 from desktop import Desktop
+
+START_CHOICES = ["ファイルを同期", "フォルダーを同期", "スマホから受け取る", "PC から受け取る"]
 
 
 def workspace():
@@ -189,7 +192,7 @@ def picker(stack, directory):
     for app in (sender, receiver):
         app.start(port)
         assert app.ui("home")["targets"] == 0
-        assert app.ui("setup")["actions"] == ["ファイルを同期", "フォルダーを同期"]
+        assert app.ui("setup")["actions"] == START_CHOICES
     sender.ui("shot", "start")
     sender.ui("click", "フォルダーを同期")
     sender.pick(folder)
@@ -198,7 +201,6 @@ def picker(stack, directory):
     sender.ui("click", "フォルダーを同期")
     sender.pick()
     sender.ui("click", "ファイルを同期")
-    sender.ui("click", "この端末のファイルを使う")
     sender.pick(note)
     sender.ui("click", "PC とコード")
     setup = sender.ui("setup")
@@ -208,10 +210,15 @@ def picker(stack, directory):
     assert sender.ui("setup")["priority"] == "相手を優先"
     sender.ui("shot", "priority")
     sender.ui("click", "コードを表示")
-    receiver.ui("click", "ファイルを同期")
-    receiver.ui("click", "相手から受け取る")
-    receiver.pick(other)
+    receiver.ui("click", "PC から受け取る")
     receiver.ui("enter", sender.ui("code"))
+    deadline = time.monotonic() + 10
+    while note.name not in (receiver.ui("detail") or ""):
+        if time.monotonic() >= deadline:
+            raise AssertionError("No authenticated file destination prompt")
+        time.sleep(.1)
+    receiver.ui("click", "保存先を指定")
+    receiver.pick(other)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if (note.read_text(encoding="utf-8") == "priority"
@@ -227,7 +234,7 @@ def picker(stack, directory):
     sender.ui("click", "戻る")
     assert sender.ui("home")["targets"] == 1
     sender.ui("click", "追加")
-    assert sender.ui("setup")["actions"] == ["ファイルを同期", "フォルダーを同期"]
+    assert sender.ui("setup")["actions"] == START_CHOICES
     sender.ui("click", "閉じる")
     for app in (sender, receiver):
         saved = json.loads((app.directory / "state" / "settings.json").read_text(encoding="utf-8"))
@@ -277,25 +284,26 @@ def changes(stack, directory):
     def select(label):
         receiver.ui("click", label)
 
+    # Both isolated processes use the same loopback port. Close the phone
+    # invitation before the other PC starts listening for a code.
+    select("スマホから受け取る")
+    select("QR コードを表示")
+    assert receiver.ui("qr")
+    select("キャンセル")
+    assert receiver.ui("home")["targets"] == 0 and not read().get("targets")
     host.click("設定", "変更時にすぐ同期")
     assert json.loads(host.settings.read_text(encoding="utf-8"))["instant"]
     host.click("同期", "作業資料", "機器を追加", "PC とコード", ".gitignore を適用", ".git を除外", "コードを表示")
-    select("フォルダーを同期")
-    receiver.pick(two)
-    select("相手から受け取る")
-    wait_for(lambda: receiver.ui("destination") == str(two), "receiver draft missing")
-    select("選び直す")
-    receiver.pick(one)
-    wait_for(lambda: receiver.ui("destination") == str(one), "receiver did not replace draft")
-    select("閉じる")
-    assert receiver.ui("home")["targets"] == 0 and not read().get("targets")
-    select("フォルダーを同期")
-    receiver.pick(one)
-    select("相手から受け取る")
-    select("PC とコード")
-    wait_for(lambda: receiver.ui("destination") == str(one), "new selection missing")
+    select("PC から受け取る")
     assert not receiver.ui("setup")["filters"]
     receiver.ui("enter", host.ui("code"))
+    wait_for(lambda: "保存先を選ぶ" in (receiver.ui("detail") or ""), "no authenticated folder prompt")
+    assert "作業資料" in receiver.ui("detail") and "フォルダー" in receiver.ui("detail")
+    select("保存先を指定")
+    receiver.pick()
+    assert not read().get("targets")
+    select("保存先を指定")
+    receiver.pick(one)
     wait_for(lambda: read().get("history"), "pairing or initial sync did not finish", 25)
     current = read()["targets"][0]
     assert current["gitignore"] and current["exclude_git"] and Path(current["profile"]["root"]) == one
@@ -381,6 +389,74 @@ def one_way(sender, receiver):
     print("One-way protection, source-only rules, backup and immediate updates passed")
 
 
+def limits(sender, receiver):
+    """Pair through real numeric controls, then roll the size window twice."""
+    for device in (sender, receiver):
+        settings = json.loads(device.settings.read_text(encoding="utf-8"))
+        settings.update(interval=900, instant=False)
+        device.settings.write_text(json.dumps(settings), encoding="utf-8")
+    old = time.time() - 3 * 86400
+    for path in sender.docs.rglob("*"):
+        if path.is_file():
+            os.utime(path, (old, old))
+    first, second, third = ["scope-" + n + ".bin" for n in ("first", "second", "third")]
+    (sender.docs / first).write_bytes(b"1" * 600000)
+    port = test_port()
+    sender.start(port)
+    receiver.start(port)
+    sender.click("作業資料", "機器を追加", "PC とコード")
+    assert "summary" not in sender.ui("limits")
+    assert sender.ui("send-only") == "send"
+    sender.click("直近の日数", "直近の容量")
+    assert sender.ui("set-days", "0") == "0"
+    assert sender.ui("limits")["blocked"]
+    assert sender.ui("set-days", "2") == "2"
+    assert sender.ui("set-gb", "0.001") == "0.001"
+    state = sender.ui("limits")
+    assert state["controls"] == 2 and not state["blocked"], state
+    sender.ui("shot", "source-limits")
+    sender.click("コードを表示")
+    receiver.click("追加", "PC から受け取る")
+    receiver.ui("enter", sender.ui("code"))
+    deadline = time.monotonic() + 12
+    while "keep" not in (state := receiver.ui("limits")):
+        if time.monotonic() >= deadline:
+            raise AssertionError("Missing retention choice")
+        time.sleep(.1)
+    assert state["keep"] == "削除する" and state["controls"] == 0, state
+    assert "直近2日" in state["summary"] and "0.001 GB" in state["summary"], state
+    receiver.ui("shot", "receiver-limits")
+    receiver.click("保存先を指定")
+    receiver.pick(receiver.docs)
+    expect_copies(sender, receiver, [first], timeout=15)
+    rules = dict(days=2, max_bytes=1000000, mirror_deletes=False)
+    for device in (sender, receiver):
+        binding = device.bindings()[0]
+        assert binding["rules"] == rules and not binding["keep_expired"]
+    assert not (receiver.docs / "a.bin").exists()  # outside the day window, would fit otherwise
+    assert not (sender.docs / "b.bin").exists()
+
+    def transfer(name, data):
+        (sender.docs / name).write_bytes(data * 600000)
+        receiver.click("今すぐ同期")
+        expect_copies(sender, receiver, [name], timeout=15)
+        # Wait for the receiver's post-transfer cleanup to commit, too.
+        receiver.click("同期範囲")
+
+    transfer(second, b"2")
+    assert not (receiver.docs / first).exists()
+    assert (sender.docs / first).read_bytes() == b"1" * 600000
+    assert receiver.ui("limits")["keep"] == "削除する"
+    receiver.click("残す", "保存")
+    assert receiver.bindings()[0]["keep_expired"]
+    transfer(third, b"3")
+    assert receiver.ui("limits")["keep"] == "残す"
+    assert (receiver.docs / second).read_bytes() == b"2" * 600000
+    assert (receiver.docs / "b.bin").exists() and not (sender.docs / "b.bin").exists()
+    assert not sender.ui("errors") and not receiver.ui("errors")
+    print("One-way day and decimal GB limits, receiver cleanup and retention passed")
+
+
 def bridge(a, b, c):
     port = test_port()
     a.start(port)
@@ -458,6 +534,7 @@ if __name__ == "__main__":
     group.add_argument("--picker", action="store_true", help="exercise the Windows file dialogs")
     group.add_argument("--changes", action="store_true", help="receive, filter, watch and change destinations")
     group.add_argument("--one-way", action="store_true", help="verify sender-only rules and conflict copies")
+    group.add_argument("--limits", action="store_true", help="verify one-way age, size and local retention")
     group.add_argument("--compact", action="store_true", help="check narrow and wide history rows and details")
     args = parser.parse_args()
     directory = workspace()
@@ -471,11 +548,13 @@ if __name__ == "__main__":
         if args.picker:
             picker(stack, directory)
             sys.exit(0)
-        a = Device(stack, directory, "a", extra_targets=not args.bridge and not args.one_way)
+        a = Device(stack, directory, "a", extra_targets=not (args.bridge or args.one_way or args.limits))
         b = Device(stack, directory, "b")
         if args.bridge:
             bridge(a, b, Device(stack, directory, "c"))
         elif args.one_way:
             one_way(a, b)
+        elif args.limits:
+            limits(a, b)
         else:
             smoke(a, b)

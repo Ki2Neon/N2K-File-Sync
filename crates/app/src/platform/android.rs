@@ -241,6 +241,25 @@ pub fn scan_state(step: i32, message: &str) -> Result<()> {
     })
 }
 
+/// An empty title clears the temporary progress or restores the idle notice.
+pub fn transfer_progress(title: &str, text: &str, percent: i32) -> Result<()> {
+    device(|env, app| {
+        let title = env.new_string(title)?;
+        let text = env.new_string(text)?;
+        env.call_method(
+            app,
+            "transferProgress",
+            "(Ljava/lang/String;Ljava/lang/String;I)V",
+            &[
+                JValue::Object(&title),
+                JValue::Object(&text),
+                JValue::Int(percent),
+            ],
+        )?;
+        Ok(())
+    })
+}
+
 pub fn bind_wifi(fd: i32) -> Result<()> {
     device(|env, app| {
         let ok = env

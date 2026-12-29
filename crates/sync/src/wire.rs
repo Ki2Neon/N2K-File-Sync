@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Result, bail, ensure};
 
 use crate::{
-    BUFFER, Digest, Mode, Options, Policy, check,
+    BUFFER, Digest, Mode, OneWay, Options, Policy, check,
     disk::Root,
     gitignore::Paths,
     history::Previous,
@@ -19,6 +19,7 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"N2KFS\x01\r\n";
 const POLICY_MAGIC: &[u8; 8] = b"N2KFS\x02\r\n";
+const ONE_WAY_MAGIC: &[u8; 8] = b"N2KFS\x03\r\n";
 // Policy links negotiate the v2 flags. Legacy links retain the v1 marker and
 // original gitignore bit so unsupported peers still stop before scanning.
 const GITIGNORE: u8 = 0x80;
@@ -122,6 +123,7 @@ pub struct Hello {
     selection: Option<String>,
     pub gitignore: bool,
     policy: Option<Policy>,
+    one_way: Option<OneWay>,
 }
 
 impl Hello {
@@ -133,13 +135,22 @@ impl Hello {
             selection: root.selection.clone(),
             gitignore: options.gitignore,
             policy: options.policy,
+            one_way: options.one_way,
         }
     }
 
     pub fn write(&self, w: &mut dyn Write) -> Result<()> {
         let mut flags = if self.gitignore { GITIGNORE } else { 0 };
         if let Some(policy) = self.policy {
-            w.write_all(POLICY_MAGIC)?;
+            if let Some(settings) = self.one_way {
+                settings.validate()?;
+                w.write_all(ONE_WAY_MAGIC)?;
+                w.write_all(&settings.days.unwrap_or_default().to_le_bytes())?;
+                w.write_all(&settings.max_bytes.unwrap_or_default().to_le_bytes())?;
+                w.write_all(&[u8::from(settings.mirror_deletes)])?;
+            } else {
+                w.write_all(POLICY_MAGIC)?;
+            }
             if policy.exclude_git {
                 flags |= EXCLUDE_GIT;
             }
@@ -150,6 +161,7 @@ impl Hello {
                 flags |= PREFER_SOURCE;
             }
         } else {
+            ensure!(self.one_way.is_none(), "片方向の同期設定を照合できない");
             w.write_all(MAGIC)?;
         }
         w.write_all(&[u8::from(self.host), self.mode as u8 | flags])?;
@@ -160,13 +172,28 @@ impl Hello {
     pub fn read(r: &mut dyn Read) -> Result<Self> {
         let magic = read::<8>(r)?;
         ensure!(
-            &magic == MAGIC || &magic == POLICY_MAGIC,
+            &magic == MAGIC || &magic == POLICY_MAGIC || &magic == ONE_WAY_MAGIC,
             "相手の同期プロトコルに対応していない"
         );
+        let one_way = if &magic == ONE_WAY_MAGIC {
+            let days = u32::from_le_bytes(read(r)?);
+            let max_bytes = u64::from_le_bytes(read(r)?);
+            let [mirror] = read(r)?;
+            ensure!(mirror <= 1, "削除の同期設定が不正");
+            let settings = OneWay {
+                days: (days > 0).then_some(days),
+                max_bytes: (max_bytes > 0).then_some(max_bytes),
+                mirror_deletes: mirror == 1,
+            };
+            settings.validate()?;
+            Some(settings)
+        } else {
+            None
+        };
         let [host, mode] = read(r)?;
         ensure!(host <= 1, "端末の役割が不正");
         let gitignore = mode & GITIGNORE != 0;
-        let policy = (&magic == POLICY_MAGIC).then_some(Policy {
+        let policy = (&magic != MAGIC).then_some(Policy {
             source_is_host: mode & HOST_SOURCE != 0,
             exclude_git: mode & EXCLUDE_GIT != 0,
             prefer_source: mode & PREFER_SOURCE != 0,
@@ -197,6 +224,7 @@ impl Hello {
             selection,
             gitignore,
             policy,
+            one_way,
         })
     }
 
@@ -204,6 +232,7 @@ impl Hello {
         ensure!(self.host != other.host, "両端末が同じ役割になっている");
         ensure!(
             self.policy == other.policy
+                && self.one_way == other.one_way
                 && (self.policy.is_none() || self.gitignore == other.gitignore),
             "同期元または同期設定が一致しない"
         );
@@ -218,6 +247,13 @@ impl Hello {
                 "同期元と送信側が一致しない"
             );
         }
+        ensure!(
+            self.one_way.is_none()
+                || (self.mode != Mode::Both
+                    && self.selection.is_none()
+                    && other.selection.is_none()),
+            "片方向のフォルダー同期でのみ利用できる設定がある"
+        );
         if let (Some(a), Some(b)) = (&self.selection, &other.selection) {
             ensure!(
                 a == b,
@@ -550,6 +586,7 @@ mod tests {
             selection: None,
             gitignore: false,
             policy: None,
+            one_way: None,
         };
         let mut wire = Vec::new();
         hello.write(&mut wire)?;

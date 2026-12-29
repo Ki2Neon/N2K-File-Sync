@@ -40,7 +40,7 @@ class MainActivity : WryActivity() {
         wakeRenderer()
     }
     @Volatile private var resumed = false
-    private var pendingResident = false
+    private var pendingResident: Boolean? = null
     private var view: WebView? = null
     private var dark = false
     private val selectFolder = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -147,7 +147,7 @@ class MainActivity : WryActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
-        if (pendingResident) setResident(true)
+        pendingResident?.let { setResident(it) }
         SyncService.refreshNotification(this)
         nativeEvent(RESUMED)
         wakeRenderer()
@@ -206,14 +206,14 @@ class MainActivity : WryActivity() {
     }
 
     fun setResident(enabled: Boolean) = runOnUiThread {
-        pendingResident = enabled && !resumed
-        if (isDestroyed || pendingResident) return@runOnUiThread
+        pendingResident = if (resumed) null else enabled
+        if (isDestroyed || (enabled && !resumed)) return@runOnUiThread
         SyncService.setEnabled(this, enabled)
-        if (!enabled) return@runOnUiThread
+        if (!resumed) return@runOnUiThread
         // Only a visible activity asks, once. Denying notifications does not
-        // prevent the service from running or require a permission loop.
+        // prevent automatic or manual transfers from running.
         val requests = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= 37 && !device.lan && !permissions.getBoolean("lan", false)) {
+        if (enabled && Build.VERSION.SDK_INT >= 37 && !device.lan && !permissions.getBoolean("lan", false)) {
             permissions.edit { putBoolean("lan", true) }
             requests.add(Manifest.permission.ACCESS_LOCAL_NETWORK)
         }

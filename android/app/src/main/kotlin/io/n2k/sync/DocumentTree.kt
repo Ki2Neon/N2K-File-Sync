@@ -313,6 +313,38 @@ class DocumentTree(context: Context, private val tree: Uri, private val readOnly
         check(Docs.deleteDocument(resolver, uri(node.id))) { "一時ファイルを削除できない。" }
     }
 
+    // Only a copy opened and hashed through this grant is eligible. Rename
+    // first so that a replacement racing the check can be restored intact.
+    fun removeVerified(path: String) = synchronized(replacementLock) {
+        check(!readOnly)
+        val checked = checkNotNull(lastRead)
+        lastRead = null
+        val id = checkNotNull(files[path])
+        val parent = directory(path.substringBeforeLast('/', ""))
+        val name = path.substringAfterLast('/')
+        val item = inspect(resolver, uri(id))
+        val required = Doc.FLAG_SUPPORTS_RENAME or Doc.FLAG_SUPPORTS_DELETE
+        check(checked.first == path && !item.dir && item.name == name &&
+            item.flags and required == required && sameVersion(checked.second, current(id))) {
+            "削除前にファイルが変更されたか、削除が許可されていない。"
+        }
+        val backup = "n2k-recovery-${UUID.randomUUID()}.bak"
+        recordReplacement(parent, name, backup)
+        try {
+            val held = rename(id, backup)
+            check(held.name == backup && sameVersion(checked.second, current(held.id))) {
+                "削除中のファイルが変更された。"
+            }
+            removeOwned(held, checked.second, "r")
+            journal.delete()
+            files.remove(path)
+            ids.remove(id)
+        } finally {
+            if (journal.baseFile.exists()) recover()
+        }
+        Unit
+    }
+
     fun discard(token: String) {
         val temp = pending.remove(token) ?: return
         removeOwned(temp.node, temp.stat)

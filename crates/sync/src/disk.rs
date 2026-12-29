@@ -18,6 +18,10 @@ pub struct Root {
     pub base: Arc<Folder>,
 }
 
+mod receipts;
+pub use receipts::ReceiverFiles;
+pub(crate) use receipts::identity;
+
 fn contains(parent: &Path, child: &Path) -> bool {
     #[cfg(windows)]
     {

@@ -24,6 +24,158 @@ fn registered(device: &Engine, peer: &Engine) -> Target {
     prefs.targets.into_iter().next().unwrap()
 }
 
+fn pending_destination(receiver: &Engine) -> (Instant, Kind, String, crate::data::SendRules) {
+    wait("destination after authentication", || {
+        match receiver.snapshot().1.pair {
+            PairView::Destination { .. } => true,
+            PairView::Failed(reason) => panic!("pairing failed: {reason}"),
+            _ => false,
+        }
+    });
+    let PairView::Destination {
+        expires,
+        kind,
+        label,
+        rules,
+        fixed,
+        ..
+    } = receiver.snapshot().1.pair
+    else {
+        unreachable!()
+    };
+    assert!(fixed.is_none());
+    (expires, kind, label, rules)
+}
+
+#[test]
+fn receiving_only_asks_for_a_folder_after_authentication_on_all_routes() {
+    for (method, mobile_source) in [
+        (Method::Qr, false),
+        (Method::Qr, true),
+        (Method::Code, false),
+    ] {
+        for kind in [Kind::File, Kind::Folder] {
+            let dir = tempdir().unwrap();
+            let shared_port = port();
+            let desktop = device(dir.path(), "pc", shared_port);
+            let other = device(
+                dir.path(),
+                "other",
+                if method == Method::Code {
+                    shared_port
+                } else {
+                    port()
+                },
+            );
+            let (sender, receiver) = if mobile_source {
+                (&other, &desktop)
+            } else {
+                (&desktop, &other)
+            };
+            let name = "文書.txt";
+            fs::write(sender.platform.inbox.join(name), b"shared").unwrap();
+            fs::write(receiver.platform.inbox.join("private"), b"private").unwrap();
+            let mut profile = Profile::new(&sender.platform);
+            if kind == Kind::File {
+                profile.root.push(name);
+                fs::write(sender.platform.inbox.join("neighbor"), b"private").unwrap();
+            }
+            let mut source = sender.prepare(profile, kind, true).unwrap();
+            let label = source.item.label();
+            if kind == Kind::Folder {
+                source.send_only = true;
+                source.rules.days = Some(7);
+                source.rules.max_bytes = Some(1_000_000);
+            }
+            let expected = source.rules;
+            if mobile_source {
+                desktop.receive_from_phone(None).unwrap();
+                scan_invitation(&desktop, &other, Some(source));
+            } else {
+                desktop.offer_target(source, method, None).unwrap();
+                if method == Method::Qr {
+                    scan_invitation(&desktop, &other, None);
+                } else {
+                    other.join_target(None, code(&desktop)).unwrap();
+                }
+            }
+            let (expires, detected, shown, rules) = pending_destination(receiver);
+            assert_eq!((detected, shown, rules), (kind, label, expected));
+            assert!(sender.settings().targets.is_empty() && receiver.settings().targets.is_empty());
+            assert!(!receiver.platform.inbox.join(name).exists());
+            let choice = SaveTo::Folder {
+                profile: Profile::new(&receiver.platform),
+            };
+            receiver.choose_destination(expires, choice, true);
+            let sent = registered(sender, receiver);
+            let received = registered(receiver, sender);
+            assert_eq!(sent.devices[0].host, !mobile_source);
+            assert_eq!(received.devices[0].host, mobile_source);
+            assert_eq!(sent.devices[0].source, Some(true));
+            assert_eq!(received.devices[0].source, Some(false));
+            assert_eq!(sent.devices[0].rules, expected);
+            assert_eq!(received.devices[0].rules, expected);
+            assert_eq!(received.devices[0].keep_expired, expected.limited());
+            assert!(!sent.devices[0].keep_expired);
+            assert_eq!(received.directory(), kind == Kind::Folder);
+            assert_eq!(
+                fs::read(receiver.platform.inbox.join(name)).unwrap(),
+                b"shared"
+            );
+            assert!(!sender.platform.inbox.join("private").exists());
+            assert!(!receiver.platform.inbox.join("neighbor").exists());
+            if mobile_source {
+                // Same authenticated device and target reuse the existing
+                // destination and its local retention choice without a picker.
+                let mut source = PairTarget::existing(sent);
+                source.send_only = expected.active();
+                source.rules = expected;
+                desktop.receive_from_phone(None).unwrap();
+                scan_invitation(&desktop, &other, Some(source));
+                wait("rescan without duplicate", || {
+                    matches!(desktop.snapshot().1.pair, PairView::Done(..))
+                });
+                let updated = registered(&desktop, &other);
+                assert_eq!(updated.id, received.id);
+                assert_eq!(updated.devices[0].keep_expired, expected.limited());
+            }
+            stop(desktop);
+            stop(other);
+        }
+    }
+}
+
+#[test]
+fn late_picker_result_cannot_approve_another_invite() {
+    let dir = tempdir().unwrap();
+    let pc = device(dir.path(), "desktop", port());
+    let phone = device(dir.path(), "mobile", port());
+    let invite = || {
+        pc.offer_target(folder(&pc, true), Method::Qr, None)
+            .unwrap();
+        scan_invitation(&pc, &phone, None);
+        pending_destination(&phone).0
+    };
+    let previous = invite();
+    phone.cancel_pair();
+    wait("cancelled during picker", || pc.inner().pair.is_none());
+    let current = invite();
+    assert_ne!(previous, current);
+    phone.choose_destination(previous, SaveTo::Inbox {}, false);
+    assert!(matches!(
+        phone.snapshot().1.pair,
+        PairView::Destination { .. }
+    ));
+    phone.inner().pair.as_mut().unwrap().expires = Instant::now();
+    phone.expire();
+    phone.choose_destination(current, SaveTo::Inbox {}, false);
+    wait("expired picker disconnected", || pc.inner().pair.is_none());
+    assert!(pc.settings().targets.is_empty() && phone.settings().targets.is_empty());
+    assert_eq!(fs::read_dir(&phone.platform.inbox).unwrap().count(), 0);
+    stop(pc);
+    stop(phone);
+}
+
 #[test]
 fn phone_selects_the_initial_winner_and_filters_before_scanning_the_qr() {
     for (one_way, prefer_phone) in [(false, true), (false, false), (true, false)] {

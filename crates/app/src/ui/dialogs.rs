@@ -15,7 +15,8 @@ pub(super) fn Overlay() -> Element {
                         h2 { id:"dialog-title", "同期対象を追加" }
                         home::Choices {}
                     },
-                    Modal::Start(kind) => rsx!{ Start { kind } },
+                    #[cfg(not(target_os="android"))]
+                    Modal::Receive(method) => rsx!{ Receive { method } },
                     Modal::Connect(target) => rsx!{ Connect { key:"{target.item.id}", dest:*target } },
                     #[cfg(not(target_os="android"))]
                     Modal::Usb(id,peer) => rsx!{ UsbReconnect { id, peer } },
@@ -86,55 +87,68 @@ fn RoleChoice(mut source: Signal<bool>) -> Element {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 #[component]
-fn Start(kind: Kind) -> Element {
+fn ConnectionFields(
+    pc: bool,
+    joining: bool,
+    mut link: Signal<Link>,
+    selected: Signal<String>,
+    mut code: Signal<String>,
+) -> Element {
+    let wired = !pc && link() == Link::Usb;
+    rsx! {
+        if !pc {
+            h3 { "通信方法" }
+            div { class:"segmented",
+                for (value, glyph) in [(Link::Lan,"wifi"),(Link::Usb,"usb")] {
+                    button { class:if link()==value {"selected"} else {""}, aria_pressed:"{link()==value}",
+                        onclick:move |_| link.set(value), {icon(glyph)} "{value.label()}" }
+                }
+            }
+            if wired {
+                UsbPicker { selected }
+                p { class:"hint", "接続時にスマホで USB の利用を許可する。" }
+            }
+        }
+        if joining {
+            h3 { "相手の PC に表示されたコード" }
+            input { class:"code", aria_label:"4 文字のコード", maxlength:4, placeholder:"AB12", autocomplete:"off", spellcheck:false,
+                value:"{code}", oninput:move |e| code.set(e.value().chars().filter(|c| c.is_ascii_alphanumeric()).take(4).collect::<String>().to_ascii_uppercase()) }
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[component]
+fn Receive(method: Method) -> Element {
     let ui = use_context::<Ui>();
-    #[cfg(target_os = "android")]
-    let source = use_signal(|| false);
-    #[cfg(target_os = "android")]
-    let choices = rsx! {
-        RoleChoice { source }
-        if source() {
-            p { class:"hint", if kind == Kind::File { "内部ストレージから同期するファイルを指定する。" }
-                else { "この端末にあるフォルダーを指定する。" } }
-            button { class:"primary full", disabled:*ui.busy.read(),
-                onclick:move |_| ui.pick_as(FolderAction::Sync(kind,true)),
-                if kind==Kind::File { {icon("file")} "内部ストレージを開く" }
-                else { {icon("folder")} "フォルダーを指定" }
-            }
-        } else {
-            div { class:"new-path",
-                div { class:"line", strong { class:"grow", "保存先" }
-                    button { class:"plain text-link", disabled:*ui.busy.read(),
-                        onclick:move |_| ui.pick_as(FolderAction::Sync(kind,false)), "変更" }
-                }
-                p { class:"path", "内部ストレージ/Documents/N2K/"
-                    if kind==Kind::Folder { "〈フォルダー名〉" } else { "〈ファイル名〉" } }
-            }
-            p { class:"hint", "初回は Android の画面で Documents の利用を許可する。N2K が保存用フォルダーを作成する。" }
-            button { class:"primary full", disabled:*ui.busy.read(), onclick:move |_| ui.scan_inbox(kind),
-                {icon("scan")} "QR コードを読み取る" }
-        }
-    };
-    #[cfg(not(target_os = "android"))]
-    let choices = rsx! {
-        div { class:"list",
-            for (source, title, msg, glyph) in [
-                (true,"この端末のファイルを使う","同期するファイルを指定","file"),
-                (false,"相手から受け取る","ファイルを保存するフォルダーを指定","folder")
-            ] {
-                button { class:"row", disabled:*ui.busy.read(),
-                    onclick:move |_| ui.pick_as(FolderAction::Sync(kind,source)),
-                    span { class:if source {"tile file"} else {"tile"}, {icon(glyph)} }
-                    span { class:"grow", strong { "{title}" } span { class:"sub", "{msg}" } }
-                    {icon("right")}
-                }
-            }
-        }
+    let link = use_signal(|| Link::Lan);
+    let selected = use_signal(String::new);
+    let code = use_signal(String::new);
+    let pc = method == Method::Code;
+    let wired = !pc && link() == Link::Usb;
+    let disabled = if pc {
+        code.read().len() != 4
+    } else {
+        wired && selected.read().is_empty()
     };
     rsx! {
-        h2 { id:"dialog-title", if kind == Kind::File { "ファイルを同期" } else { "フォルダーを同期" } }
-        {choices}
+        div { class:"setup",
+            h2 { id:"dialog-title", if pc { "PC から受け取る" } else { "スマホから受け取る" } }
+            if !pc {
+                p { class:"hint", "スマホの「同期を始める」で対象を選び、この PC に表示される QR コードを読み取る。" }
+            }
+            ConnectionFields { pc, joining:pc, link, selected, code }
+            button { class:"primary full", disabled:*ui.busy.read() || disabled, onclick:move |_| {
+                let result = if pc {
+                    ui.engine.join_target(None,code())
+                } else {
+                    ui.engine.receive_from_phone(if wired { Some(selected()) } else { None })
+                };
+                ui.pairing(result);
+            }, if pc { "接続" } else { {icon("qr")} "QR コードを表示" } }
+        }
     }
 }
 
@@ -267,6 +281,8 @@ fn Details(item: Entry) -> Element {
         ("再利用", bytes(t.reused)),
         ("変更なし", format!("{} 件", t.skipped)),
         ("作成したフォルダー", format!("{} 件", t.folders)),
+        ("削除したファイル", format!("{} 件", t.deleted)),
+        ("削除から保護", format!("{} 件", t.protected)),
     ];
     rsx! {
         h2 { id:"dialog-title", "同期の詳細" }
@@ -339,7 +355,7 @@ fn UsbReconnect(id: String, peer: String) -> Element {
 
 #[component]
 fn Connect(dest: service::PairTarget) -> Element {
-    let mut ui = use_context::<Ui>();
+    let ui = use_context::<Ui>();
     let target = &dest.item;
     let kind = dest.kind;
     let source = use_signal(|| dest.source);
@@ -350,7 +366,9 @@ fn Connect(dest: service::PairTarget) -> Element {
     let path = target.profile.root.display().to_string();
     let owner = target.upstream().map(|b| b.name.clone());
     let new = dest.is_new();
-    let allow_switch = kind == Kind::Folder || !new;
+    let rules = use_signal(|| dest.rules);
+    let valid = use_signal(|| true);
+    let one_way_folder = source() && send_only() && kind == Kind::Folder;
     #[cfg(not(target_os = "android"))]
     let mut method = use_signal(|| {
         if dest.source {
@@ -360,9 +378,9 @@ fn Connect(dest: service::PairTarget) -> Element {
         }
     });
     #[cfg(not(target_os = "android"))]
-    let mut link = use_signal(|| Link::Lan);
+    let link = use_signal(|| Link::Lan);
     #[cfg(not(target_os = "android"))]
-    let mut code = use_signal(String::new);
+    let code = use_signal(String::new);
     #[cfg(not(target_os = "android"))]
     let selected = use_signal(String::new);
     #[cfg(not(target_os = "android"))]
@@ -384,24 +402,7 @@ fn Connect(dest: service::PairTarget) -> Element {
                     onclick: move |_| method.set(kind), {icon(glyph)} "{label}" }
             }
         }
-        if !pc {
-            h3 { "通信方法" }
-            div { class:"segmented",
-                for (value, glyph) in [(Link::Lan,"wifi"),(Link::Usb,"usb")] {
-                    button { class:if link()==value {"selected"} else {""}, aria_pressed:"{link()==value}",
-                        onclick:move |_| link.set(value), {icon(glyph)} "{value.label()}" }
-                }
-            }
-            if wired {
-                UsbPicker { selected }
-                p { class:"hint", "接続時にスマホで USB の利用を許可する。" }
-            }
-        }
-        if joining {
-            h3 { "相手の PC に表示されたコード" }
-            input { class:"code", aria_label:"4 文字のコード", maxlength:4, placeholder:"AB12", autocomplete:"off", spellcheck:false,
-                value:"{code}", oninput:move |e| code.set(e.value().chars().filter(|c| c.is_ascii_alphanumeric()).take(4).collect::<String>().to_ascii_uppercase()) }
-        }
+        ConnectionFields { pc, joining, link, selected, code }
     };
     #[cfg(target_os = "android")]
     let pairing = rsx! { p { class:"hint", "PC に表示される 2 枚の QR コードを続けて読み取る。" } };
@@ -413,13 +414,13 @@ fn Connect(dest: service::PairTarget) -> Element {
     rsx! {
         div { class:"setup",
             h2 { id:"dialog-title", if !new { "機器を追加" } else if kind==Kind::File { "ファイルを同期" } else { "フォルダーを同期" } }
-            if allow_switch { RoleChoice { source } }
+            if !new { RoleChoice { source } }
             div { class:"new-path pairing-path",
                 div { class:"line",
                     strong { class:"grow", if !source() { "保存先" } else if kind == Kind::File { "{label}" } else { "同期するフォルダー" } }
                     if new {
                         button { class:"plain text-link", disabled:*ui.busy.read(),
-                            onclick:move |_| ui.pick_as(FolderAction::Sync(kind,source())), "選び直す" }
+                            onclick:move |_| ui.pick_as(FolderAction::Sync(kind)), "選び直す" }
                     }
                 }
                 p { class:"path", "{path}" }
@@ -442,6 +443,9 @@ fn Connect(dest: service::PairTarget) -> Element {
                 } else {
                     p { class:"hint", "この端末を優先し、相手の異なる内容は競合コピーで残す。" }
                 }
+                if one_way_folder {
+                    super::limits::SendOptions { rules, valid }
+                }
                 if let Some(name) = owner {
                     p { class:"hint", "「{name}」の除外設定を引き継ぐ。" }
                 } else {
@@ -454,10 +458,11 @@ fn Connect(dest: service::PairTarget) -> Element {
                 p { class:"hint", "受け取るファイルと同じ名前のファイルだけを同期する。" }
             }
             {pairing}
-            button { class:"primary full", disabled:*ui.busy.read() || disabled, onclick:move |_| {
+            button { class:"primary full", disabled:*ui.busy.read() || disabled || (one_way_folder && !valid()), onclick:move |_| {
                 let mut candidate = dest.clone();
                 candidate.source = source();
                 candidate.send_only = source() && send_only();
+                candidate.rules = if one_way_folder { rules() } else { Default::default() };
                 candidate.prefer_source = send_only() || prefer_source();
                 if source() {
                     candidate.item.gitignore = filter();
@@ -465,17 +470,79 @@ fn Connect(dest: service::PairTarget) -> Element {
                 }
                 #[cfg(not(target_os="android"))]
                 let result = if joining {
-                    ui.engine.join_target(candidate,code())
+                    ui.engine.join_target(Some(candidate),code())
                 } else {
                     ui.engine.offer_target(candidate,method(),if wired {Some(selected())} else {None})
                 };
                 #[cfg(target_os="android")]
-                let result = ui.engine.scan_target(Some(candidate),None);
-                match result {
-                    Ok(()) => { ui.modal.set(Modal::Pair); ui.refresh(); }
-                    Err(e) => ui.error(e),
-                }
+                let result = ui.engine.scan_target(Some(candidate));
+                ui.pairing(result);
             }, {submit} }
+        }
+    }
+}
+
+#[component]
+fn SaveLocation(expires: Instant, keep_expired: bool) -> Element {
+    let ui = use_context::<Ui>();
+    let keep = use_signal(|| keep_expired);
+    let status = ui.status.read();
+    let PairView::Destination {
+        label,
+        kind,
+        peer,
+        both,
+        rules,
+        fixed,
+        ..
+    } = &status.pair
+    else {
+        return rsx! {};
+    };
+    let folder = *kind == Kind::Folder;
+    #[cfg(target_os = "android")]
+    let inbox = rsx! {
+        p { class:"path", "内部ストレージ/Documents/N2K/{label}" }
+        button { class:"primary full", disabled:*ui.busy.read(),
+            onclick:move |_| ui.receive_inbox(expires, keep()), "標準の保存先を使う" }
+        p { class:"hint", "初回は Documents または Documents/N2K の利用を許可する。" }
+    };
+    #[cfg(not(target_os = "android"))]
+    let inbox = rsx! {};
+    rsx! {
+        div { class:"setup",
+            h2 { id:"dialog-title", if fixed.is_some() { "受信設定を確認" } else { "保存先を選ぶ" } }
+            div { class:"new-path pairing-path",
+                strong { "{label}" }
+                p { class:"path",
+                    "{peer} ・ "
+                    if folder { "フォルダー" } else { "ファイル" }
+                    if *both { " ・ 双方向" } else { " ・ 受信のみ" }
+                }
+            }
+            if rules.active() {
+                super::limits::ReceiveOptions { rules:*rules, keep }
+            }
+            if let Some(path) = fixed {
+                p { class:"path", "{path}" }
+                button { class:"primary full", disabled:*ui.busy.read(),
+                    onclick:move |_| ui.engine.choose_destination(expires,service::SaveTo::Fixed,keep()), "同期を始める" }
+            } else {
+                if folder {
+                    p { class:"hint", "指定したフォルダーの直下に保存する。"
+                        if *both { "保存先にあるファイルも「{peer}」に送る。" } }
+                } else {
+                    p { class:"hint", "保存先の同名ファイルだけを同期する。"
+                        if *both { "同名ファイルがある場合はその内容も「{peer}」に送る。" } }
+                }
+                {inbox}
+                button { class:if MOBILE { "outline full" } else { "primary full" }, disabled:*ui.busy.read(),
+                    onclick:move |_| ui.pick_as(FolderAction::Receive(expires,keep())),
+                    {icon("folder")}
+                    if MOBILE { "別のフォルダーを選ぶ" } else { "保存先を指定" }
+                }
+            }
+            Countdown { expires }
         }
     }
 }
@@ -498,17 +565,20 @@ fn Pair() -> Element {
                                 span { class:if *second {"active"} else {""}, "2　確認" }
                             }
                             Qr { payload:value.clone() }
-                            if *second { p { "そのまま 2 枚目を読み取ると登録完了" } }
+                            if *second { p { "そのまま 2 枚目を読み取り、受け取る端末で保存先を選ぶ。" } }
                             else { p { "スマホの N2K で QR を読み取り、次の QR が表示されるまでカメラを向けたままにする。" } }
                         } else {
                             div { class:"code output", "{value}" }
-                            p { "もう一方の PC で「相手から受け取る」→「PC とコード」を選び、このコードを入力する。" }
+                            p { "もう一方の PC で「PC から受け取る」を選び、このコードを入力する。" }
                             if *tries>0 { p { class:"warn", "コードが一致しない。あと {3-tries} 回" } }
                         }
                         Countdown { expires:*expires }
                     }
                 }
             }
+            PairView::Destination { expires, keep_expired, .. } => rsx! {
+                SaveLocation { expires:*expires, keep_expired:*keep_expired }
+            },
             #[cfg(any(target_os="android",test))]
             PairView::ExistingFolder { name, peer, expires } => {
                 let deadline = *expires;

@@ -4,6 +4,7 @@ mod direct;
 mod index;
 mod lanes;
 mod pairing;
+mod progress;
 mod protocol;
 mod scheduler;
 #[cfg(all(test, not(target_os = "android")))]
@@ -57,6 +58,16 @@ pub enum PairView {
         tries: u8,
     },
     Joining(String),
+    Destination {
+        label: String,
+        kind: Kind,
+        peer: String,
+        both: bool,
+        rules: crate::data::SendRules,
+        keep_expired: bool,
+        fixed: Option<String>,
+        expires: Instant,
+    },
     #[cfg(any(target_os = "android", test))]
     ExistingFolder {
         name: String,
@@ -67,12 +78,7 @@ pub enum PairView {
     Failed(String),
 }
 
-#[derive(Clone)]
-pub struct Active {
-    pub target: String,
-    pub label: String,
-    pub progress: Option<n2k_sync::Progress>,
-}
+pub use progress::Active;
 
 #[derive(Clone, Default)]
 pub struct Status {
@@ -184,6 +190,8 @@ pub struct PairTarget {
     pub kind: Kind,
     pub source: bool,
     pub send_only: bool,
+    pub rules: crate::data::SendRules,
+    pub keep_expired: bool,
     pub prefer_source: bool,
     #[cfg(target_os = "android")]
     pub hold: Option<Arc<FolderGrant>>,
@@ -212,6 +220,8 @@ impl PairTarget {
             kind: Kind::of(&item),
             source: true,
             send_only: false,
+            rules: Default::default(),
+            keep_expired: false,
             prefer_source: true,
             #[cfg(target_os = "android")]
             hold: None,
@@ -223,6 +233,8 @@ impl PairTarget {
             kind: Kind::of(&item),
             source: false,
             send_only: false,
+            rules: Default::default(),
+            keep_expired: false,
             prefer_source: true,
             #[cfg(target_os = "android")]
             hold: None,
@@ -251,6 +263,11 @@ impl PairTarget {
     /// pairing must leave the registered item and its revision untouched.
     fn finalize_selection(&mut self) -> Result<()> {
         self.validate_selection()?;
+        self.rules.validate()?;
+        ensure!(
+            !self.rules.active() || self.kind == Kind::Folder && self.source && self.send_only,
+            "送信条件はフォルダーの一方向同期にのみ設定できる"
+        );
         if self.source && self.send_only {
             self.prefer_source = true;
         }
@@ -270,7 +287,8 @@ impl PairTarget {
 
 #[derive(Clone)]
 struct Ticket {
-    target: PairTarget,
+    // An Android source supplies the target only after both QR challenges.
+    target: Option<PairTarget>,
     handle: String,
     secret: String,
     method: Method,
@@ -282,13 +300,27 @@ struct Ticket {
     tries: u8,
 }
 
+pub enum SaveTo {
+    Folder {
+        profile: Profile,
+        #[cfg(target_os = "android")]
+        hold: Option<Arc<FolderGrant>>,
+    },
+    #[cfg(any(target_os = "android", test))]
+    Inbox {
+        #[cfg(target_os = "android")]
+        hold: Option<Arc<FolderGrant>>,
+    },
+    Fixed,
+}
+
 struct Pairing {
     offer: Option<Ticket>,
     expires: Instant,
     control: Control,
     busy: bool,
     staging: Option<String>,
-    default_kind: Option<Kind>,
+    destination: Option<std::sync::mpsc::SyncSender<(SaveTo, bool)>>,
     #[cfg(any(target_os = "android", test))]
     folder_choice: Option<std::sync::mpsc::SyncSender<bool>>,
     #[cfg(any(target_os = "android", test))]
@@ -370,7 +402,7 @@ pub struct Engine {
     lane_test: lanes::TestConfig,
     index: index::Index,
     changes: tokio::sync::watch::Sender<()>,
-    workers: [OnceLock<thread::Thread>; 3],
+    workers: [OnceLock<thread::Thread>; 4],
     watch_revision: AtomicUsize,
     handshakes: AtomicUsize,
     #[cfg(test)]
@@ -400,6 +432,7 @@ pub fn engine() -> Result<&'static Arc<Engine>> {
             if !engine.settings().migrated {
                 let _ = engine.retain_folders();
             }
+            engine.start_progress();
             engine.start();
             Ok(engine)
         };
@@ -726,6 +759,51 @@ impl Engine {
         Ok(())
     }
 
+    pub fn set_send_rules(
+        &self,
+        id: &str,
+        peer: &str,
+        grant: &str,
+        rules: crate::data::SendRules,
+        keep: bool,
+    ) -> Result<()> {
+        rules.validate()?;
+        self.edit_checked(|prefs, active| {
+            ensure!(
+                active.is_none_or(|(t, _)| t != id),
+                "同期の完了後に設定を変更する"
+            );
+            let target = prefs.target_mut(id)?;
+            ensure!(target.directory(), "単一ファイルに同期範囲は設定できない");
+            let b = target
+                .devices
+                .iter_mut()
+                .find(|b| {
+                    b.peer == peer
+                        && b.grant == grant
+                        && b.via.is_none()
+                        && b.direction != Direction::Both
+                })
+                .context("片方向の登録が変更された。設定画面を開き直す")?;
+            if b.sends() {
+                b.rules = rules;
+                if b.mobile {
+                    target.restrict_routes(peer, rules.active());
+                }
+            } else {
+                ensure!(
+                    b.rules == rules,
+                    "送信側の設定が変更された。設定画面を開き直す"
+                );
+                b.keep_expired = keep;
+            }
+            Ok(())
+        })?;
+        self.inner().mark_changed(Some(id));
+        self.publish();
+        Ok(())
+    }
+
     pub fn open_folder(&self, id: &str) -> Result<()> {
         let target = self.inner().prefs.target(id)?.clone();
         let (folder, _) = target.folder()?;
@@ -828,7 +906,7 @@ impl Engine {
             .iter()
             .filter(|t| t.enabled && id.is_none_or(|i| i == t.id))
         {
-            for b in t.devices.iter().filter(|b| b.enabled) {
+            for b in t.devices.iter().filter(|b| b.available()) {
                 eligible = true;
                 let key = (t.id.clone(), b.peer.clone());
                 if schedule.queue_manual(key, b.host, batch, now) {

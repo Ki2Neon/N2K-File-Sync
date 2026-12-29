@@ -369,6 +369,7 @@ fn encrypted_folder_sync_then_reconnect_on_same_cable_for_one_changed_block() ->
                     prefer_source: true,
                     exclude_git: false,
                 }),
+                one_way: None,
                 relay: None,
             })
         };

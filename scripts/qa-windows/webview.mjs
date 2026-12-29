@@ -107,6 +107,26 @@ async function execute() {
         direction.dispatchEvent(new Event("change", { bubbles: true }));
         return direction.value;
       });
+    case "set-days":
+    case "set-gb": {
+      if (!/^\d+(\.\d+)?$/.test(value)) throw Error("Expected a decimal limit");
+      const mode = action === "set-days" ? "numeric" : "decimal";
+      await evaluate(mode => {
+        const field = document.querySelector('.one-way input[inputmode="' + mode + '"]');
+        field.scrollIntoView({ block: "nearest" });
+        field.focus();
+        field.select();
+      }, mode);
+      await send("Input.insertText", { text: value });
+      await delay(200);
+      return evaluate(mode => document.querySelector('.one-way input[inputmode="' + mode + '"]').value, mode);
+    }
+    case "limits": return evaluate(() => ({
+      keep: document.querySelector('.one-way [aria-label="範囲外になったファイル"] .selected')?.innerText,
+      blocked: document.querySelector(".setup button.primary.full")?.disabled,
+      controls: document.querySelectorAll(".one-way input").length,
+      summary: document.querySelector(".one-way")?.innerText,
+    }));
     case "destination": return evaluate(() => document.querySelector(".pairing-path .path")?.textContent || "");
     case "setup": return evaluate(() => ({
       actions: [...document.querySelectorAll(".welcome .row strong,.dialog .list .row strong")].map(e => e.innerText),

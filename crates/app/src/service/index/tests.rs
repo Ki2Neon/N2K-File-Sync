@@ -22,6 +22,8 @@ fn fixture(dir: &Path) -> Result<(Platform, Target)> {
         peer: "one".into(),
         name: "one".into(),
         mobile: false,
+        rules: Default::default(),
+        keep_expired: false,
         via: None,
         peer_root: None,
         source: Some(true),
@@ -62,6 +64,54 @@ fn done(db: &Index, t: &Target, which: usize) -> Result<Delta> {
     let delta = ticket.delta.clone();
     db.finish(ticket, t, &DeltaReport::default(), false)?;
     Ok(delta)
+}
+
+#[test]
+fn a_window_expires_without_events_and_never_skips_an_edited_setting() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (p, mut t) = fixture(dir.path())?;
+    let index = Index::open(&p.state)?;
+    t.devices[0].direction = Direction::Phone;
+    t.devices[0].rules.days = Some(7);
+    let b = &t.devices[0];
+    assert!(done(&index, &t, 0)?.full);
+    let source_time = SystemTime::now();
+    let report = DeltaReport {
+        full: true,
+        source_time: Some(source_time),
+        source_files: Some(vec![n2k_sync::SourceFile {
+            path: "a".into(),
+            size: 1,
+            modified: source_time - Duration::from_secs(7 * 86400 - 60),
+            selected: true,
+        }]),
+        ..Default::default()
+    };
+    let options = inventory_options(&t, &p);
+    let control = Control::default();
+    let update = |started| {
+        index.reconcile_copies(Reconcile {
+            target: &t,
+            device: b,
+            options: &options,
+            report: &report,
+            started,
+            source_times: HashMap::new(),
+            peer_root: [1; 32],
+            control: &control,
+            counts: &mut (0, 0),
+        })
+    };
+    update(Instant::now())?;
+    assert!(!done(&index, &t, 0)?.full);
+    update(Instant::now() - Duration::from_secs(90))?;
+    assert!(done(&index, &t, 0)?.full);
+    update(Instant::now())?;
+    t.devices[0].rules.days = Some(8);
+    assert!(done(&index, &t, 0)?.full);
+    t.devices[0].rules.days = None;
+    assert!(done(&index, &t, 0)?.full);
+    Ok(())
 }
 
 #[test]

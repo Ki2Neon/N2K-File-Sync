@@ -5,6 +5,8 @@ fn pc(c: &str, direction: Direction, phone_source: bool) -> Binding {
         peer: c.repeat(64),
         name: format!("PC {c}"),
         mobile: false,
+        rules: Default::default(),
+        keep_expired: false,
         via: None,
         peer_root: None,
         remote: c.repeat(32),
@@ -50,6 +52,24 @@ fn target(id: &str, devices: Vec<Binding>) -> Target {
         "profile":{"root":id, "direction":"Both", "link":"Lan", "address":"", "port":lan::DEFAULT_PORT},
         "scope":{"resolved":id, "directory":true}
     })).unwrap()
+}
+
+#[test]
+fn restricted_phone_grants_do_not_create_or_bypass_one_way_windows() {
+    let mut a = pc("a", Direction::Phone, false);
+    let b = pc("b", Direction::Pc, true);
+    let mobile = phone(&a);
+    let direct = offer(&a, &b).unwrap().accept(&a.peer, &mobile).unwrap();
+    let mut t = target(&a.remote, vec![mobile.clone(), direct]);
+    a.rules.days = Some(7);
+    assert!(offer(&a, &b).is_none() && offer(&b, &a).is_none());
+    t.restrict_routes(&mobile.peer, true);
+    assert!(t.devices[0].available() && !t.devices[1].available());
+    t.restrict_routes(&mobile.peer, false);
+    assert!(t.devices[1].available());
+    t.restrict_routes(&mobile.peer, true);
+    t.devices.remove(0);
+    assert!(!t.devices[0].available());
 }
 
 #[test]

@@ -11,7 +11,7 @@
     <string name="scanner_connecting">PC に接続中…</string>
     <string name="scanner_connecting_help">そのまま待つと、PC の表示が切り替わる。</string>
     <string name="scanner_second">確認用の QR コードを映す</string>
-    <string name="scanner_second_help">PC に表示された 2 枚目を読み取ると登録が完了する。</string>
+    <string name="scanner_second_help">PC に表示された 2 枚目を読み取る。受け取る端末で保存先を選ぶ。</string>
     <string name="scanner_checking">機器を確認中…</string>
     <string name="scanner_checking_help">接続した機器が一致するか確認している。</string>
     <string name="scanner_paired">機器を登録した</string>

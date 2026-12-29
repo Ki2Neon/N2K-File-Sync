@@ -212,7 +212,7 @@ fn new_targets_and_changes_to_existing_filters_commit_only_after_pairing() {
     let second_id = new_guest.item.id.clone();
     host.offer_target(new_host.clone(), Method::Qr, None)
         .unwrap();
-    guest.scan_target(Some(new_guest.clone()), None).unwrap();
+    guest.scan_target(Some(new_guest.clone())).unwrap();
     host.cancel_pair();
     guest.cancel_pair();
     assert!(host.settings().targets.is_empty() && guest.settings().targets.is_empty());
@@ -232,7 +232,7 @@ fn new_targets_and_changes_to_existing_filters_commit_only_after_pairing() {
         )
         .is_ok()
     });
-    guest.scan_target(Some(new_guest), None).unwrap();
+    guest.scan_target(Some(new_guest)).unwrap();
     guest.scanned(format!("{}:127.0.0.1", text.rsplit_once(':').unwrap().0));
     wait("second frame", || {
         matches!(host.snapshot().1.pair, PairView::Show { second: true, .. })
@@ -434,6 +434,7 @@ fn pre_delta_040_resume_uses_original_wire_then_modern_peers_reconcile_in_full()
                 exclude_git: false,
                 prefer_source: true,
             }),
+            one_way: None,
             relay: None,
         };
         let stats = n2k_sync::sync(&mut session, &opts, |_| {}, &control.stop)?;

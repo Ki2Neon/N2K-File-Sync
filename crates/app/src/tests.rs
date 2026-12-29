@@ -17,6 +17,8 @@ mod direct;
 mod initial;
 #[path = "tests/new_features.rs"]
 mod new_features;
+#[path = "tests/retention.rs"]
+mod retention;
 
 fn device(dir: &Path, name: &str, port: u16) -> Arc<Engine> {
     let home = dir.join(name);
@@ -102,6 +104,32 @@ fn scan_qr(
     guest: &Arc<Engine>,
     client: Option<PairTarget>,
 ) {
+    let wants_inbox = client.is_none();
+    host.offer_target(server, Method::Qr, None).unwrap();
+    scan_invitation(host, guest, client);
+    if wants_inbox {
+        accept_inbox(guest);
+    }
+}
+
+fn accept_inbox(guest: &Engine) {
+    wait("authenticated destination or reused registration", || {
+        matches!(
+            guest.snapshot().1.pair,
+            PairView::Destination { .. } | PairView::Done(..) | PairView::Failed(_)
+        )
+    });
+    if let PairView::Destination { expires, fixed, .. } = guest.snapshot().1.pair {
+        let choice = if fixed.is_some() {
+            SaveTo::Fixed
+        } else {
+            SaveTo::Inbox {}
+        };
+        guest.choose_destination(expires, choice, false);
+    }
+}
+
+fn scan_invitation(host: &Arc<Engine>, guest: &Arc<Engine>, client: Option<PairTarget>) {
     let saved_grants = || {
         guest
             .settings()
@@ -111,8 +139,6 @@ fn scan_qr(
             .collect::<Vec<_>>()
     };
     let before = saved_grants();
-    let kind = server.kind;
-    host.offer_target(server, Method::Qr, None).unwrap();
     let text = code(host);
     let mut invite = pairing::Invite::parse(&text).unwrap();
     assert_eq!(invite.id, host.id);
@@ -120,7 +146,7 @@ fn scan_qr(
     wait("waiting for QR", || {
         lan::probe(invite.endpoints[0], false, &host.id).is_ok()
     });
-    guest.scan_target(client, Some(kind)).unwrap();
+    guest.scan_target(client).unwrap();
     guest.scanned(format!("{}:127.0.0.1", text.rsplit_once(':').unwrap().0));
     wait("second image", || {
         matches!(host.snapshot().1.pair, PairView::Show { second: true, .. })
@@ -487,6 +513,7 @@ fn failed_staging_preserves_grants_and_retry_reuses_the_same_inbox() {
         // has prepared its candidate. Neither file may become authoritative.
         let original = std::mem::take(&mut host.inner().prefs.name);
         phone.scanned(code(&host));
+        accept_inbox(&phone);
         wait("failure on both", || {
             matches!(host.snapshot().1.pair, PairView::Failed(_))
                 && matches!(phone.snapshot().1.pair, PairView::Failed(_))

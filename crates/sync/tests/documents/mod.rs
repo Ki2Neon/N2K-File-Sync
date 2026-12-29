@@ -215,6 +215,86 @@ impl DocumentStage for Stage {
 }
 
 #[test]
+fn one_way_provider_receipt_uses_a_read_handle_after_publish() -> Result<()> {
+    use n2k_sync::{Delta, sync_delta};
+    let mut pair = Pair::new()?;
+    pair.mode(Mode::HostToGuest);
+    let tree = Tree::new(&pair)?;
+    fs::write(pair.host.root.join("note"), "text")?;
+    fs::write(pair.host.root.join("other"), "two")?;
+    let cancel = AtomicBool::new(false);
+    let delta = Delta::default();
+    let (a, b) = pair.run(
+        |mut stream, opts| {
+            sync_delta(&mut stream, opts, None, None, &delta, |_| {}, &cancel).map(|v| v.0)
+        },
+        |mut stream, opts| {
+            let mut opts = opts.clone();
+            opts.root = URI.into();
+            let (stats, report) = sync_delta(
+                &mut stream,
+                &opts,
+                Some(Arc::new(tree.clone())),
+                None,
+                &delta,
+                |_| {},
+                &cancel,
+            )?;
+            assert_eq!(report.created_files, ["note", "other"]);
+            assert_eq!(report.published_versions.len(), 2);
+            assert_ne!(
+                report.published_versions["note"],
+                report.published_versions["other"]
+            );
+            assert_eq!(*tree.opened.lock().unwrap(), ["note", "other"]);
+            Ok(stats)
+        },
+    );
+    assert_eq!(a?.sent_files, 2);
+    assert_eq!(b?.received_files, 2);
+    Ok(())
+}
+
+#[test]
+fn one_way_document_sender_selects_before_hashing_and_checks_granted_paths() -> Result<()> {
+    let mut pair = Pair::new()?;
+    let tree = Tree::new(&pair)?;
+    pair.mode(Mode::GuestToHost);
+    pair.policy(
+        Policy {
+            source_is_host: false,
+            exclude_git: true,
+            prefer_source: true,
+        },
+        true,
+    );
+    for endpoint in [&mut pair.host, &mut pair.guest] {
+        endpoint.one_way = Some(n2k_sync::OneWay {
+            days: Some(1),
+            max_bytes: Some(5),
+            mirror_deletes: true,
+        });
+    }
+    fs::create_dir(tree.root.join("photos"))?;
+    fs::write(tree.root.join("photos/today"), b"today")?;
+    fs::write(tree.root.join("photos/old"), b"old")?;
+    fs::File::options()
+        .write(true)
+        .open(tree.root.join("photos/old"))?
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400))?;
+    fs::write(tree.root.join(".gitignore"), b".gitignore\nprivate\n")?;
+    fs::write(tree.root.join("private"), b"private")?;
+    fs::write(pair.host.root.join("private"), b"retained")?;
+    let result = tree.run(&pair)?;
+    assert_eq!(result.sent_files, 1);
+    assert_eq!(fs::read(pair.host.root.join("photos/today"))?, b"today");
+    assert!(!pair.host.root.join("photos/old").exists());
+    assert!(!tree.opened.lock().unwrap().iter().any(|p| p == "private"));
+    assert_eq!(fs::read(pair.host.root.join("private"))?, b"retained");
+    Ok(())
+}
+
+#[test]
 fn document_destination_check_rejects_ambiguous_or_unreadable_children() -> Result<()> {
     let pair = Pair::new()?;
     let mut tree = Tree::new(&pair)?;

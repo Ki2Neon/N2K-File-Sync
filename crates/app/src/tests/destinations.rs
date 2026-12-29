@@ -25,7 +25,7 @@ fn register(
         )
         .is_ok()
     });
-    guest.scan_target(Some(selection), None)?;
+    guest.scan_target(Some(selection))?;
     guest.scanned(format!("{}:127.0.0.1", first.rsplit_once(':').unwrap().0));
     wait("second QR", || {
         matches!(host.snapshot().1.pair, PairView::Show { second: true, .. })

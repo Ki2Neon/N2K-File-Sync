@@ -103,6 +103,18 @@ pub(super) fn Home() -> Element {
     }
 }
 
+fn transfer_progress(job: &service::Active) -> Element {
+    if let Some(t) = job.transfer() {
+        rsx! {
+            progress { aria_label: "転送中", value: "{t.percent}", max: "100" }
+            span { class: "sub", "{t.percent}% · {t.amount}" }
+            span { class: "sub", "{t.estimate}" }
+        }
+    } else {
+        rsx! { progress { aria_label: "同期中" } }
+    }
+}
+
 #[component]
 fn BatchProgress() -> Element {
     let ui = use_context::<Ui>();
@@ -119,12 +131,8 @@ fn BatchProgress() -> Element {
                 }
             }
             if let Some(job) = &status.active {
-                p { class: "cut", "{job.label}" }
-                if let Some(p) = &job.progress {
-                    if p.total_bytes > 0 {
-                        progress { aria_label: "転送中", value: "{p.transferred_bytes}", max: "{p.total_bytes}" }
-                    } else { progress { aria_label: "同期中" } }
-                }
+                p { class: "cut", "現在の転送 · {job.label}" }
+                {transfer_progress(job)}
             } else if status.queued.is_empty() {
                 p { class: "sub", "相手の端末への接続待ち" }
             }
@@ -136,11 +144,6 @@ fn BatchProgress() -> Element {
 fn Empty() -> Element {
     rsx! {
         div { class:"welcome",
-            div { class:"intro",
-                div { class:"symbol", {icon("stack")} }
-                h2 { "同期を始める" }
-                p { "両方の機器で、同じ種類を選ぶ。" }
-            }
             Choices {}
             if !MOBILE { p { class:"hint", "ここにドラッグ＆ドロップしても追加できる" } }
         }
@@ -150,16 +153,54 @@ fn Empty() -> Element {
 #[component]
 pub(super) fn Choices() -> Element {
     let ui = use_context::<Ui>();
+    let receive: &[_] = if MOBILE {
+        &[(
+            Method::Qr,
+            "QR コードを読み取る",
+            "PC に表示された 2 枚の QR を続けて読み取る",
+            "scan",
+        )]
+    } else {
+        &[
+            (
+                Method::Qr,
+                "スマホから受け取る",
+                "スマホで読み取る QR コードを表示",
+                "qr",
+            ),
+            (
+                Method::Code,
+                "PC から受け取る",
+                "相手の PC に表示された 4 文字を入力",
+                "code",
+            ),
+        ]
+    };
     rsx! {
-        div { class:"list",
-            for (kind, title, description, glyph) in [
-                (Kind::File, "ファイルを同期", "指定したファイルだけを同期", "file"),
-                (Kind::Folder, "フォルダーを同期", "中のファイルとサブフォルダーを同期", "folder")
-            ] {
-                button { class:"row", disabled:(ui.busy)(), onclick: move |_| ui.start(kind),
-                    span { class:if kind == Kind::File {"tile file"} else {"tile"}, {icon(glyph)} }
-                    span { class:"grow", strong { "{title}" } span { class:"sub", "{description}" } }
-                    {icon("right")}
+        section {
+            h2 { "同期を始める" }
+            div { class:"list",
+                for (kind, title, description, glyph) in [
+                    (Kind::File, "ファイルを同期", "指定したファイルだけを同期", "file"),
+                    (Kind::Folder, "フォルダーを同期", "中のファイルとサブフォルダーを同期", "folder")
+                ] {
+                    button { class:"row", disabled:(ui.busy)(), onclick: move |_| ui.pick_as(FolderAction::Sync(kind)),
+                        span { class:if kind == Kind::File {"tile file"} else {"tile"}, {icon(glyph)} }
+                        span { class:"grow", strong { "{title}" } span { class:"sub", "{description}" } }
+                        {icon("right")}
+                    }
+                }
+            }
+        }
+        section {
+            h2 { "同期を受け取る" }
+            div { class:"list",
+                for (method, title, description, glyph) in receive.iter().copied() {
+                    button { class:"row", disabled:(ui.busy)(), onclick:move |_| ui.receive(method),
+                        span { class:"tile", {icon(glyph)} }
+                        span { class:"grow", strong { "{title}" } span { class:"sub", "{description}" } }
+                        {icon("right")}
+                    }
                 }
             }
         }
@@ -170,10 +211,7 @@ pub(super) fn Choices() -> Element {
 fn TargetRow(target: Target) -> Element {
     let ui = use_context::<Ui>();
     let status = ui.status.read();
-    let busy = status
-        .active
-        .as_ref()
-        .is_some_and(|a| a.target == target.id);
+    let active = status.active.as_ref().filter(|a| a.target == target.id);
     let paused = !target.enabled
         || (!target.devices.is_empty() && target.devices.iter().all(|d| !d.enabled));
     let failed = target
@@ -186,7 +224,7 @@ fn TargetRow(target: Target) -> Element {
         .devices
         .iter()
         .any(|d| d.enabled && status.waiting(&target.id, &d.peer));
-    let (tone, caption) = if busy {
+    let (tone, caption) = if active.is_some() {
         ("running", "同期中")
     } else if paused {
         ("", "一時停止")
@@ -225,7 +263,10 @@ fn TargetRow(target: Target) -> Element {
             span { class: "grow",
                 strong { title:label.clone(), "{label}" }
                 span { class:"sub cut", title: path.clone(), "{location}" }
-                if !target.devices.is_empty() {
+                if let Some(job) = active.filter(|a| status.batch.is_none() && a.progress.as_ref().is_some_and(|p| p.total_bytes > 0)) {
+                    span { class:"sub cut", "{job.label}" }
+                    {transfer_progress(job)}
+                } else if !target.devices.is_empty() {
                     span { class:"meta",
                         span { title:device_names.clone(), "{device_names}" }
                         for link in [Link::Lan, Link::Usb] {
@@ -314,11 +355,8 @@ pub(super) fn Detail(target: Target) -> Element {
                     strong { "{job.label}" }
                     if let Some(p)=&job.progress {
                         p { class:"cut", "{p.path}" }
-                        if p.total_bytes>0 {
-                            progress { value:"{p.transferred_bytes}", max:"{p.total_bytes}" }
-                            span { class:"sub", "{bytes(p.transferred_bytes)} / {bytes(p.total_bytes)}" }
-                        } else { progress {} }
                     }
+                    {transfer_progress(job)}
                 }
             } else if status.queued.contains(&target.id) {
                 p { class:"notice", "ほかの同期が終わり次第、開始する…" }
@@ -374,7 +412,7 @@ pub(super) fn Detail(target: Target) -> Element {
             if has_devices {
                 div { class:"list",
                     for b in target.devices.iter().cloned() {
-                        BindingRow { key:"{b.peer}", id:detail_id.clone(), device:b, enabled:on }
+                        BindingRow { key:"{b.grant}", id:detail_id.clone(), device:b, enabled:on, folder:target.directory() }
                     }
                 }
                 if MOBILE {
@@ -405,7 +443,7 @@ pub(super) fn Detail(target: Target) -> Element {
 }
 
 #[component]
-fn BindingRow(id: String, device: crate::data::Binding, enabled: bool) -> Element {
+fn BindingRow(id: String, device: crate::data::Binding, enabled: bool, folder: bool) -> Element {
     let mut ui = use_context::<Ui>();
     let direction = device.direction.label(device.host);
     let status = ui.status.read();
@@ -443,12 +481,17 @@ fn BindingRow(id: String, device: crate::data::Binding, enabled: bool) -> Elemen
                     i {}
                 }
             }
+            if folder && device.direction != crate::data::Direction::Both && device.via.is_none() {
+                super::limits::BindingOptions { id:id.clone(), device:device.clone(), busy:status.active.is_some() }
+            }
             div { class:"line foot",
                 span { class:"grow", if !on || !enabled { "一時停止中" } else if waiting { "接続待ち · 自動で再試行" } else { "{last}" } }
                 button { class:"plain text-link", onclick:move |_| ui.modal.set(Modal::Remove(id.clone(),Some(device.peer.clone()))), "登録解除" }
             }
             {usb_action}
-            if enabled && on && let Some(message) = error {
+            if device.via.as_ref().is_some_and(|v| v.restricted) {
+                p { class:"hint", "スマホとの同期範囲を守るため、直接同期を保留中。" }
+            } else if enabled && on && let Some(message) = error {
                 p { class:"notice warn", "{message}" }
             } else if enabled && on && device.excluded {
                 p { class:"notice warn", "対象全体が除外された。除外設定と .gitignore の規則を確認する。" }

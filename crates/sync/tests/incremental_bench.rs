@@ -160,6 +160,7 @@ fn trial(root: &Path, sparse: bool, count: usize, warmup: bool) -> Result<()> {
                 exclude_git: false,
                 prefer_source: true,
             }),
+            one_way: None,
             relay: None,
         };
         let delta = Delta {

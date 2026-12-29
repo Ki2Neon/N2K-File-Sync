@@ -26,6 +26,7 @@ class DocumentTree(context: Context, private val tree: Uri, private val readOnly
     private val dirs = mutableMapOf("" to rootId)
     private val files = mutableMapOf<String, String>()
     private val ids = mutableSetOf(rootId)
+    private val listed = mutableSetOf<String>()
     private val pending = mutableMapOf<String, Pending>()
     private var lastRead: Pair<String, StructStat>? = null
     private val journal = AtomicFile(File(context.noBackupFilesDir, "replace-" +
@@ -37,11 +38,15 @@ class DocumentTree(context: Context, private val tree: Uri, private val readOnly
 
     companion object {
         const val STORAGE = "com.android.externalstorage.documents"
+        // A background inventory may open a second handle to the same tree.
+        // Do not recover its journal during an active replacement.
+        private val replacementLock = Any()
         private const val MAX_ITEMS = 150_000
         private const val MAX_NAMES = 24 * 1024 * 1024
         private val projection = arrayOf(
             Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE, Doc.COLUMN_FLAGS
         )
+        private val metadataProjection = projection + arrayOf(Doc.COLUMN_SIZE, Doc.COLUMN_LAST_MODIFIED)
         private val ruleColumns = arrayOf(Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE)
 
         // The Android local provider returns seekable files, unique names and
@@ -135,12 +140,23 @@ class DocumentTree(context: Context, private val tree: Uri, private val readOnly
         label(resolver, tree)
         // Only the transfer owns its replacement journal. Registration may
         // validate another destination in this tree while a write is pending.
-        if (!readOnly) recover()
+        if (!readOnly) synchronized(replacementLock) { recover() }
     }
 
     private fun uri(id: String): Uri = Docs.buildDocumentUriUsingTree(tree, id)
-    private fun directory(parent: String): String =
-        checkNotNull(dirs[parent]) { "指定されたフォルダーを開けない。" }
+    // A partial scan or a transfer from a cached manifest may visit a nested
+    // folder first. Walk from the granted root and use only returned child IDs.
+    private fun directory(parent: String): String {
+        dirs[parent]?.let { return it }
+        var prefix = ""
+        for (name in parent.split('/')) {
+            val path = child(prefix, name)
+            if (path !in dirs) listChildren(prefix) { _, _ -> }
+            check(path in dirs) { "指定されたフォルダーを開けない。" }
+            prefix = path
+        }
+        return checkNotNull(dirs[parent])
+    }
     private fun child(parent: String, name: String) = if (parent.isEmpty()) name else "$parent/$name"
 
     private inline fun queryChildren(parentId: String, columns: Array<String>, each: (android.database.Cursor) -> Unit) {
@@ -172,20 +188,57 @@ class DocumentTree(context: Context, private val tree: Uri, private val readOnly
         return false
     }
 
-    // Called once per directory during the scan. No query per sibling on subsequent opens.
-    fun entries(parent: String): String {
-        val result = StringBuilder("[")
+    // Re-reading a folder is valid. Repeated names within one query, IDs
+    // shared by distinct paths and changes of identity still abort this pass.
+    private fun listChildren(parent: String, metadata: Boolean = false,
+                             each: (Node, android.database.Cursor) -> Unit) {
         var bytes = 0
-        children(directory(parent)) { entry ->
+        val seen = hashSetOf<String>()
+        queryChildren(directory(parent), if (metadata) metadataProjection else projection) { cursor ->
+            val entry = node(cursor)
             val path = child(parent, entry.name)
             bytes += path.toByteArray().size
-            check(bytes <= MAX_NAMES && ids.size <= MAX_ITEMS) { "ファイル一覧の上限を超えた。" }
-            check(entry.id.isNotEmpty() && ids.add(entry.id) && path !in dirs && path !in files) {
+            check(bytes <= MAX_NAMES) { "ファイル一覧の上限を超えた。" }
+            val index = if (entry.dir) dirs else files
+            val previous = index[path]
+            check(entry.id.isNotEmpty() && seen.add(entry.name) &&
+                (previous == entry.id || (path !in dirs && path !in files && ids.add(entry.id)))) {
                 "重複する項目が見つかった。"
             }
-            (if (entry.dir) dirs else files)[path] = entry.id
+            check(ids.size <= MAX_ITEMS + 1) { "ファイル一覧の上限を超えた。" }
+            index[path] = entry.id
+            each(entry, cursor)
+        }
+        listed.add(parent)
+    }
+
+    private fun ensureListed(parent: String) {
+        if (parent !in listed) listChildren(parent) { _, _ -> }
+    }
+
+    fun entries(parent: String): String = listing(parent, false)
+    fun metadataEntries(parent: String): String = listing(parent, true)
+
+    private fun listing(parent: String, metadata: Boolean): String {
+        val result = StringBuilder("[")
+        var idBudget = MAX_NAMES
+        listChildren(parent, metadata) { entry, cursor ->
             if (result.length > 1) result.append(',')
-            result.append('[').append(JSONObject.quote(entry.name)).append(',').append(entry.dir).append(']')
+            result.append('[').append(JSONObject.quote(entry.name)).append(',').append(entry.dir)
+            if (metadata) {
+                val size = if (entry.dir || cursor.isNull(4)) -1L else cursor.getLong(4)
+                val millis = if (entry.dir || cursor.isNull(5)) 0L else cursor.getLong(5)
+                val bytes = entry.id.toByteArray().size
+                if (size >= 0 && millis in 1L..(Long.MAX_VALUE / 1_000_000L) &&
+                    bytes <= 4096 && bytes <= idBudget) {
+                    idBudget -= bytes
+                    result.append(",[").append(size).append(',').append(millis * 1_000_000L)
+                        .append(',').append(JSONObject.quote(entry.id)).append(']')
+                } else {
+                    result.append(",null")
+                }
+            }
+            result.append(']')
         }
         return result.append(']').toString()
     }
@@ -203,8 +256,10 @@ class DocumentTree(context: Context, private val tree: Uri, private val readOnly
     }
 
     fun createDirectory(path: String) {
+        val parent = path.substringBeforeLast('/', "")
+        ensureListed(parent)
         check(path !in files && path !in dirs) { "同名の項目がある。" }
-        val item = create(path.substringBeforeLast('/', ""), path.substringAfterLast('/'), true)
+        val item = create(parent, path.substringAfterLast('/'), true)
         dirs[path] = item.id
     }
 
@@ -212,6 +267,7 @@ class DocumentTree(context: Context, private val tree: Uri, private val readOnly
         resolver.openFileDescriptor(uri(id), mode) ?: throw FileNotFoundException("項目を開けない。")
 
     fun openRead(path: String): Int {
+        if (path !in files) ensureListed(path.substringBeforeLast('/', ""))
         val id = checkNotNull(files[path]) { "ファイルが見つからない。" }
         return descriptor(id, "r").use {
             val stat = Os.fstat(it.fileDescriptor)
@@ -224,6 +280,9 @@ class DocumentTree(context: Context, private val tree: Uri, private val readOnly
     }
 
     fun beginWrite(parent: String, token: String): Int {
+        // A cached destination may be opened only after staging. Resolve its
+        // current ID before our own temporary file appears in this directory.
+        ensureListed(parent)
         val temp = create(parent, ".n2k-stage-$token.part", false)
         val required = Doc.FLAG_SUPPORTS_RENAME or Doc.FLAG_SUPPORTS_DELETE
         check(temp.flags and required == required) { "この場所では安全にファイルを置き換えられない。" }
@@ -257,6 +316,7 @@ class DocumentTree(context: Context, private val tree: Uri, private val readOnly
     fun discard(token: String) {
         val temp = pending.remove(token) ?: return
         removeOwned(temp.node, temp.stat)
+        ids.remove(temp.node.id)
     }
 
     private fun rename(id: String, name: String): Node {
@@ -267,7 +327,10 @@ class DocumentTree(context: Context, private val tree: Uri, private val readOnly
 
     // The local provider auto-numbers collisions. Report them to the sync engine
     // without replacing the other file, and clean up only our own staged inode.
-    fun publish(token: String, name: String, replace: Boolean): Boolean {
+    fun publish(token: String, name: String, replace: Boolean): Boolean =
+        synchronized(replacementLock) { publishLocked(token, name, replace) }
+
+    private fun publishLocked(token: String, name: String, replace: Boolean): Boolean {
         val temp = checkNotNull(pending[token])
         val path = child(temp.parent, name)
         val oldId = files[path]
@@ -289,11 +352,13 @@ class DocumentTree(context: Context, private val tree: Uri, private val readOnly
             } else null
             val result = rename(temp.node.id, name)
             pending.remove(token)
+            ids.remove(temp.node.id)
             if (result.name != name) {
                 removeOwned(result, complete)
                 return false
             }
             check(sameVersion(complete, current(result.id, "rw"))) { "保存したファイルを確認できない。" }
+            check(result.id == oldId || ids.add(result.id)) { "保存した項目の識別子が重複している。" }
             files[path] = result.id
             if (original != null) {
                 check(sameVersion(checked!!.second, current(original.id))) {

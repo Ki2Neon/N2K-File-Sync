@@ -15,6 +15,7 @@ use tempfile::NamedTempFile;
 
 use crate::{
     Digest, Options, Relay, check,
+    delta::Scope,
     manifest::MAX_ENTRIES,
     plan::Plan,
     wire::{self, Hello},
@@ -47,6 +48,7 @@ struct Observed {
     generation: u64,
 }
 
+#[derive(Default)]
 struct Snapshot {
     generation: u64,
     observed: Observed,
@@ -89,22 +91,12 @@ impl History {
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .context("同期履歴をロックできない。他の同期を終了して再試行")?;
         let path = baseline(&dir, &local.id, &remote.id, &opts.peer_id);
-        let direct = load(&path).context("同期履歴を読み込めない")?;
-        let generation = if opts.policy.is_some() {
-            let last = direct.as_ref().map_or(0, |s| s.generation);
-            Some(
-                last.checked_add(1)
-                    .context("同期履歴の世代が上限を超えた")?,
-            )
-        } else {
-            None
-        };
         Ok(Self {
             _lock: lock,
             path,
-            direct,
+            direct: None,
             relay: None,
-            generation,
+            generation: None,
             observed: Observed::default(),
         })
     }
@@ -115,9 +107,17 @@ impl History {
         opts: &Options,
         local: &Hello,
     ) -> Result<bool> {
+        // Delay reading the full snapshots until both peers agree there is
+        // work. Idle polls do not constitute a fresh comparison with a relay.
+        self.direct = load(&self.path).context("同期履歴を読み込めない")?;
         if opts.policy.is_none() {
             return Ok(false);
         }
+        let last = self.direct.as_ref().map_or(0, |s| s.generation);
+        self.generation = Some(
+            last.checked_add(1)
+                .context("同期履歴の世代が上限を超えた")?,
+        );
         let candidate = match &opts.relay {
             Some(relay) => self.candidate(local, relay)?,
             None => None,
@@ -182,8 +182,47 @@ impl History {
         }
     }
 
-    pub fn stage(&self, plan: &Plan<'_>, cancel: &AtomicBool) -> Result<NamedTempFile> {
-        let mut bytes = Vec::with_capacity(HEADER + plan.common.len() * RECORD + 32);
+    pub fn exists(&self) -> Result<bool> {
+        self.path.try_exists().context("同期履歴を確認できない")
+    }
+
+    pub fn merge(
+        &mut self,
+        plan: &Plan<'_>,
+        mut scope: Option<Scope>,
+        cancel: &AtomicBool,
+    ) -> Result<bool> {
+        // Retain the last common hashes of siblings outside a sparse scan.
+        let files = &mut self.direct.get_or_insert_with(Snapshot::default).files;
+        let mut changed = scope.is_none();
+        if changed {
+            files.clear();
+        }
+        for (path, hash) in &plan.common {
+            check(cancel)?;
+            let key = *blake3::hash(path.as_bytes()).as_bytes();
+            if let Some(scope) = &mut scope {
+                scope.checked.remove(&key);
+            }
+            changed |= files.insert(key, *hash) != Some(*hash);
+        }
+        if let Some(scope) = scope {
+            for key in scope.checked {
+                check(cancel)?;
+                changed |= files.remove(&key).is_some();
+            }
+        }
+        ensure!(
+            files.len() <= MAX_ENTRIES,
+            "同期履歴の件数上限を超えた。全件を照合する"
+        );
+        // The policy protocol also commits the observed relay generation.
+        Ok(changed || self.generation.is_some())
+    }
+
+    pub fn stage(&self, cancel: &AtomicBool) -> Result<NamedTempFile> {
+        let files = &self.direct.as_ref().context("同期履歴が未確定")?.files;
+        let mut bytes = Vec::with_capacity(HEADER + files.len() * RECORD + 32);
         if let Some(generation) = self.generation {
             bytes.extend_from_slice(GENERATIONS);
             bytes.extend_from_slice(&generation.to_le_bytes());
@@ -192,9 +231,9 @@ impl History {
         } else {
             bytes.extend_from_slice(MAGIC);
         }
-        for (path, hash) in &plan.common {
+        for (path, hash) in files {
             check(cancel)?;
-            bytes.extend_from_slice(blake3::hash(path.as_bytes()).as_bytes());
+            bytes.extend_from_slice(path);
             bytes.extend_from_slice(hash);
         }
         let sum = blake3::hash(&bytes);

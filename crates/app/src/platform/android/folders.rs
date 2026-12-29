@@ -3,7 +3,10 @@
 use std::{
     collections::{HashMap, HashSet},
     mem::MaybeUninit,
-    os::{fd::OwnedFd, unix::fs::DirEntryExt},
+    os::{
+        fd::OwnedFd,
+        unix::{ffi::OsStrExt, fs::DirEntryExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -12,7 +15,7 @@ use jni::objects::{GlobalRef, JString, JValue};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 
 use super::{activity, call, device};
-use crate::platform::WatchScope;
+use crate::platform::{PendingPaths, WatchScope};
 
 pub fn open_folder(path: &Path, tree_uri: Option<&str>) -> Result<()> {
     activity(|env, app| {
@@ -45,8 +48,7 @@ impl FolderMonitor {
     }
 
     pub fn configure(&mut self, items: &[Item]) -> Result<()> {
-        self.native = Native::default();
-        self.close_documents()?;
+        let mut native = Vec::new();
         let mut trees = Vec::new();
         for (id, dir, tree, scope) in items {
             if let Some(uri) = tree {
@@ -57,22 +59,23 @@ impl FolderMonitor {
                 };
                 trees.push((id, uri, file, rules));
             } else {
-                self.native
-                    .items
-                    .push((id.clone(), dir.clone(), scope.clone()));
+                native.push((id.clone(), dir.clone(), scope.clone()));
             }
         }
-        let local = self.native.watch();
-        if !trees.is_empty() {
-            let monitor = device(|env, app| {
-                let value = env
-                    .call_method(app, "folderMonitor", "()Lio/n2k/sync/DocumentMonitor;", &[])?
-                    .l()?;
-                Ok(env.new_global_ref(value)?)
-            })?;
+        let local = self.native.configure(native);
+        if trees.is_empty() {
+            self.close_documents()?;
+        } else {
+            if self.documents.is_none() {
+                self.documents = Some(device(|env, app| {
+                    let value = env
+                        .call_method(app, "folderMonitor", "()Lio/n2k/sync/DocumentMonitor;", &[])?
+                        .l()?;
+                    Ok(env.new_global_ref(value)?)
+                })?);
+            }
             let json = serde_json::to_string(&trees)?;
-            self.documents = Some(monitor.clone());
-            call(&monitor, |env, watcher| {
+            call(self.documents.as_ref().unwrap(), |env, watcher| {
                 let items = env.new_string(json)?;
                 env.call_method(
                     watcher,
@@ -86,14 +89,14 @@ impl FolderMonitor {
         local
     }
 
-    pub fn changed(&mut self) -> Result<Vec<String>> {
-        // Only drain the pending IDs once both sources have succeeded.
+    pub fn changes(&mut self) -> Result<Vec<(String, Option<String>)>> {
+        // Only drain the pending paths once both sources have succeeded.
         // During retries a temporarily unavailable tree must not consume
         // notifications for the healthy local directories.
         if self.native.collect()? {
             self.native.watch()?;
         }
-        let mut changed: Vec<String> = if let Some(monitor) = &self.documents {
+        let mut changed = if let Some(monitor) = &self.documents {
             call(monitor, |env, watcher| {
                 let value = env
                     .call_method(watcher, "changed", "()Ljava/lang/String;", &[])?
@@ -107,12 +110,9 @@ impl FolderMonitor {
         } else {
             Vec::new()
         };
-        changed.extend(
-            self.native
-                .pending
-                .drain()
-                .map(|i| self.native.items[i].0.clone()),
-        );
+        for (i, pending) in self.native.pending.drain() {
+            pending.emit(&self.native.items[i].0, &mut changed);
+        }
         Ok(changed)
     }
 
@@ -138,20 +138,48 @@ struct Native {
     events: Option<OwnedFd>,
     items: Vec<(String, PathBuf, WatchScope)>,
     // Several single files can share a directory and a watch descriptor.
-    targets: HashMap<i32, Vec<usize>>,
+    targets: HashMap<i32, Vec<(usize, PathBuf)>>,
     // Moving an entire subtree produces no events for the files inside it.
     rules: HashMap<usize, HashSet<(PathBuf, u64)>>,
-    pending: HashSet<usize>,
+    pending: HashMap<usize, PendingPaths>,
+    failed: HashSet<usize>,
 }
 
 impl Native {
+    fn configure(&mut self, items: Vec<(String, PathBuf, WatchScope)>) -> Result<()> {
+        if self.items == items {
+            return self.watch();
+        }
+        // Arm replacements before draining old descriptors. Match by the
+        // complete registration, not just ID or the old vector position.
+        let mut next = Self {
+            items,
+            ..Self::default()
+        };
+        let result = next.watch();
+        let lost = self.collect().is_err();
+        for (i, item) in next.items.iter().enumerate() {
+            let Some(old) = self.items.iter().position(|candidate| candidate == item) else {
+                continue;
+            };
+            if lost || (self.failed.contains(&old) && !next.failed.contains(&i)) {
+                next.pending.entry(i).or_default().record(None);
+            } else if let Some(pending) = self.pending.remove(&old) {
+                next.pending.insert(i, pending);
+            }
+        }
+        *self = next;
+        result
+    }
+
     fn watch(&mut self) -> Result<()> {
         if self.items.is_empty() {
             return Ok(());
         }
         let events = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
-        let mut targets: HashMap<i32, Vec<usize>> = HashMap::new();
+        let mut targets: HashMap<i32, Vec<(usize, PathBuf)>> = HashMap::new();
         let mut rules: HashMap<usize, HashSet<(PathBuf, u64)>> = HashMap::new();
+        let mut failed = HashSet::new();
         let mut first_error = None;
         for (index, (_, root, scope)) in self.items.iter().enumerate() {
             let mut next = vec![root.clone()];
@@ -171,10 +199,10 @@ impl Native {
                             | WatchFlags::DELETE_SELF,
                     )?;
                     let entries = targets.entry(wd).or_default();
-                    if entries.contains(&index) {
+                    if entries.iter().any(|(i, _)| *i == index) {
                         return Ok(());
                     }
-                    entries.push(index);
+                    entries.push((index, dir.strip_prefix(root)?.to_owned()));
                     if !matches!(scope, WatchScope::File(_)) {
                         for entry in std::fs::read_dir(&dir)? {
                             let entry = entry?;
@@ -198,19 +226,24 @@ impl Native {
                     Ok(())
                 })();
                 if let Err(error) = result {
+                    failed.insert(index);
                     first_error.get_or_insert(error);
                 }
             }
         }
         // Preserve events for unrelated targets during a topology rebuild.
-        self.collect()?;
+        let lost = self.collect().is_err();
         if self.events.is_some() {
             for index in 0..self.items.len() {
-                if self.rules.get(&index) != rules.get(&index) {
-                    self.pending.insert(index);
+                if lost
+                    || self.rules.get(&index) != rules.get(&index)
+                    || (self.failed.contains(&index) && !failed.contains(&index))
+                {
+                    self.pending.entry(index).or_default().record(None);
                 }
             }
         }
+        self.failed = failed;
         self.rules = rules;
         self.events = Some(events);
         self.targets = targets;
@@ -239,14 +272,17 @@ impl Native {
             if flags.contains(ReadFlags::QUEUE_OVERFLOW) || count > 16_384 {
                 // Coalesce an event storm rather than indefinitely starving
                 // the SAF and LAN checks running on this same worker.
-                self.pending.extend(0..self.items.len());
+                for index in 0..self.items.len() {
+                    self.pending.entry(index).or_default().record(None);
+                }
                 rebuild = true;
                 break;
             }
             let Some(indices) = self.targets.get(&event.wd()) else {
                 continue;
             };
-            for &index in indices {
+            for (index, parent) in indices {
+                let index = *index;
                 let scope = &self.items[index].2;
                 // Only topology changes require another directory walk. Rearm
                 // parents too when a watched directory is itself moved.
@@ -278,7 +314,13 @@ impl Native {
                         );
                     }
                 }
-                self.pending.insert(index);
+                let path = name
+                    .map(|n| parent.join(std::ffi::OsStr::from_bytes(n)))
+                    .unwrap_or_else(|| parent.clone());
+                self.pending
+                    .entry(index)
+                    .or_default()
+                    .record(scope.hint(&path));
             }
         }
         Ok(rebuild)
@@ -289,6 +331,39 @@ impl Native {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn native_paths_survive_reconfiguration_and_renames() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("nested"))?;
+        let item = ("folder".into(), root.into(), None, WatchScope::Tree);
+        let mut monitor = FolderMonitor::new()?;
+        monitor.configure(std::slice::from_ref(&item))?;
+        fs::write(root.join("nested/原稿.md"), b"v1")?;
+        monitor.configure(&[
+            (
+                "other".into(),
+                root.into(),
+                None,
+                WatchScope::File("other".into()),
+            ),
+            item,
+        ])?;
+        assert_eq!(
+            monitor.changes()?,
+            [("folder".into(), Some("nested/原稿.md".into()))]
+        );
+        fs::rename(root.join("nested/原稿.md"), root.join("draft.md"))?;
+        assert_eq!(
+            monitor.changes()?,
+            [
+                ("folder".into(), Some("draft.md".into())),
+                ("folder".into(), Some("nested/原稿.md".into())),
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn monitors_moves_shared_file_parents_and_empty_configuration() -> Result<()> {
@@ -375,9 +450,13 @@ mod tests {
             None,
             WatchScope::Tree,
         );
-        assert!(monitor.configure(&[missing, valid]).is_err());
+        let items = [missing, valid];
+        assert!(monitor.configure(&items).is_err());
         fs::write(root.join("test"), b"ok")?;
         assert_eq!(monitor.changed()?, ["ok"]);
+        fs::create_dir(root.join("missing"))?;
+        monitor.configure(&items)?;
+        assert!(monitor.changes()?.contains(&("missing".into(), None)));
         Ok(())
     }
 }

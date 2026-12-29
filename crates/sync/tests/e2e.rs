@@ -14,6 +14,7 @@ use n2k_sync::{
     Mode, Options, Phase, Progress, Summary, sync, sync_selected, validate_destination_file,
 };
 
+mod delta;
 mod documents;
 mod gitignore;
 mod policy;

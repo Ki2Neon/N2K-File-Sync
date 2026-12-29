@@ -455,6 +455,30 @@ fn Shell() -> Element {
             ui.refresh();
         }
     });
+    if MOBILE {
+        use_future(move || async move {
+            // Touch cancellation and scrollTop must be handled synchronously
+            // in the WebView. Only a completed pull crosses the bridge.
+            let mut pulls = document::eval(include_str!("pull.js"));
+            while let Ok(id) = pulls.recv::<String>().await {
+                if *ui.modal.peek() != Modal::None
+                    || *ui.busy.peek()
+                    || *ui.detail.peek() != id
+                    || (id.is_empty() && *ui.page.peek() != Page::Home)
+                {
+                    continue;
+                }
+                let result = if id.is_empty() {
+                    engine.request_all()
+                } else {
+                    engine.request(&id)
+                };
+                if let Err(e) = result {
+                    ui.error(e);
+                }
+            }
+        });
+    }
     #[cfg(target_os = "android")]
     use_future(move || async move {
         let mut events = platform::events();
@@ -512,6 +536,22 @@ fn Shell() -> Element {
     };
     let detail = ui.detail.read();
     let target = prefs.target(&detail).ok().cloned();
+    let enabled = |t: &Target| t.enabled && t.devices.iter().any(|d| d.enabled);
+    let pull = MOBILE
+        && !modal
+        && !*ui.busy.read()
+        && match &target {
+            Some(t) => enabled(t) && !status.manual.contains(&t.id),
+            None => {
+                current == Page::Home
+                    && detail.is_empty()
+                    && status.batch.is_none()
+                    && prefs
+                        .targets
+                        .iter()
+                        .any(|t| enabled(t) && !status.manual.contains(&t.id))
+            }
+        };
     rsx! {
         div { class: if MOBILE { "shell mobile" } else { "shell desktop" },
             "data-theme": theme, tabindex: "-1",
@@ -527,6 +567,13 @@ fn Shell() -> Element {
                     }
                 }
                 main { key: "{current:?}-{_machine}-{detail}", class: "scroll",
+                    if pull {
+                        div { class: "pull", "data-target": "{detail}", aria_hidden: "true",
+                            {icon("sync")}
+                            span { class: "pull-more", if target.is_some() { "下に引いて同期" } else { "下に引いて全項目を同期" } }
+                            span { class: "pull-release", if target.is_some() { "離して同期" } else { "離して全項目を同期" } }
+                        }
+                    }
                     div { class: "wrap content",
                         if !status.issue.is_empty() { p { class: "notice warn", role: "alert", "{status.issue}" } }
                         if !status.watch_issue.is_empty() { p { class: "notice warn", role: "alert", "{status.watch_issue}" } }

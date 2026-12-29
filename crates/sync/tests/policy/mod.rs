@@ -506,7 +506,7 @@ fn direct_pair(a: &Pair, b: &Pair, a_relay: [u8; 32], b_relay: [u8; 32]) -> Resu
     Ok(direct)
 }
 
-fn linked_pcs() -> Result<(Pair, Pair, Pair)> {
+pub(super) fn linked_pcs() -> Result<(Pair, Pair, Pair)> {
     let mut a = Pair::new()?;
     a.host.peer_id = "mobile:grant-a".into();
     a.guest.peer_id = "pc-a:grant-a".into();

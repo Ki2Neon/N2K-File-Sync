@@ -366,3 +366,140 @@ fn incoming_rule_update_triggers_one_way_reconciliation() {
     stop(host);
     stop(guest);
 }
+
+#[test]
+fn pre_delta_040_resume_uses_original_wire_then_modern_peers_reconcile_in_full() -> Result<()> {
+    let dir = tempdir()?;
+    let host = device(dir.path(), "host", port());
+    let guest = device(dir.path(), "guest", port());
+    instant(&host, false);
+    instant(&guest, false);
+    // This file predates both monitors. It can appear among the skipped
+    // files on upgrade only if the complete selection was reconsidered.
+    for e in [&host, &guest] {
+        fs::write(e.platform.inbox.join("unchanged"), b"stable")?;
+    }
+    let h = add(&host);
+    let g = add(&guest);
+    qr(&host, &h, &guest, Some(&g), Direction::Both);
+    let binding = guest.settings().target(&g)?.devices[0].clone();
+    assert!(binding.remote_features.unwrap().delta);
+    let host_supports_delta = || {
+        host.settings().target(&h).unwrap().devices[0]
+            .remote_features
+            .unwrap()
+            .delta
+    };
+    assert!(host_supports_delta());
+
+    fs::write(guest.platform.inbox.join("legacy"), b"from 0.4.0")?;
+    {
+        let stream = lan::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port), false)?;
+        let control = Control::default();
+        control.attach(&stream)?;
+        let mut session = guest.connect_peer(stream, Link::Lan, &host.id, &control)?;
+        let target = guest.settings().target(&g)?.clone();
+        // Use the 0.4.0 JSON shape verbatim. In particular, delta is absent
+        // despite the newer capabilities cached by both ends at registration.
+        protocol::send(
+            &mut session,
+            &serde_json::json!({
+                "Resume": {
+                    "host": h, "guest": g, "grant": binding.grant, "direction": "Both",
+                    "features": { "gitignore": false, "instant": false, "policy": target.policy() }
+                }
+            }),
+        )?;
+        let reply: serde_json::Value = protocol::read(&mut session)?;
+        assert_eq!(reply["ReadyWith"]["gitignore"], false);
+        assert_eq!(reply["ReadyWith"]["instant"], false);
+        let remote = serde_json::from_value(reply["ReadyWith"].clone())?;
+        crate::service::direct::Exchange::negotiate(
+            &mut session,
+            &guest,
+            &target,
+            &binding,
+            Some(remote),
+            HashSet::new(),
+        )?;
+        let opts = n2k_sync::Options {
+            root: guest.platform.inbox.clone(),
+            state_dir: guest.platform.state.clone(),
+            peer_id: format!("{}:{}", host.id, binding.grant),
+            is_host: false,
+            mode: n2k_sync::Mode::Both,
+            gitignore: false,
+            policy: Some(n2k_sync::Policy {
+                source_is_host: true,
+                exclude_git: false,
+                prefer_source: true,
+            }),
+            relay: None,
+        };
+        let stats = n2k_sync::sync(&mut session, &opts, |_| {}, &control.stop)?;
+        session.finish()?;
+        assert_eq!((stats.sent_files, stats.skipped_files), (1, 1));
+    }
+    wait("legacy capabilities recorded", || {
+        !host_supports_delta() && host.handshakes.load(Ordering::Acquire) == 0
+    });
+    assert_eq!(fs::read(host.platform.inbox.join("legacy"))?, b"from 0.4.0");
+
+    // Use the same registered keys and grant, with both production engines.
+    // No manual full-scan request should be necessary after a legacy session.
+    fs::write(host.platform.inbox.join("modern"), b"current")?;
+    guest.sync_guest(&(g.clone(), host.id.clone()), &binding)?;
+    wait("delta negotiated again", host_supports_delta);
+    assert_eq!(fs::read(guest.platform.inbox.join("modern"))?, b"current");
+    let latest = &guest.settings().history[0];
+    assert!(latest.error.is_none());
+    assert_eq!((latest.totals.received, latest.totals.skipped), (1, 2));
+    assert_eq!(guest.settings().target(&g)?.devices[0].grant, binding.grant);
+    stop(host);
+    stop(guest);
+    Ok(())
+}
+
+#[test]
+fn periodic_monitor_collects_one_file_and_manual_sync_rechecks_both_sides() -> Result<()> {
+    let dir = tempdir()?;
+    let host = device(dir.path(), "host", port());
+    let guest = device(dir.path(), "guest", port());
+    instant(&host, false);
+    instant(&guest, false);
+    for e in [&host, &guest] {
+        fs::create_dir(e.platform.inbox.join("docs"))?;
+        for file in ["a", "b", "c"] {
+            fs::write(e.platform.inbox.join("docs").join(file), "same")?;
+        }
+    }
+    let h = add(&host);
+    let g = add(&guest);
+    qr(&host, &h, &guest, Some(&g), Direction::Both);
+    let binding = guest.settings().target(&g)?.devices[0].clone();
+    wait("both idle", || settled(&host, &h) && settled(&guest, &g));
+    fs::write(host.platform.inbox.join("docs/b"), "edit")?;
+    let changed = guest.platform.inbox.join("docs/b");
+    let key = (g.clone(), host.id.clone());
+    wait("next periodic wake sees the edit", || {
+        if fs::read(&changed).is_ok_and(|b| b == b"edit") {
+            return true;
+        }
+        guest.sync_guest(&key, &binding).unwrap();
+        false
+    });
+    let stats = guest.settings().history[0].totals.clone();
+    assert_eq!(
+        (stats.received, stats.skipped),
+        (1, 0),
+        "a periodic sync must not rescan siblings"
+    );
+    // The host should force both endpoints to read all three files.
+    host.request(&h)?;
+    wait("full manual run", || {
+        host.settings().history[0].totals.skipped == 3 && settled(&host, &h)
+    });
+    stop(host);
+    stop(guest);
+    Ok(())
+}

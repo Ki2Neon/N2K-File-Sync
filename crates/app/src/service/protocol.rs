@@ -361,6 +361,7 @@ impl Engine {
         control.check()?;
         control.timeout(1800)?;
         let started = Instant::now();
+        let full;
         let recent = {
             let mut data = self.inner();
             control.check()?;
@@ -385,6 +386,7 @@ impl Engine {
             );
             // Any change detected after this point must survive completion.
             data.schedule.dirty.remove(&key);
+            full = data.schedule.take_full(&key);
             data.task = Some((key.clone(), control.clone()));
             data.status.active = Some(Active {
                 target: key.0.clone(),
@@ -447,29 +449,60 @@ impl Engine {
                 }
             };
             control.check()?;
-            let summary = match profile.tree_uri.as_deref() {
-                #[cfg(target_os = "android")]
-                Some(uri) => n2k_sync::sync_documents_selected(
+            let selected = profile.selected.as_deref();
+            // Only the capabilities confirmed inside THIS authenticated
+            // session select the wire format. Cached hints can be out of date.
+            let summary = if remote_features.is_some_and(|f| f.delta) {
+                // A peer may veto a subtree that a local-only inventory cannot
+                // read. In that case let the normal bilateral filter decide.
+                let cold = self.prepare_index(&target, Some(control)).is_err();
+                control.check()?;
+                let ticket = self
+                    .index
+                    .begin(&target, &device, gitignore, policy, full || cold)?;
+                let (summary, detail) = n2k_sync::sync_delta(
                     &mut session,
                     &options,
-                    platform::open_tree(uri)?,
-                    profile.selected.as_deref(),
+                    index::tree(&profile)?,
+                    selected,
+                    &ticket.delta,
                     report,
                     &control.stop,
-                )?,
-                #[cfg(not(target_os = "android"))]
-                Some(_) => bail!("Android の保存先は PC では開けない"),
-                None => n2k_sync::sync_selected(
-                    &mut session,
-                    &options,
-                    profile.selected.as_deref(),
-                    report,
-                    &control.stop,
-                )?,
+                )?;
+                session.finish().context("相手の転送完了を確認できない")?;
+                refresh_rules = gitignore && summary.received_rules;
+                if self.index.finish(ticket, &target, &detail, refresh_rules)? {
+                    self.wake_others(&target, Some(&device.peer));
+                }
+                summary
+            } else {
+                let summary = match index::tree(&profile)? {
+                    Some(tree) => n2k_sync::sync_documents_selected(
+                        &mut session,
+                        &options,
+                        tree,
+                        selected,
+                        report,
+                        &control.stop,
+                    )?,
+                    None => n2k_sync::sync_selected(
+                        &mut session,
+                        &options,
+                        selected,
+                        report,
+                        &control.stop,
+                    )?,
+                };
+                session.finish().context("相手の転送完了を確認できない")?;
+                refresh_rules = gitignore && summary.received_rules;
+                self.index.legacy(
+                    &target,
+                    &device,
+                    summary.received_files > 0 || summary.created_dirs > 0,
+                )?;
+                summary
             };
-            session.finish().context("相手の転送完了を確認できない")?;
             exchange.peer_root = Some(summary.peer_root);
-            refresh_rules = gitignore && summary.received_rules;
             Ok(summary.into())
         })();
         let error = if control.check().is_err() {
@@ -511,7 +544,7 @@ impl Engine {
         data.status.waiting.remove(&key);
         data.task = None;
         self.publish();
-        let manual = data.schedule.requested.remove(&key).is_some();
+        let manual = data.schedule.finish_manual(&key);
         let interval = Duration::from_secs(data.prefs.interval);
         data.schedule
             .priority
@@ -600,12 +633,14 @@ impl Engine {
                 data.schedule.failures.remove(&changed);
                 data.schedule.dirty.remove(&changed);
                 data.schedule.requested.remove(&changed);
+                data.schedule.full.remove(&changed);
                 data.status.waiting.remove(&changed);
                 data.status.errors.remove(&changed);
                 self.invalidate_watches();
             }
         }
-        if data.schedule.dirty.contains(&key) && resident {
+        if data.schedule.full.contains_key(&key) || (data.schedule.dirty.contains(&key) && resident)
+        {
             data.schedule.next.insert(key, now);
         } else {
             data.schedule.next.insert(key, now + interval);

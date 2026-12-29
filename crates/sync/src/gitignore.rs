@@ -19,6 +19,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::{
     Digest, Heartbeat, Monitor, Phase, check,
+    delta::Scope,
     disk::{Folder, Listing, Root},
     history::History,
     manifest::{Budget, MAX_ENTRIES},
@@ -153,7 +154,7 @@ impl Vote {
 }
 
 #[derive(Default)]
-struct Rules {
+pub(crate) struct Rules {
     filter: Filter,
     // Relative to the repository root when the selected directory sits
     // inside a native repository. SAF never steps above the granted tree.
@@ -224,8 +225,47 @@ pub fn gitignore_ancestors(folder: &Path) -> Result<Vec<PathBuf>> {
 }
 
 impl Rules {
+    /// A local comparison key. Ancestor paths and their rules never go over
+    /// the wire. Enumeration order may differ across native and SAF scans.
+    pub(crate) fn fingerprint(&self, root_only: bool) -> Digest {
+        let mut entries = self
+            .checks
+            .loaded
+            .iter()
+            .filter(|(source, _)| {
+                !root_only || !matches!(source, Source::Local(name) if !name.is_empty())
+            })
+            .map(|(source, digest)| {
+                let (kind, path) = match source {
+                    Source::Ancestor(path) => (0_u8, path.as_os_str().as_encoded_bytes()),
+                    Source::Local(name) => (1_u8, name.as_bytes()),
+                };
+                (kind, path, digest)
+            })
+            .collect::<Vec<_>>();
+        entries.sort_unstable();
+        let mut hash = blake3::Hasher::new();
+        for (kind, path, digest) in entries {
+            hash.update(&[kind])
+                .update(&(path.len() as u64).to_le_bytes())
+                .update(path)
+                .update(digest);
+        }
+        *hash.finalize().as_bytes()
+    }
+
+    pub(crate) fn local_files(&self) -> impl Iterator<Item = (&str, Digest)> {
+        self.checks
+            .loaded
+            .iter()
+            .filter_map(|(source, digest)| match source {
+                Source::Local(path) if !path.is_empty() => Some((path.as_str(), *digest)),
+                _ => None,
+            })
+    }
+
     /// None means an ancestor rule excludes the entire selection.
-    fn at_root(base: &Folder, filter: Filter) -> Result<Option<Self>> {
+    pub(crate) fn at_root(base: &Folder, filter: Filter) -> Result<Option<Self>> {
         let mut rules = Self {
             filter,
             ..Self::default()
@@ -254,7 +294,26 @@ impl Rules {
         Ok(Some(rules))
     }
 
-    fn load(&mut self, folder: &Folder, listing: &Listing<'_>, parent: Option<&str>) -> Result<()> {
+    // A policy agreement already selected the winning rules and retained
+    // the SAF listing. Reusing it also prevents loading a losing rule again.
+    pub(crate) fn listing<'a>(&mut self, folder: &'a Folder, parent: &str) -> Result<Listing<'a>> {
+        let entries = if let Some(entries) = self.document_lists.remove(parent) {
+            Listing::Documents(entries)
+        } else {
+            folder.listing()?
+        };
+        if self.filter.resolution.is_none() {
+            self.load(folder, &entries, Some(parent))?;
+        }
+        Ok(entries)
+    }
+
+    pub(crate) fn load(
+        &mut self,
+        folder: &Folder,
+        listing: &Listing<'_>,
+        parent: Option<&str>,
+    ) -> Result<()> {
         if !self.filter.read_rules {
             return Ok(());
         }
@@ -348,7 +407,7 @@ impl Rules {
 
     // Call only for children of accepted directories. A negation inside
     // an excluded subtree must not bring the subtree back.
-    fn excludes(&self, relative: &str, directory: bool) -> bool {
+    pub(crate) fn excludes(&self, relative: &str, directory: bool) -> bool {
         let vote = self.vote(relative, directory, 0);
         // A deeper rule on the peer might explicitly re-include this name.
         vote.excludes() && !vote.deeper_peer_rule
@@ -425,14 +484,7 @@ impl Tree {
             let folder = root
                 .directory(&parent)
                 .with_context(|| format!("フォルダーを開けない {parent}"))?;
-            let entries = if let Some(entries) = rules.document_lists.remove(&parent) {
-                Listing::Documents(entries)
-            } else {
-                folder.listing()?
-            };
-            if rules.filter.resolution.is_none() {
-                rules.load(&folder, &entries, Some(&parent))?;
-            }
+            let entries = rules.listing(&folder, &parent)?;
             entries.visit(|name, directory| {
                 check(monitor.cancel)?;
                 pulse.tick()?;
@@ -460,7 +512,8 @@ impl Tree {
         selected: Option<&str>,
         depth: usize,
         cancel: &AtomicBool,
-    ) -> Result<(bool, Vec<u8>)> {
+        scope: Option<&Scope>,
+    ) -> Result<(Vec<String>, Vec<u8>)> {
         let count = u32::from_le_bytes(wire::read(r)?) as usize;
         ensure!(count <= MAX_ENTRIES, "ファイル一覧の上限を超えた");
         ensure!(
@@ -469,7 +522,7 @@ impl Tree {
         );
         let mut replies = Vec::with_capacity(count);
         let mut last = String::new();
-        let mut more = false;
+        let mut more = Vec::new();
         for _ in 0..count {
             check(cancel)?;
             let path = wire::read_name(r)?;
@@ -482,6 +535,10 @@ impl Tree {
             ensure!(
                 selected.is_none_or(|n| n == path && !directory),
                 "選択範囲外のファイル {path}"
+            );
+            ensure!(
+                scope.is_none_or(|s| s.permits(&path)),
+                "差分の候補範囲外のファイル {path}"
             );
             let parent = names::split(&path).0;
             ensure!(
@@ -501,7 +558,9 @@ impl Tree {
             };
             let keep = !rules.vote(&path, directory, peer).excludes();
             if keep {
-                more |= directory;
+                if directory {
+                    more.push(path.clone());
+                }
                 self.paths.insert(path, directory);
             }
             replies.push(u8::from(keep));
@@ -523,16 +582,27 @@ fn write_paths(w: &mut dyn Write, paths: &Paths, rules: &Rules, cancel: &AtomicB
     Ok(())
 }
 
+pub(crate) struct Selection<'a> {
+    pub selected: Option<&'a str>,
+    pub filter: Filter,
+    pub history: &'a History,
+    pub scope: Option<&'a mut Scope>,
+}
+
 /// Returns None if either endpoint excludes the entire folder or selected file.
 pub fn select<S: Read + Write>(
     stream: &mut BufReader<&mut S>,
     host: bool,
     root: &Root,
-    selected: Option<&str>,
-    filter: Filter,
-    history: &History,
+    selection: Selection<'_>,
     monitor: &mut Monitor<'_>,
 ) -> Result<Option<(Paths, Paths, Checks)>> {
+    let Selection {
+        selected,
+        filter,
+        history,
+        mut scope,
+    } = selection;
     let mut rules = Rules::at_root(&root.base, filter)?;
     let listing = selected.map(|_| root.base.listing()).transpose()?;
     if let (Some(current), Some(name), Some(entries)) = (&mut rules, selected, &listing) {
@@ -581,17 +651,24 @@ pub fn select<S: Read + Write>(
             } else {
                 Paths::new()
             }
+        } else if let Some(scope) = scope.as_deref_mut() {
+            let candidates =
+                scope.children(stream, host, root, &mut parents, &mut rules, monitor)?;
+            for name in candidates.keys() {
+                mine.budget.name(name)?;
+            }
+            candidates
         } else {
             mine.children(root, &mut parents, &mut rules, monitor, || {
                 wire::scan_status(stream, host, false, cancel)
             })?
         };
         wire::scan_status(stream, host, true, cancel)?;
-        let (peer_has_children, replies) = wire::exchange(
+        let (peer_dirs, replies) = wire::exchange(
             stream,
             host,
             |w| write_paths(w, &candidates, &rules, cancel),
-            |r| peer.review(r, &rules, selected, depth, cancel),
+            |r| peer.review(r, &rules, selected, depth, cancel, scope.as_deref()),
         )?;
         let mut approvals = vec![0; candidates.len()];
         wire::exchange(
@@ -609,9 +686,16 @@ pub fn select<S: Read + Write>(
                 mine.paths.insert(path, directory);
             }
         }
-        if parents.is_empty() && !peer_has_children {
+        let more = match scope.as_deref_mut() {
+            Some(scope) => scope.advance(&mut parents, peer_dirs),
+            None => !parents.is_empty() || !peer_dirs.is_empty(),
+        };
+        if !more {
             if filter.read_rules {
                 rules.checks.track_missing(&mine.paths, &peer.paths);
+            }
+            if let Some(scope) = scope {
+                scope.remember(&mine.paths, &peer.paths);
             }
             return Ok(Some((mine.paths, peer.paths, rules.checks)));
         }
@@ -679,10 +763,17 @@ mod tests {
                 wire::write_name(&mut packet, name)?;
                 packet.push(*kind);
             }
-            peer.review(&mut packet.as_slice(), &rules, selected, depth, &cancel)
+            peer.review(
+                &mut packet.as_slice(),
+                &rules,
+                selected,
+                depth,
+                &cancel,
+                None,
+            )
         };
         let (more, votes) = review(None, 0, &[(".git", 1), ("folder", 1), ("note", 0)])?;
-        assert!(more);
+        assert_eq!(more, ["folder"]);
         assert_eq!(votes, [0, 1, 1]);
         for path in [".git/index", "../outside", "note/x", "folder/deeper/x"] {
             assert!(review(None, 1, &[(path, 0)]).is_err());

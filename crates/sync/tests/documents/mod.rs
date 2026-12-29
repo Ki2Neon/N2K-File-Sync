@@ -403,6 +403,88 @@ fn pinned_document_never_announces_siblings_or_rule_paths() -> Result<()> {
 }
 
 #[test]
+fn delta_reads_only_approved_branches_and_never_reopens_an_idle_pinned_file() -> Result<()> {
+    use n2k_sync::{Delta, sync_delta};
+
+    let mut pair = Pair::new()?;
+    pair.guest.gitignore = true;
+    let tree = Tree::new(&pair)?;
+    for folder in ["selected", "untouched"] {
+        fs::create_dir(tree.root.join(folder))?;
+        fs::write(tree.root.join(folder).join("memo"), "original")?;
+    }
+    fs::write(tree.root.join("single"), "pinned")?;
+    tree.run(&pair)?;
+    let sync = |selected: Option<&str>, paths: Vec<String>| -> Result<Summary> {
+        let (a, b) = pair.run(
+            |mut s, o| {
+                let request = Delta { full: false, paths };
+                sync_delta(
+                    &mut s,
+                    o,
+                    None,
+                    selected,
+                    &request,
+                    |_| {},
+                    &AtomicBool::new(false),
+                )
+                .map(|v| v.0)
+            },
+            |mut s, o| {
+                let mut options = o.clone();
+                options.root = URI.into();
+                sync_delta(
+                    &mut s,
+                    &options,
+                    Some(Arc::new(tree.clone())),
+                    selected,
+                    &Delta::default(),
+                    |_| {},
+                    &AtomicBool::new(false),
+                )
+                .map(|v| v.0)
+            },
+        );
+        a?;
+        b
+    };
+    tree.visited.lock().unwrap().clear();
+    tree.opened.lock().unwrap().clear();
+    fs::write(tree.root.join("selected/memo"), "phone")?;
+    fs::write(tree.root.join("untouched/memo"), "later")?;
+    assert_eq!(sync(None, vec!["selected/memo".into()])?.sent_files, 1);
+    assert_eq!(*tree.visited.lock().unwrap(), ["", "selected"]);
+    assert!(
+        tree.opened
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s == "selected/memo")
+    );
+    assert_eq!(
+        fs::read(pair.host.root.join("untouched/memo"))?,
+        b"original"
+    );
+    let first = sync(Some("single"), vec![])?;
+    assert_eq!(first.skipped_files, 1);
+    tree.visited.lock().unwrap().clear();
+    tree.opened.lock().unwrap().clear();
+    assert_eq!(
+        sync(Some("single"), vec![])?,
+        Summary {
+            peer_root: first.peer_root,
+            ..Summary::default()
+        }
+    );
+    assert!(tree.visited.lock().unwrap().is_empty());
+    assert!(tree.opened.lock().unwrap().is_empty());
+    fs::write(tree.root.join("single"), "changed")?;
+    assert_eq!(sync(Some("single"), vec!["/".into()])?.sent_files, 1);
+    assert_eq!(fs::read(pair.host.root.join("single"))?, b"changed");
+    Ok(())
+}
+
+#[test]
 fn gitignore_skips_native_and_document_bodies_and_lists_each_directory_once() -> Result<()> {
     let mut pair = Pair::new()?;
     pair.guest.gitignore = true;

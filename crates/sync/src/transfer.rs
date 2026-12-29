@@ -1,4 +1,5 @@
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 use cap_fs_ext::MetadataExt;
@@ -20,6 +21,7 @@ pub fn execute<S: Read + Write>(
     plan: &Plan<'_>,
     monitor: &mut Monitor<'_>,
     peer_root: Digest,
+    published: Option<&mut Vec<Option<SystemTime>>>,
 ) -> Result<Summary> {
     let (send, receive) = if host {
         (&plan.to_guest, &plan.to_host)
@@ -39,9 +41,9 @@ pub fn execute<S: Read + Write>(
     // endpoint receives a replacement for its original.
     if host == plan.host_first {
         write_batch(stream.get_mut(), root, send, monitor, &mut buf)?;
-        read_batch(stream, root, receive, monitor, &mut buf)?;
+        read_batch(stream, root, receive, monitor, &mut buf, published)?;
     } else {
-        read_batch(stream, root, receive, monitor, &mut buf)?;
+        read_batch(stream, root, receive, monitor, &mut buf, published)?;
         write_batch(stream.get_mut(), root, send, monitor, &mut buf)?;
     }
     Ok(Summary {
@@ -90,12 +92,17 @@ fn read_batch<S: Read + Write>(
     batch: &Batch<'_>,
     monitor: &mut Monitor<'_>,
     buf: &mut [u8],
+    mut published: Option<&mut Vec<Option<SystemTime>>>,
 ) -> Result<()> {
     check(monitor.cancel)?;
     ensure!(&wire::read::<1>(r)? == b"B", "転送開始を確認できない");
     for job in &batch.jobs {
         monitor.at(Phase::Receiving, &job.target)?;
-        receive(r, root, job, monitor, buf).with_context(|| format!("受信失敗 {}", job.target))?;
+        let modified = receive(r, root, job, monitor, buf, published.is_some())
+            .with_context(|| format!("受信失敗 {}", job.target))?;
+        if let Some(times) = &mut published {
+            times.push(modified);
+        }
         monitor.progress.completed_files += 1;
     }
     ensure!(&wire::read::<1>(r)? == b"E", "転送完了を確認できない");
@@ -181,7 +188,8 @@ fn receive<S: Read + Write>(
     job: &Job<'_>,
     monitor: &mut Monitor<'_>,
     buf: &mut [u8],
-) -> Result<()> {
+    record_time: bool,
+) -> Result<Option<SystemTime>> {
     let (dir, name) = root.parent(&job.target)?;
     let mut stage = Stage::new(&dir)?;
     let mut previous = if job.to.is_some() {
@@ -225,12 +233,28 @@ fn receive<S: Read + Write>(
     drop(previous);
     check(monitor.cancel)?;
     if job.target != job.source {
-        return preserve(stage, &dir, name, job.from, monitor, buf);
+        preserve(stage, &dir, name, job.from, monitor, buf)?;
+        return Ok(None);
     }
+    // A provider rename preserves the staged inode. Read only its metadata,
+    // before handing the descriptor back. Windows finalizes mtime at close.
+    let modified = if record_time && matches!(&*dir, Folder::Documents(_)) {
+        stage.file().metadata().and_then(|m| m.modified()).ok()
+    } else {
+        None
+    };
     stage
         .persist(name, job.to.is_some())
         .context("同名ファイルの作成または変更を検出したか、書き込みが許可されていない")?;
-    Ok(())
+    if record_time && let Folder::Native(native) = &*dir {
+        return Ok(native
+            .dir
+            .symlink_metadata(name)
+            .and_then(|m| m.modified())
+            .ok()
+            .map(|m| m.into_std()));
+    }
+    Ok(modified)
 }
 
 /// An individual-file selection does not enumerate adjacent conflict copies.

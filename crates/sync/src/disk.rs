@@ -255,6 +255,13 @@ impl Folder {
         }
     }
 
+    pub fn directory_identity(&self, name: &str) -> Result<Option<Digest>> {
+        match self {
+            Self::Native(folder) => receipts::directory_identity_at(&folder.dir, name),
+            Self::Documents(folder) => folder.directory_identity(name),
+        }
+    }
+
     pub fn read_file(&self, name: &str) -> Result<File> {
         let file = match self {
             Self::Documents(folder) => folder.read_file(name)?,

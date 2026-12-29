@@ -68,6 +68,7 @@ fn run(pair: &Pair, fast: bool, request: Delta) -> Result<(Sync, Sync)> {
             assert_eq!(a.1.source_files, b.1.source_files);
             assert_eq!(a.1.source_absent, b.1.source_absent);
             assert_eq!(a.1.receiver_existing, b.1.receiver_existing);
+            assert_eq!(a.1.out_of_range_dirs, b.1.out_of_range_dirs);
             assert_eq!(a.1.source_time, b.1.source_time);
             Ok(if pair.host.mode == Mode::HostToGuest {
                 (a, b)
@@ -103,6 +104,36 @@ fn hint(path: &str) -> Delta {
     }
 }
 
+// test-android.ps1 runs this on both internal storage and the shared mount.
+// The latter may expose different inode and rename behavior.
+#[cfg(target_os = "android")]
+#[test]
+fn created_directory_receipt_allows_only_empty_directory_removal() -> Result<()> {
+    let mut pair = Pair::new()?;
+    configure(&mut pair, true, None);
+    fs::create_dir(pair.host.root.join("album"))?;
+    let (_, (_, report)) = run(&pair, true, full())?;
+    let version = &report.created_dirs["album"];
+    let storage = n2k_sync::ReceiverFiles::open(&pair.guest, None)?;
+    let cancel = AtomicBool::new(false);
+    let path = pair.guest.root.join("album");
+    let added = path.join("local");
+    fs::write(&added, b"keep")?;
+    assert_eq!(
+        storage.remove_empty_directory("album", version, &cancel)?,
+        None
+    );
+    assert_eq!(fs::read(&added)?, b"keep");
+    fs::remove_file(&added)?;
+    assert_eq!(
+        storage.remove_empty_directory("album", version, &cancel)?,
+        Some(true)
+    );
+    assert!(!path.exists());
+    assert!(pair.guest.root.is_dir() && pair.host.root.join("album").is_dir());
+    Ok(())
+}
+
 #[test]
 fn both_directions_rank_after_git_and_rescan_the_whole_scope_on_hints() -> Result<()> {
     for fast in [false, true] {
@@ -131,6 +162,9 @@ fn both_directions_rank_after_git_and_rescan_the_whole_scope_on_hints() -> Resul
             assert_eq!(s.sent_bytes, 3);
             assert!(r.full && r.source_time.is_some());
             assert_eq!(r.created_files, ["nested/a"]);
+            assert_eq!(r.created_dirs.len(), 1);
+            assert!(r.created_dirs.contains_key("nested"));
+            assert_eq!(r.out_of_range_dirs, ["only-here"]);
             assert!(r.published_versions.contains_key("nested/a"));
             assert_eq!(r.published_versions.len(), 1);
             assert_eq!(r.source_absent, ["only-here/local"]);
@@ -158,6 +192,8 @@ fn both_directions_rank_after_git_and_rescan_the_whole_scope_on_hints() -> Resul
             assert!(!idle.full && idle.source_files.is_none() && idle.source_time.is_none());
             assert!(idle.source_absent.is_empty());
             assert!(idle.receiver_existing.is_none());
+            assert!(idle.out_of_range_dirs.is_empty());
+            assert!(idle.created_dirs.is_empty());
             // Do not give the next four bytes to older files on every poll.
             let ((s, _), _) = run(&p, fast, full())?;
             assert_eq!(s.sent_bytes, 0);
@@ -166,6 +202,8 @@ fn both_directions_rank_after_git_and_rescan_the_whole_scope_on_hints() -> Resul
             let ((_, _), (_, r)) = run(&p, fast, hint("nested/a"))?;
             assert!(r.full);
             assert_eq!(r.created_files, ["b", "c"]);
+            assert!(r.created_dirs.is_empty());
+            assert_eq!(r.out_of_range_dirs, ["nested", "only-here"]);
             assert!(r.published_versions.contains_key("b"));
             assert!(r.published_versions.contains_key("c"));
             assert_eq!(r.published_versions.len(), 2);
@@ -177,6 +215,47 @@ fn both_directions_rank_after_git_and_rescan_the_whole_scope_on_hints() -> Resul
             assert_eq!(fs::read(dst.join("nested/a"))?, b"abc");
             assert!(!dst.join("old").exists());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn limits_keep_selected_ancestors_and_never_offer_ignored_directories() -> Result<()> {
+    for fast in [false, true] {
+        let mut pair = Pair::new()?;
+        configure(&mut pair, true, None);
+        for path in ["album/old/sub", "album/new", "ignored", "empty"] {
+            fs::create_dir_all(pair.host.root.join(path))?;
+        }
+        fs::create_dir(pair.guest.root.join("album"))?;
+        write(&pair.host.root, "album/old/sub/a", "12", 3 * 86_400)?;
+        write(&pair.host.root, "album/new/b", "abc", 60)?;
+        let ((_, sender), (_, received)) = run(&pair, fast, full())?;
+        assert!(sender.created_dirs.is_empty());
+        assert!(received.out_of_range_dirs.is_empty());
+        assert_eq!(received.created_dirs.len(), 5);
+        assert!(!received.created_dirs.contains_key("album"));
+        for path in [
+            "album/old",
+            "album/old/sub",
+            "album/new",
+            "ignored",
+            "empty",
+        ] {
+            assert!(received.created_dirs.contains_key(path));
+            assert!(received.received.iter().any(|name| name == path));
+        }
+        fs::write(pair.host.root.join(".gitignore"), ".gitignore\nignored/\n")?;
+        configure(&mut pair, true, Some(LIMITED));
+        let (_, (_, report)) = run(&pair, fast, full())?;
+        assert!(report.created_dirs.is_empty());
+        assert_eq!(
+            report.out_of_range_dirs,
+            ["album/old", "album/old/sub", "empty"]
+        );
+        assert_eq!(report.checked, ["album", "album/new", "album/new/b"]);
+        // The application makes the cleanup decision after both peers finish.
+        assert!(pair.guest.root.join("album/old/sub/a").exists());
     }
     Ok(())
 }
@@ -246,6 +325,7 @@ fn mirror_without_limits_reports_absence_but_never_claims_preexisting_files() ->
         }),
     );
     fs::create_dir(p.host.root.join("empty"))?;
+    fs::create_dir(p.guest.root.join("local-empty"))?;
     fs::write(p.host.root.join("note"), "from sender")?;
     fs::write(p.guest.root.join("note"), "local edits")?;
     fs::write(p.guest.root.join("else"), "original")?;
@@ -255,6 +335,8 @@ fn mirror_without_limits_reports_absence_but_never_claims_preexisting_files() ->
     assert_eq!(r.published_versions.len(), 1);
     assert!(r.published_versions.contains_key("note"));
     assert!(p.guest.root.join("empty").is_dir());
+    assert!(r.created_dirs.contains_key("empty"));
+    assert!(r.out_of_range_dirs.is_empty());
     assert_eq!(r.source_absent, ["else"]);
     assert_eq!(r.receiver_existing.unwrap(), ["else", "note"]);
     assert_eq!(fs::read(p.guest.root.join("else"))?, b"original");

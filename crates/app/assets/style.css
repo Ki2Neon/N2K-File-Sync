@@ -148,6 +148,8 @@ section>h2,.section-head{margin:0 2px 10px}
 .one-way .hint{margin:6px 0;font-size:12px;line-height:1.55}
 .one-way .limit-input{margin:8px 0;justify-content:flex-end;white-space:nowrap}
 .one-way .limit-input input{width:9em;text-align:right}
+.one-way .limit-input.capacity{gap:8px}
+.one-way .limit-input select{flex:none;width:5em;padding-inline:8px}
 .one-way .actions{margin-top:12px}
 .setup h3{margin:12px 0 6px}
 .setup .hint{margin:7px 0;font-size:12px;line-height:1.55}

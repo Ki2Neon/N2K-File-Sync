@@ -281,7 +281,7 @@ fn Details(item: Entry) -> Element {
         ("再利用", bytes(t.reused)),
         ("変更なし", format!("{} 件", t.skipped)),
         ("作成したフォルダー", format!("{} 件", t.folders)),
-        ("削除したファイル", format!("{} 件", t.deleted)),
+        ("削除した項目", format!("{} 件", t.deleted)),
         ("削除から保護", format!("{} 件", t.protected)),
     ];
     rsx! {
@@ -445,6 +445,9 @@ fn Connect(dest: service::PairTarget) -> Element {
                 }
                 if one_way_folder {
                     super::limits::SendOptions { rules, valid }
+                    if rules().limited() {
+                        p { class:"hint", "範囲外になったファイルとフォルダーを残すかは、登録時に受信側で選ぶ。" }
+                    }
                 }
                 if let Some(name) = owner {
                     p { class:"hint", "「{name}」の除外設定を引き継ぐ。" }

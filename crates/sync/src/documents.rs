@@ -45,6 +45,17 @@ pub trait DocumentTree: Send + Sync {
     }
     /// Create an exact directory. Refuse a collision or an auto-renamed result.
     fn create_dir(&self, path: &str) -> Result<()>;
+    /// Local identity of a newly created directory, stable as its children
+    /// change. Return None if the provider cannot distinguish a replacement.
+    fn directory_identity(&self, _path: &str) -> Result<Option<[u8; 32]>> {
+        Ok(None)
+    }
+    /// Remove only the same, empty directory. The operation itself must
+    /// reject nonempty directories, including children added after a listing.
+    /// Some(false) invalidates the receipt, None keeps it for a later retry.
+    fn remove_empty_directory(&self, _path: &str, _version: &[u8; 32]) -> Result<Option<bool>> {
+        Ok(None)
+    }
     /// Open a regular, seekable file at offset zero, with accurate metadata.
     fn open(&self, path: &str) -> Result<fs::File>;
     /// Remove the exact regular file checked by the immediately preceding
@@ -165,6 +176,16 @@ impl DocumentFolder {
         self.tree.create_dir(&names::join(&self.parent, name))
     }
 
+    pub fn directory_identity(&self, name: &str) -> Result<Option<[u8; 32]>> {
+        self.tree
+            .directory_identity(&names::join(&self.parent, name))
+    }
+
+    pub fn remove_empty_directory(&self, name: &str, version: &[u8; 32]) -> Result<Option<bool>> {
+        self.tree
+            .remove_empty_directory(&names::join(&self.parent, name), version)
+    }
+
     pub fn read_file(&self, name: &str) -> Result<File> {
         let mut file = self.tree.open(&names::join(&self.parent, name))?;
         ensure!(file.stream_position()? == 0, "ファイルの先頭を開けない");
@@ -210,6 +231,14 @@ mod tests {
         fn stage(&self, _: &str) -> Result<Box<dyn DocumentStage>> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn unsupported_provider_keeps_even_an_empty_directory() -> Result<()> {
+        let folder = DocumentFolder::root(Arc::new(Provider(vec![]))).child("nested");
+        assert_eq!(folder.directory_identity("child")?, None);
+        assert_eq!(folder.remove_empty_directory("child", &[0; 32])?, None);
+        Ok(())
     }
 
     #[test]

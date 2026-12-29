@@ -17,7 +17,7 @@ use crate::{
     manifest::{Budget, Entry, MAX_ENTRIES, MAX_NAMES, Manifest},
     names,
     plan::Plan,
-    transfer::Published,
+    transfer::{PublicationLog, Published},
     wire,
 };
 
@@ -50,6 +50,9 @@ pub struct DeltaReport {
     /// Originals newly created here, excluding replacements, directories,
     /// and conflict copies. Only populated after successful publication.
     pub created_files: Vec<String>,
+    /// Identity of each locally created directory that could be identified
+    /// at creation. Never infer ownership from an existing directory name.
+    pub created_dirs: HashMap<String, [u8; 32]>,
     /// Local identity at publication, never sampled after an entire session.
     /// Missing evidence cannot authorize cleanup, even for a newly created file.
     pub published_versions: HashMap<String, [u8; 32]>,
@@ -62,6 +65,9 @@ pub struct DeltaReport {
     /// Git-approved regular files already present on the receiver *before*
     /// publication. A name missing on both sides may just be Git-ignored.
     pub receiver_existing: Option<Vec<String>>,
+    /// Git-approved receiver directories outside all selected files' ancestry.
+    /// Populated only for a complete age- or capacity-limited selection.
+    pub out_of_range_dirs: Vec<String>,
     /// Sender clock used for the age cutoff, never the receiving device clock.
     pub source_time: Option<SystemTime>,
     /// Local file contents after successful publication.
@@ -83,7 +89,7 @@ impl DeltaReport {
         plan: &Plan<'_>,
         mine: &Manifest,
         theirs: &Manifest,
-        published: Vec<Published>,
+        published: PublicationLog,
     ) -> Self {
         let mut contents = BTreeMap::new();
         for (path, entry) in mine {
@@ -99,8 +105,8 @@ impl DeltaReport {
             .collect::<Vec<_>>();
         let mut created_files = Vec::new();
         let mut published_versions = HashMap::new();
-        debug_assert_eq!(receive.jobs.len(), published.len());
-        for (job, Published { modified, version }) in receive.jobs.iter().zip(published) {
+        debug_assert_eq!(receive.jobs.len(), published.files.len());
+        for (job, Published { modified, version }) in receive.jobs.iter().zip(published.files) {
             received.push(job.target.clone());
             if job.target == job.source {
                 if job.to.is_none() {
@@ -146,6 +152,7 @@ impl DeltaReport {
             checked,
             received,
             created_files,
+            created_dirs: published.created_dirs,
             published_versions,
             files,
             ..Self::default()

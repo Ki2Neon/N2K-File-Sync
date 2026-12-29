@@ -53,6 +53,11 @@ CREATE TABLE IF NOT EXISTS copies (
  peer_root BLOB NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, source_ns INTEGER,
  version BLOB NOT NULL, digest BLOB NOT NULL,
  PRIMARY KEY(id,path)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS directory_copies (
+ id TEXT NOT NULL REFERENCES roots ON DELETE CASCADE, grant_id TEXT NOT NULL,
+ peer_root BLOB NOT NULL, path TEXT NOT NULL, version BLOB NOT NULL,
+ PRIMARY KEY(id,path)
 ) WITHOUT ROWID;";
 
 // Replacing a row assigns it a fresh generation even if the same path is
@@ -188,6 +193,10 @@ fn prune_links(db: &Connection, t: &Target) -> Result<()> {
         )?;
         db.execute(
             "DELETE FROM copies WHERE id=? AND grant_id=?",
+            params![t.id, grant],
+        )?;
+        db.execute(
+            "DELETE FROM directory_copies WHERE id=? AND grant_id=?",
             params![t.id, grant],
         )?;
     }
@@ -502,6 +511,8 @@ impl Index {
                 params![t.id, b.grant],
             )?;
         }
+        // Legacy sessions do not report directory creations or shared paths.
+        tx.execute("DELETE FROM directory_copies WHERE id=?", [&t.id])?;
         tx.execute(
             "DELETE FROM windows WHERE id=? AND grant_id=?",
             params![t.id, b.grant],

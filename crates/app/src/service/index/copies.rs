@@ -86,6 +86,62 @@ fn load(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+// The inventory includes pre-existing and ignored directories. Only a
+// successful local creation with an identity can establish a receipt.
+fn directory_receipts<'a>(
+    db: &Connection,
+    t: &Target,
+    b: &Binding,
+    root: &[u8; 32],
+    report: &'a DeltaReport,
+) -> Result<Vec<(&'a str, [u8; 32])>> {
+    if t.devices.len() > 1 {
+        let mut revoke = db
+            .prepare_cached("DELETE FROM directory_copies WHERE id=? AND path=? AND grant_id<>?")?;
+        // Even a comparison with no new bytes may reuse another grant's
+        // directory, including the ancestors of a single changed file.
+        for path in &report.checked {
+            revoke.execute(params![t.id, path, b.grant])?;
+        }
+    }
+    if report.full || report.complete_window() || b.peer_root.as_ref() != Some(root) {
+        db.execute(
+            "DELETE FROM directory_copies WHERE id=? AND grant_id=? AND peer_root<>?",
+            params![t.id, b.grant, root],
+        )?;
+    }
+    if b.sends() {
+        return Ok(Vec::new());
+    }
+    // A recreated name with no usable identity must not inherit an old one.
+    let mut forget = db.prepare_cached("DELETE FROM directory_copies WHERE id=? AND path=?")?;
+    for path in &report.received {
+        forget.execute(params![t.id, path])?;
+    }
+    let mut save = db.prepare_cached(
+        "INSERT INTO directory_copies(id,grant_id,peer_root,path,version) VALUES(?,?,?,?,?)",
+    )?;
+    for (path, version) in &report.created_dirs {
+        save.execute(params![t.id, b.grant, root, path, version])?;
+    }
+
+    let mut expired = Vec::new();
+    if report.complete_window() && b.rules.limited() && !b.keep_expired {
+        let mut lookup = db.prepare_cached(
+            "SELECT version FROM directory_copies WHERE id=? AND path=? AND grant_id=? AND peer_root=?",
+        )?;
+        for path in &report.out_of_range_dirs {
+            if let Some(version) = lookup
+                .query_row(params![t.id, path, b.grant, root], |r| r.get(0))
+                .optional()?
+            {
+                expired.push((path.as_str(), version));
+            }
+        }
+    }
+    Ok(expired)
+}
+
 #[cfg(windows)]
 fn dispose(file: &std::fs::File) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
@@ -206,6 +262,7 @@ impl Index {
             || report.source_time.is_some()
             || report.receiver_existing.is_some()
             || !report.source_absent.is_empty()
+            || !report.out_of_range_dirs.is_empty()
         {
             ensure!(
                 b.rules.active() && b.direction != Direction::Both && report.complete_window(),
@@ -220,7 +277,7 @@ impl Index {
         let receiver = !b.sends();
         // Another registration using the same path ends exclusive ownership,
         // even if no bytes were exchanged. Do not infer it again on unpair.
-        let owned = {
+        let (owned, mut directories) = {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction()?;
             if t.devices.len() > 1 {
@@ -253,12 +310,14 @@ impl Index {
                     params![t.id, b.grant, peer_root],
                 )?;
             }
+            let directories = directory_receipts(&tx, t, b, &peer_root, report)?;
             tx.commit()?;
-            if receiver {
+            let owned = if receiver {
                 load(&db, t, b, &peer_root, report)?
             } else {
                 BTreeMap::new()
-            }
+            };
+            (owned, directories)
         };
         let decision = cleanup_plan(b, report, &owned, started)?;
         let mut updated = Vec::new();
@@ -340,7 +399,8 @@ impl Index {
             }
             tx.commit()?;
         }
-        if receiver && !decision.remove.is_empty() {
+        let mut retired_dirs = Vec::new();
+        if receiver && (!decision.remove.is_empty() || !directories.is_empty()) {
             let storage = n2k_sync::ReceiverFiles::open(options, tree(&t.profile)?)?;
             for path in decision.remove {
                 control.check()?;
@@ -369,6 +429,29 @@ impl Index {
                 }
                 discarded.push(path);
             }
+            // Each parent must be checked after its children. A nonempty
+            // folder can become eligible again in a later complete scan.
+            directories.sort_unstable_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+            for (path, version) in directories {
+                control.check()?;
+                let result = storage
+                    .remove_empty_directory(
+                        path,
+                        &version,
+                        &control.stop,
+                        #[cfg(windows)]
+                        dispose,
+                    )
+                    .with_context(|| format!("受信フォルダーを整理できない {path}"))?;
+                let Some(deleted) = result else { continue };
+                retired_dirs.push(path);
+                if deleted {
+                    counts.0 += 1;
+                    removed.push(path);
+                } else {
+                    counts.1 += 1;
+                }
+            }
         }
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
@@ -376,8 +459,14 @@ impl Index {
             tx.prepare_cached("DELETE FROM copies WHERE id=? AND grant_id=? AND path=?")?
                 .execute(params![t.id, b.grant, path])?;
         }
+        for path in retired_dirs {
+            tx.prepare_cached("DELETE FROM directory_copies WHERE id=? AND grant_id=? AND path=?")?
+                .execute(params![t.id, b.grant, path])?;
+        }
         for path in removed {
             tx.prepare_cached("DELETE FROM entries WHERE id=? AND path=?")?
+                .execute(params![t.id, path])?;
+            tx.prepare_cached("DELETE FROM folders WHERE id=? AND path=?")?
                 .execute(params![t.id, path])?;
             if t.devices.len() > 1 {
                 note(&tx, &t.id, path)?;

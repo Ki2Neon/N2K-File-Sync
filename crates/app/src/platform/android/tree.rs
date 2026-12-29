@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use jni::objects::{GlobalRef, JString, JValue};
-use n2k_sync::{DocumentStage, DocumentTree};
+use n2k_sync::{DocumentStage, DocumentTree, ReceiverFiles};
 use serde::Deserialize;
 
 use super::{action, activity, call, device};
@@ -196,7 +196,65 @@ fn detached_file(fd: i32) -> Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+// Even with all-files access, start at the verified volume path and never
+// follow a link in the SAF root or any component below it. Traversal through
+// Android's mount parents can require O_PATH rather than read access.
+fn cleanup_parent<'a>(root: &str, path: &'a str) -> io::Result<(File, &'a str)> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    let invalid = io::ErrorKind::InvalidInput;
+    let root = root.strip_prefix('/').ok_or(invalid)?;
+    let (parent_path, name) = match path.rsplit_once('/') {
+        Some((parent, name)) => (Some(parent), name),
+        None => (None, path),
+    };
+    if matches!(name, "" | "." | "..") {
+        return Err(invalid.into());
+    }
+    let flags = OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    let mut parent = open("/", flags | OFlags::PATH, Mode::empty())?;
+    let parts = parent_path.into_iter().flat_map(|path| path.split('/'));
+    let mut ancestors = root.split('/').chain(parts).peekable();
+    while let Some(part) = ancestors.next() {
+        if matches!(part, "" | "." | "..") {
+            return Err(invalid.into());
+        }
+        let mode = if ancestors.peek().is_some() {
+            OFlags::PATH
+        } else {
+            OFlags::RDONLY
+        };
+        parent = openat(&parent, part, flags | mode, Mode::empty())?;
+    }
+    Ok((parent.into(), name))
+}
+
 impl AndroidTree {
+    fn directory_parent<'a>(&self, path: &'a str) -> Result<Option<(File, &'a str)>> {
+        let root: Option<String> = call(&self.0, |env, tree| {
+            let path = env.new_string(path)?;
+            let value = env
+                .call_method(
+                    tree,
+                    "directoryCleanupRoot",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&path)],
+                )?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            Ok(Some(env.get_string(&JString::from(value))?.into()))
+        })?;
+        let Some(root) = root else { return Ok(None) };
+        if root.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::NotFound).into());
+        }
+        // ReceiverFiles classifies native lookup errors just as for a
+        // native grant (missing parent, permission revoked, etc.).
+        Ok(Some(cleanup_parent(&root, path)?))
+    }
+
     fn children<T: serde::de::DeserializeOwned>(&self, parent: &str, method: &str) -> Result<T> {
         call(&self.0, |env, tree| {
             let path = env.new_string(parent)?;
@@ -250,6 +308,20 @@ impl DocumentTree for AndroidTree {
             )?;
             Ok(())
         })
+    }
+
+    fn directory_identity(&self, path: &str) -> Result<Option<[u8; 32]>> {
+        let Some((parent, name)) = self.directory_parent(path)? else {
+            return Ok(None);
+        };
+        ReceiverFiles::directory_identity_at(&parent, name)
+    }
+
+    fn remove_empty_directory(&self, path: &str, version: &[u8; 32]) -> Result<Option<bool>> {
+        let Some((parent, name)) = self.directory_parent(path)? else {
+            return Ok(None);
+        };
+        ReceiverFiles::remove_empty_directory_at(&parent, name, version)
     }
 
     fn open(&self, path: &str) -> Result<File> {
@@ -357,5 +429,53 @@ impl Drop for Stage {
                 Ok(())
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn cleanup_only_reaches_real_descendants_of_the_grant() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("grant");
+        let folder = root.join("sub/leaf");
+        fs::create_dir_all(&folder)?;
+        let grant = root.to_str().unwrap();
+        let (parent, name) = cleanup_parent(grant, "sub/leaf")?;
+        let version = ReceiverFiles::directory_identity_at(&parent, name)?.unwrap();
+        fs::write(folder.join("local"), "keep")?;
+        assert_eq!(
+            ReceiverFiles::remove_empty_directory_at(&parent, name, &version)?,
+            None
+        );
+        assert_eq!(fs::read_to_string(folder.join("local"))?, "keep");
+        fs::remove_file(folder.join("local"))?;
+        assert_eq!(
+            ReceiverFiles::remove_empty_directory_at(&parent, name, &version)?,
+            Some(true)
+        );
+        assert!(!folder.exists());
+        assert!(root.join("sub").is_dir());
+        for path in [
+            "",
+            ".",
+            "..",
+            "/leaf",
+            "../leaf",
+            "sub/../leaf",
+            "sub/",
+            "sub//leaf",
+        ] {
+            assert!(cleanup_parent(grant, path).is_err());
+        }
+        let alias = temp.path().join("alias");
+        symlink(&root, &alias)?;
+        symlink(&root, root.join("link"))?;
+        assert!(cleanup_parent(alias.to_str().unwrap(), "sub/leaf").is_err());
+        assert!(cleanup_parent(grant, "link/sub/leaf").is_err());
+        Ok(())
     }
 }

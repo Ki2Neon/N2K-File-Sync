@@ -69,10 +69,10 @@ async function evaluate(fn, argument) {
   return response.result.value;
 }
 
-async function click(label) {
+async function click(label, selector = "button,input") {
   for (let i = 0; i < 30; i++) {
-    const point = await evaluate(text => {
-      const matches = [...document.querySelectorAll("button,input")].filter(e =>
+    const point = await evaluate(([text, selector]) => {
+      const matches = [...document.querySelectorAll(selector)].filter(e =>
         !e.disabled && !e.closest("[inert]") && e.getClientRects().length &&
         [e.innerText?.trim(), e.getAttribute("aria-label"),
          e.querySelector("strong")?.innerText?.trim()].includes(text));
@@ -82,7 +82,7 @@ async function click(label) {
       const box = e.getBoundingClientRect();
       const x = box.x + box.width / 2, y = box.y + box.height / 2;
       return e.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
-    }, label);
+    }, [label, selector]);
     if (point) {
       for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
         await send("Input.dispatchMouseEvent", {
@@ -100,6 +100,7 @@ async function click(label) {
 async function execute() {
   switch (action) {
     case "click": return click(value);
+    case "toggle-limit": return click(value, '.one-way button[role="switch"]');
     case "send-only":
       return evaluate(() => {
         const direction = document.querySelector('select[aria-label="同期方向"]');
@@ -107,8 +108,18 @@ async function execute() {
         direction.dispatchEvent(new Event("change", { bubbles: true }));
         return direction.value;
       });
+    case "set-unit": {
+      if (!["GB", "MB"].includes(value)) throw Error("Expected GB or MB");
+      await evaluate(unit => {
+        const select = document.querySelector('.one-way select[aria-label="容量の単位"]');
+        select.value = unit;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      }, value);
+      await delay(200);
+      return evaluate(() => document.querySelector('.one-way input[inputmode="decimal"]').value);
+    }
     case "set-days":
-    case "set-gb": {
+    case "set-capacity": {
       if (!/^\d+(\.\d+)?$/.test(value)) throw Error("Expected a decimal limit");
       const mode = action === "set-days" ? "numeric" : "decimal";
       await evaluate(mode => {
@@ -122,7 +133,11 @@ async function execute() {
       return evaluate(mode => document.querySelector('.one-way input[inputmode="' + mode + '"]').value, mode);
     }
     case "limits": return evaluate(() => ({
-      keep: document.querySelector('.one-way [aria-label="範囲外になったファイル"] .selected')?.innerText,
+      keep: document.querySelector('.one-way [aria-label="範囲外になったファイルとフォルダー"] .selected')?.innerText,
+      mirror: document.querySelector('.one-way [aria-label="削除"]')?.getAttribute("aria-checked"),
+      days: document.querySelector('.one-way input[inputmode="numeric"]')?.value,
+      unit: document.querySelector('.one-way select[aria-label="容量の単位"]')?.value,
+      capacity: document.querySelector('.one-way input[inputmode="decimal"]')?.value,
       blocked: document.querySelector(".setup button.primary.full")?.disabled,
       controls: document.querySelectorAll(".one-way input").length,
       summary: document.querySelector(".one-way")?.innerText,

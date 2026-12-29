@@ -226,6 +226,7 @@ impl Introduction {
         let b = Binding {
             rules: Default::default(),
             keep_expired: false,
+            range_revision: Default::default(),
             peer: self.peer,
             name: self.name,
             mobile: false,

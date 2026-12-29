@@ -24,6 +24,7 @@ pub(super) fn fixture(dir: &Path) -> Result<(Platform, Target)> {
         mobile: false,
         rules: Default::default(),
         keep_expired: false,
+        range_revision: Default::default(),
         via: None,
         peer_root: None,
         source: Some(true),
@@ -113,6 +114,69 @@ fn a_window_expires_without_events_and_never_skips_an_edited_setting() -> Result
     t.devices[0].rules.days = None;
     assert!(done(&index, &t, 0)?.full);
     Ok(())
+}
+
+#[test]
+fn old_inventory_and_other_roots_never_grant_directory_deletion() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (p, mut t) = fixture(dir.path())?;
+    t.devices[0].direction = Direction::Pc;
+    t.devices[0].source = Some(false);
+    t.devices[0].rules.days = Some(1);
+    let b = &t.devices[0];
+    let old = p.inbox.join("old");
+    fs::create_dir(&old)?;
+    let index = Index::open(&p.state)?;
+    index.walk(&t, &p, |_| Ok(()))?;
+    index
+        .db
+        .lock()
+        .unwrap()
+        .execute("DROP TABLE directory_copies", [])?;
+    drop(index);
+
+    // Upgrading an index with a known directory cannot prove its origin.
+    let index = Index::open(&p.state)?;
+    let options = inventory_options(&t, &p);
+    let report = DeltaReport {
+        full: true,
+        source_time: Some(SystemTime::now()),
+        source_files: Some(vec![]),
+        receiver_existing: Some(vec![]),
+        out_of_range_dirs: vec!["old".into()],
+        ..Default::default()
+    };
+    let check = || -> Result<()> {
+        let mut counts = (0, 0);
+        index.reconcile_copies(Reconcile {
+            target: &t,
+            device: b,
+            options: &options,
+            report: &report,
+            peer_root: [1; 32],
+            started: Instant::now(),
+            source_times: HashMap::new(),
+            control: &Control::default(),
+            counts: &mut counts,
+        })?;
+        assert_eq!(counts, (0, 0));
+        assert!(old.is_dir());
+        assert!(
+            !index
+                .db
+                .lock()
+                .unwrap()
+                .prepare("SELECT 1 FROM directory_copies")?
+                .exists([])?
+        );
+        Ok(())
+    };
+    check()?;
+    index.db.lock().unwrap().execute(
+        "INSERT INTO directory_copies(id,grant_id,peer_root,path,version) VALUES(?,?,?,'old',?)",
+        params![t.id, b.grant, [2u8; 32], [3u8; 32]],
+    )?;
+    check()
 }
 
 #[test]

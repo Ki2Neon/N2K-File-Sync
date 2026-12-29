@@ -316,7 +316,7 @@ fn android_preferences(ui: Ui, prefs: &Settings) -> Element {
         }
         button { class:"row preference", onclick:move |_| if let Err(e)=platform::storage_settings(){ui.error(e)},
             {icon("folder")} span { class:"grow", strong { "すべてのファイルへのアクセス" }
-                span { class:"sub", if all_files {"許可済み"} else {"未許可 · フォルダー単位の同期には不要"} } }
+                span { class:"sub", if all_files {"許可済み"} else {"未許可 · 内部ストレージからの単一ファイル選択と範囲外の空フォルダーの削除に必要"} } }
             {icon("right")}
         }
     }

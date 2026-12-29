@@ -79,6 +79,8 @@ pub const MOBILE: bool = cfg!(target_os = "android");
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Platform {
     pub state: PathBuf,
+    /// Display location of the default destination. Android opens and
+    /// creates this directory only through the user's persisted SAF grant.
     pub inbox: PathBuf,
     pub shared: PathBuf,
     pub device: String,
@@ -127,10 +129,5 @@ pub fn tree_label(_: &str) -> Result<String> {
 pub fn init() -> Result<Platform> {
     let info = info()?;
     std::fs::create_dir_all(&info.state).context("設定の保存場所を作成できない")?;
-    if MOBILE {
-        // External media may still be mounting at boot. A missing default
-        // inbox must not disable unrelated persisted document-tree grants.
-        let _ = std::fs::create_dir_all(&info.inbox);
-    }
     Ok(info)
 }

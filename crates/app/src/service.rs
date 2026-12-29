@@ -1,5 +1,6 @@
 //! One engine per state directory. There is no WebView or foreground-Activity
 //! lifetime dependency in the scheduler, transport or sync worker.
+mod direct;
 mod pairing;
 mod protocol;
 mod scheduler;
@@ -10,7 +11,8 @@ mod watch;
 
 use crate::{
     data::{
-        Binding, Direction, Entry, Features, Link, Profile, Settings, Target, Totals, random_hex,
+        Binding, Direction, Entry, Features, Link, Profile, Settings, SyncPolicy, Target, Totals,
+        random_hex,
     },
     lan,
     platform::{self, Platform},
@@ -53,6 +55,12 @@ pub enum PairView {
         tries: u8,
     },
     Joining(String),
+    #[cfg(any(target_os = "android", test))]
+    ExistingFolder {
+        name: String,
+        peer: String,
+        expires: Instant,
+    },
     Done(String, String),
     Failed(String),
 }
@@ -119,26 +127,114 @@ impl Control {
     }
 }
 
-/// Keep a destination and any filter change provisional until the authenticated
-/// registration completes. A missing prior setting denotes a new target.
+/// A directory chosen to receive a single file is never permission to serve
+/// its other files, even if the other endpoint selected an entire folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    Folder,
+    File,
+}
+
+impl Kind {
+    pub fn of(item: &Target) -> Self {
+        if item.directory() {
+            Self::Folder
+        } else {
+            Self::File
+        }
+    }
+}
+
+/// The local choice and any policy change remain provisional until both
+/// devices have authenticated and committed the same enrollment.
 #[derive(Clone, PartialEq)]
 pub struct PairTarget {
     pub item: Target,
-    previous_filter: Option<bool>,
+    previous: Option<(bool, SyncPolicy)>,
+    pub kind: Kind,
+    pub source: bool,
+    pub send_only: bool,
+    pub prefer_source: bool,
+    #[cfg(target_os = "android")]
+    pub hold: Option<Arc<FolderGrant>>,
+}
+
+/// The platform picker grants access before the authenticated peer is known.
+/// Keep that grant alive across the settings dialog, scanner and final commit.
+#[cfg(target_os = "android")]
+#[derive(PartialEq)]
+pub struct FolderGrant(pub String);
+
+#[cfg(target_os = "android")]
+impl Drop for FolderGrant {
+    fn drop(&mut self) {
+        let _ = platform::finish_folder(&self.0);
+        if let Ok(engine) = engine() {
+            let _ = engine.retain_folders();
+        }
+    }
 }
 
 impl PairTarget {
     pub fn existing(item: Target) -> Self {
         Self {
-            previous_filter: Some(item.gitignore),
+            previous: Some((item.gitignore, item.policy())),
+            kind: Kind::of(&item),
+            source: true,
+            send_only: false,
+            prefer_source: true,
+            #[cfg(target_os = "android")]
+            hold: None,
             item,
         }
     }
     fn new(item: Target) -> Self {
         Self {
+            kind: Kind::of(&item),
+            source: false,
+            send_only: false,
+            prefer_source: true,
+            #[cfg(target_os = "android")]
+            hold: None,
             item,
-            previous_filter: None,
+            previous: None,
         }
+    }
+
+    pub fn is_new(&self) -> bool {
+        self.previous.is_none()
+    }
+
+    fn validate_selection(&self) -> Result<()> {
+        ensure!(
+            Kind::of(&self.item) == self.kind
+                || (!self.source
+                    && self.kind == Kind::File
+                    && self.item.directory()
+                    && self.item.devices.is_empty()),
+            "同期する項目の種類が違う。ファイルかフォルダーかを確認する"
+        );
+        Ok(())
+    }
+
+    /// Stage edits before advertising the source's settings. A cancelled
+    /// pairing must leave the registered item and its revision untouched.
+    fn finalize_selection(&mut self) -> Result<()> {
+        self.validate_selection()?;
+        if self.source && self.send_only {
+            self.prefer_source = true;
+        }
+        if self.source
+            && let Some((gitignore, policy)) = self.previous
+            && (gitignore != self.item.gitignore || policy.exclude_git != self.item.exclude_git)
+        {
+            ensure!(
+                self.item.upstream().is_none(),
+                "除外設定はデータを提供した機器で変更する"
+            );
+            self.item.revise_policy()?;
+        }
+        Ok(())
     }
 }
 
@@ -147,7 +243,6 @@ struct Ticket {
     target: PairTarget,
     handle: String,
     secret: String,
-    direction: Direction,
     method: Method,
     link: Link,
     display: String,
@@ -163,15 +258,17 @@ struct Pairing {
     control: Control,
     busy: bool,
     staging: Option<String>,
+    default_kind: Option<Kind>,
+    #[cfg(any(target_os = "android", test))]
+    folder_choice: Option<std::sync::mpsc::SyncSender<bool>>,
     #[cfg(any(target_os = "android", test))]
     scans: Option<std::sync::mpsc::SyncSender<String>>,
-    #[cfg(any(target_os = "android", test))]
-    inbox_filter: bool,
 }
 
 #[derive(Default)]
 struct Schedule {
     next: HashMap<Key, Instant>,
+    priority: direct::Priority,
     requested: HashMap<Key, Instant>,
     // Distinct from a manual request: never overrides pause or background settings.
     dirty: HashSet<Key>,
@@ -440,27 +537,38 @@ impl Engine {
         platform::retain_folders(&uris)
     }
 
-    pub fn destination(&self, profile: Profile, filter: bool) -> Result<PairTarget> {
+    /// A single-file destination stays provisional until the authenticated
+    /// peer supplies its filename. It cannot borrow a folder-wide grant.
+    pub fn prepare(&self, profile: Profile, kind: Kind, source: bool) -> Result<PairTarget> {
         let item = Target::create(&self.live_platform()?, profile)?;
-        ensure!(item.directory(), "受信先のフォルダーを選択する");
-        let mut dest = match self
-            .settings()
+        ensure!(
+            if source {
+                Kind::of(&item) == kind
+            } else {
+                item.directory()
+            },
+            "選択した項目の種類が違う。保存場所を選び直す"
+        );
+        let prefs = self.settings();
+        let mut pending = if !source && kind == Kind::File {
+            PairTarget::new(item)
+        } else if let Some(old) = prefs
             .targets
             .into_iter()
-            // A destination picked as a folder is not a request to relay a
-            // particular file previously saved under it. Defer overlap checks
-            // until the peer has supplied the optional single-file name.
-            .find(|t| t.directory() && t.scope == item.scope)
+            .find(|t| t.scope == item.scope && t.profile.selected == item.profile.selected)
         {
-            Some(existing) => PairTarget::existing(existing),
-            None => PairTarget::new(item),
+            PairTarget::existing(old)
+        } else {
+            self.inner().prefs.check_destination(&item, None)?;
+            PairTarget::new(item)
         };
-        // A new request can opt into stronger filtering without silently
-        // disabling the policy of a folder that is already in use.
-        dest.item.gitignore |= filter;
-        Ok(dest)
+        pending.kind = kind;
+        pending.source = source;
+        pending.validate_selection()?;
+        Ok(pending)
     }
 
+    #[cfg(all(test, not(target_os = "android")))]
     /// An explicit destination may already exist. Reuse the registered item
     /// without silently resetting its filter or single-file restriction.
     pub fn add(&self, profile: Profile) -> Result<String> {
@@ -486,17 +594,37 @@ impl Engine {
         Ok(id)
     }
 
+    #[cfg(all(test, not(target_os = "android")))]
     pub fn set_gitignore(&self, id: &str, enabled: bool) -> Result<()> {
+        self.set_exclusions(id, Some(enabled), None)
+    }
+
+    pub fn set_exclusions(
+        &self,
+        id: &str,
+        gitignore: Option<bool>,
+        git: Option<bool>,
+    ) -> Result<()> {
         self.edit_checked(|prefs, active| {
             let target = prefs.target_mut(id)?;
-            if enabled == target.gitignore {
-                return Ok(());
-            }
+            ensure!(
+                target.upstream().is_none(),
+                "除外設定はデータを提供した機器で変更する"
+            );
             ensure!(
                 active.is_none_or(|(t, _)| t != id),
-                "同期の完了後に .gitignore の設定を変更する"
+                "同期の完了後に除外設定を変更する"
             );
-            target.gitignore = enabled;
+            let old = (target.gitignore, target.exclude_git);
+            if let Some(enabled) = gitignore {
+                target.gitignore = enabled;
+            }
+            if let Some(enabled) = git {
+                target.exclude_git = enabled;
+            }
+            if old != (target.gitignore, target.exclude_git) {
+                target.revise_policy()?;
+            }
             Ok(())
         })?;
         self.inner().mark_changed(Some(id));
@@ -538,6 +666,7 @@ impl Engine {
         profile.selected = (!before.directory()).then(|| before.label());
         let candidate = Target::create(&self.live_platform()?, profile)?;
         ensure!(candidate.scope.directory, "保存先のフォルダーを選択する");
+        candidate.validate_destination_file()?;
         self.edit_checked(|prefs, active| {
             ensure!(
                 active.is_none_or(|(t, _)| t != id),
@@ -564,6 +693,7 @@ impl Engine {
             target.scope = candidate.scope;
             for b in &mut target.devices {
                 b.last = None;
+                b.peer_root = None;
                 b.excluded = false;
             }
             Ok(())
@@ -681,7 +811,13 @@ impl Engine {
                 "同期中の登録は解除できない。同期を中止するか、完了後に解除する"
             );
             if let Some(peer) = peer {
-                settings.target_mut(id)?.devices.retain(|d| d.peer != peer);
+                let target = settings.target_mut(id)?;
+                if target.binding(peer).is_some_and(|b| !b.mobile)
+                    && !target.blocked_peers.iter().any(|p| p == peer)
+                {
+                    target.blocked_peers.push(peer.to_owned());
+                }
+                target.devices.retain(|d| d.peer != peer);
             } else {
                 settings.targets.retain(|t| t.id != id);
             }

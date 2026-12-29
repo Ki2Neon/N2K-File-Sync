@@ -116,7 +116,7 @@ class Desktop:
     """Only operates on window handles belonging to this test's own child."""
 
     def __init__(self, workspace, name):
-        self.exe = workspace / "n2k.exe"
+        self.exe = workspace.parent.parent / "debug" / "n2k.exe"
         self.directory = workspace / name
         (self.directory / "tmp").mkdir(parents=True)
         (self.directory / "state").mkdir()

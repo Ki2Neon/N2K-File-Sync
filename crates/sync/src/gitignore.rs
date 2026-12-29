@@ -1,7 +1,9 @@
-//! Each endpoint checks its own rules. First exchange locally eligible names,
+//! Each endpoint checks its applicable rules. First exchange eligible names,
 //! then a veto for each name. Do this before opening file bodies, so even the
 //! first sync with an empty repository on one side cannot resurrect excluded
 //! files. Never send rule contents from outside the user's selected scope.
+
+mod agreement;
 
 use std::{
     borrow::Cow,
@@ -18,12 +20,23 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use crate::{
     Digest, Heartbeat, Monitor, Phase, check,
     disk::{Folder, Listing, Root},
+    history::History,
     manifest::{Budget, MAX_ENTRIES},
-    names, wire,
+    names,
+    plan::Resolution,
+    wire,
 };
 
 /// Same ordering as the manifest. The value is true for directories.
 pub type Paths = BTreeMap<String, bool>;
+
+#[derive(Clone, Copy, Default)]
+pub struct Filter {
+    pub read_rules: bool,
+    pub exclude_git: bool,
+    pub source: bool,
+    pub resolution: Option<Resolution>,
+}
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_RULE_BYTES: usize = 4 * MAX_FILE_BYTES;
@@ -93,7 +106,7 @@ impl Checks {
             pulse.tick()?;
             let current = read_rules(source.open(root)?.as_ref())?;
             ensure!(
-                blake3::hash(current.as_bytes()).as_bytes() == &digest,
+                blake3::hash(&current).as_bytes() == &digest,
                 "走査中に .gitignore が変更された"
             );
         }
@@ -101,32 +114,55 @@ impl Checks {
     }
 }
 
-fn read_rules(folder: &Folder) -> Result<String> {
+fn read_rules(folder: &Folder) -> Result<Vec<u8>> {
     let file = folder.read_file(".gitignore")?;
     let size = file.metadata()?.len();
     ensure!(
         size <= MAX_FILE_BYTES as u64,
         ".gitignore が 1 MiB を超えた"
     );
-    let mut text = String::new();
-    file.take(size + 1)
-        .read_to_string(&mut text)
-        .context(".gitignore を UTF-8 で読み込めない")?;
+    let mut text = Vec::with_capacity(size as usize);
+    file.take(size + 1).read_to_end(&mut text)?;
     ensure!(
         text.len() as u64 == size,
         "走査中に .gitignore が変更された"
     );
 
-    ensure!(!text.contains('\0'), ".gitignore に不正な文字がある");
     Ok(text)
+}
+
+struct Layer {
+    // 1 for ancestors outside the selection, 2 for its root, then 3, 4, ...
+    rank: u16,
+    // A peer-owned .gitignore is evaluated only on that peer.
+    matcher: Option<Gitignore>,
+}
+
+#[derive(Default)]
+struct Vote {
+    // Zero means no match. The low bit is the exclusion decision, the
+    // remaining bits identify the level that matched.
+    bits: u16,
+    deeper_peer_rule: bool,
+}
+
+impl Vote {
+    fn excludes(&self) -> bool {
+        self.bits & 1 != 0
+    }
 }
 
 #[derive(Default)]
 struct Rules {
+    filter: Filter,
     // Relative to the repository root when the selected directory sits
     // inside a native repository. SAF never steps above the granted tree.
     prefix: String,
-    by_directory: HashMap<String, Gitignore>,
+    by_directory: HashMap<String, Layer>,
+    remote_files: usize,
+    // SAF records child IDs while listing. Keep this level's names for the
+    // candidate pass so each provider directory is enumerated exactly once.
+    document_lists: HashMap<String, Vec<(String, bool)>>,
     bytes: usize,
     rules: usize,
     checks: Checks,
@@ -159,7 +195,7 @@ fn repository(path: &Path) -> Result<Option<&Path>> {
     for parent in path.ancestors() {
         match fs::symlink_metadata(parent.join(".git")) {
             // A worktree or submodule can have a .git file instead of a
-            // directory. Its contents and any pointed-to files stay private.
+            // directory. Never follow that marker to find further rules.
             Ok(marker) if marker.is_dir() || marker.is_file() => return Ok(Some(parent)),
             Ok(_) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -189,13 +225,19 @@ pub fn gitignore_ancestors(folder: &Path) -> Result<Vec<PathBuf>> {
 
 impl Rules {
     /// None means an ancestor rule excludes the entire selection.
-    fn at_root(base: &Folder) -> Result<Option<Self>> {
-        let mut rules = Self::default();
+    fn at_root(base: &Folder, filter: Filter) -> Result<Option<Self>> {
+        let mut rules = Self {
+            filter,
+            ..Self::default()
+        };
         if let Some(path) = base.native_path() {
-            if inside_git(path) {
+            if filter.exclude_git && inside_git(path) {
                 return Ok(None);
             }
-            if let Some(repo) = repository(path)? {
+            if filter.read_rules
+                && filter.source
+                && let Some(repo) = repository(path)?
+            {
                 let mut ancestor = repo.to_owned();
                 for component in path.strip_prefix(repo)? {
                     let name = component.to_str().context("Git のフォルダー名が不正")?;
@@ -213,6 +255,9 @@ impl Rules {
     }
 
     fn load(&mut self, folder: &Folder, listing: &Listing<'_>, parent: Option<&str>) -> Result<()> {
+        if !self.filter.read_rules {
+            return Ok(());
+        }
         if !listing.has_rules()? {
             // Native ancestors above the selection aren't in either manifest.
             if parent.is_none() {
@@ -221,10 +266,6 @@ impl Rules {
             }
             return Ok(());
         }
-        ensure!(
-            self.checks.loaded.len() < MAX_FILES,
-            ".gitignore のファイル数が上限を超えた"
-        );
         let source = match parent {
             Some(path) => Source::Local(path.to_owned()),
             None => Source::Ancestor(
@@ -234,17 +275,41 @@ impl Rules {
                     .to_owned(),
             ),
         };
-        let parent = parent.unwrap_or("");
-        let text = read_rules(folder)
-            .with_context(|| format!("{} を読み込めない", names::join(parent, ".gitignore")))?;
-        self.checks
-            .loaded
-            .push((source, *blake3::hash(text.as_bytes()).as_bytes()));
+        let (text, _) = self.read(folder, source)?;
+        self.compile(parent, &text)
+    }
+
+    fn read(&mut self, folder: &Folder, source: Source) -> Result<(Vec<u8>, Digest)> {
+        ensure!(
+            self.checks.loaded.len() < MAX_FILES,
+            ".gitignore のファイル数が上限を超えた"
+        );
+        let text = read_rules(folder).with_context(|| match &source {
+            Source::Ancestor(_) => "親の .gitignore を読み込めない".to_owned(),
+            Source::Local(path) => format!("{} を読み込めない", names::join(path, ".gitignore")),
+        })?;
+        let digest = *blake3::hash(&text).as_bytes();
+        self.checks.loaded.push((source, digest));
         self.bytes += text.len();
         ensure!(
             self.bytes <= MAX_RULE_BYTES,
             ".gitignore の合計サイズが上限を超えた"
         );
+        Ok((text, digest))
+    }
+
+    fn scope(&self, parent: &str) -> String {
+        if parent.is_empty() {
+            self.prefix.clone()
+        } else {
+            names::join(&self.prefix, parent)
+        }
+    }
+
+    fn compile(&mut self, owner: Option<&str>, bytes: &[u8]) -> Result<()> {
+        let text = std::str::from_utf8(bytes).context(".gitignore を UTF-8 で読み込めない")?;
+        ensure!(!text.contains('\0'), ".gitignore に不正な文字がある");
+        let parent = owner.unwrap_or("");
         let mut builder = GitignoreBuilder::new(".");
         builder.case_insensitive(cfg!(any(windows, target_os = "android")))?;
         for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
@@ -265,12 +330,18 @@ impl Rules {
         }
         let matcher = builder.build().context(".gitignore の設定を解釈できない")?;
         if !matcher.is_empty() {
-            let scope = if parent.is_empty() {
-                self.prefix.clone()
-            } else {
-                names::join(&self.prefix, parent)
+            let rank = match owner {
+                None => 1,
+                Some("") => 2,
+                Some(parent) => 3 + parent.matches('/').count() as u16,
             };
-            self.by_directory.insert(scope, matcher);
+            self.by_directory.insert(
+                self.scope(parent),
+                Layer {
+                    rank,
+                    matcher: Some(matcher),
+                },
+            );
         }
         Ok(())
     }
@@ -278,11 +349,19 @@ impl Rules {
     // Call only for children of accepted directories. A negation inside
     // an excluded subtree must not bring the subtree back.
     fn excludes(&self, relative: &str, directory: bool) -> bool {
-        if names::split(relative).1.eq_ignore_ascii_case(".git") {
-            return true;
+        let vote = self.vote(relative, directory, 0);
+        // A deeper rule on the peer might explicitly re-include this name.
+        vote.excludes() && !vote.deeper_peer_rule
+    }
+
+    fn vote(&self, relative: &str, directory: bool, peer: u16) -> Vote {
+        let mut vote = Vote::default();
+        if self.filter.exclude_git && names::split(relative).1.eq_ignore_ascii_case(".git") {
+            vote.bits = 1;
+            return vote;
         }
-        if self.by_directory.is_empty() {
-            return false;
+        if peer == 0 && self.by_directory.is_empty() {
+            return vote;
         }
         let scoped;
         let path = if self.prefix.is_empty() {
@@ -293,15 +372,28 @@ impl Rules {
         };
         let mut parent = names::split(path).0;
         loop {
-            if let Some(rules) = self.by_directory.get(parent) {
-                let suffix = path[parent.len()..].trim_start_matches('/');
-                let matched = rules.matched(suffix, directory);
-                if !matched.is_none() {
-                    return matched.is_ignore();
+            if let Some(layer) = self.by_directory.get(parent) {
+                if let Some(rules) = &layer.matcher {
+                    let suffix = path[parent.len()..].trim_start_matches('/');
+                    let matched = rules.matched(suffix, directory);
+                    if !matched.is_none() {
+                        vote.bits = (layer.rank << 1) | u16::from(matched.is_ignore());
+                        return vote;
+                    }
+                } else if peer >> 1 == layer.rank {
+                    // Only an agreed peer-owned layer may override a local
+                    // rule. Unrecognized ranks have no effect.
+                    vote.bits = peer;
+                    return vote;
+                } else {
+                    vote.deeper_peer_rule = true;
                 }
             }
             if parent.is_empty() {
-                return false;
+                if !self.filter.source && peer >> 1 == 1 {
+                    vote.bits = peer;
+                }
+                return vote;
             }
             parent = names::split(parent).0;
         }
@@ -333,8 +425,14 @@ impl Tree {
             let folder = root
                 .directory(&parent)
                 .with_context(|| format!("フォルダーを開けない {parent}"))?;
-            let entries = folder.listing()?;
-            rules.load(&folder, &entries, Some(&parent))?;
+            let entries = if let Some(entries) = rules.document_lists.remove(&parent) {
+                Listing::Documents(entries)
+            } else {
+                folder.listing()?
+            };
+            if rules.filter.resolution.is_none() {
+                rules.load(&folder, &entries, Some(&parent))?;
+            }
             entries.visit(|name, directory| {
                 check(monitor.cancel)?;
                 pulse.tick()?;
@@ -391,7 +489,17 @@ impl Tree {
                     && (parent.is_empty() || self.paths.get(parent) == Some(&true)),
                 "除外されたフォルダーまたは階層外の項目 {path}"
             );
-            let keep = !rules.excludes(&path, directory);
+            let peer = if rules.filter.resolution.is_some() {
+                let bits = u16::from_le_bytes(wire::read(r)?);
+                ensure!(
+                    bits != 1 && usize::from(bits >> 1) <= depth + 2,
+                    "除外規則の階層が不正"
+                );
+                bits
+            } else {
+                0
+            };
+            let keep = !rules.vote(&path, directory, peer).excludes();
             if keep {
                 more |= directory;
                 self.paths.insert(path, directory);
@@ -402,12 +510,15 @@ impl Tree {
     }
 }
 
-fn write_paths(w: &mut dyn Write, paths: &Paths, cancel: &AtomicBool) -> Result<()> {
+fn write_paths(w: &mut dyn Write, paths: &Paths, rules: &Rules, cancel: &AtomicBool) -> Result<()> {
     w.write_all(&u32::try_from(paths.len())?.to_le_bytes())?;
     for (path, dir) in paths {
         check(cancel)?;
         wire::write_name(w, path)?;
         w.write_all(&[u8::from(*dir)])?;
+        if rules.filter.resolution.is_some() {
+            w.write_all(&rules.vote(path, *dir, 0).bits.to_le_bytes())?;
+        }
     }
     Ok(())
 }
@@ -418,9 +529,11 @@ pub fn select<S: Read + Write>(
     host: bool,
     root: &Root,
     selected: Option<&str>,
+    filter: Filter,
+    history: &History,
     monitor: &mut Monitor<'_>,
 ) -> Result<Option<(Paths, Paths, Checks)>> {
-    let mut rules = Rules::at_root(&root.base)?;
+    let mut rules = Rules::at_root(&root.base, filter)?;
     let listing = selected.map(|_| root.base.listing()).transpose()?;
     if let (Some(current), Some(name), Some(entries)) = (&mut rules, selected, &listing) {
         current.load(&root.base, entries, Some(""))?;
@@ -445,6 +558,21 @@ pub fn select<S: Read + Write>(
     let mut parents = vec![String::new()];
     let mut depth = 0;
     loop {
+        if let Some(resolution) = filter.resolution {
+            rules.agree(
+                stream,
+                host,
+                resolution,
+                agreement::Level {
+                    root,
+                    parents: &parents,
+                    peer: &peer.paths,
+                    depth,
+                    history,
+                    cancel,
+                },
+            )?;
+        }
         let candidates = if let (Some(name), Some(entries)) = (selected, &listing) {
             parents.clear();
             if entries.selected(name)? {
@@ -462,7 +590,7 @@ pub fn select<S: Read + Write>(
         let (peer_has_children, replies) = wire::exchange(
             stream,
             host,
-            |w| write_paths(w, &candidates, cancel),
+            |w| write_paths(w, &candidates, &rules, cancel),
             |r| peer.review(r, &rules, selected, depth, cancel),
         )?;
         let mut approvals = vec![0; candidates.len()];
@@ -482,7 +610,9 @@ pub fn select<S: Read + Write>(
             }
         }
         if parents.is_empty() && !peer_has_children {
-            rules.checks.track_missing(&mine.paths, &peer.paths);
+            if filter.read_rules {
+                rules.checks.track_missing(&mine.paths, &peer.paths);
+            }
             return Ok(Some((mine.paths, peer.paths, rules.checks)));
         }
         depth += 1;
@@ -494,9 +624,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peer_whitelists_need_a_matching_rule_scope_and_cannot_reenable_git() -> Result<()> {
+        let mut rules = Rules {
+            filter: Filter {
+                exclude_git: true,
+                source: true,
+                ..Filter::default()
+            },
+            ..Rules::default()
+        };
+        rules.compile(Some(""), b"private")?;
+        let child_whitelist = 3 << 1;
+        assert!(
+            rules
+                .vote("folder/private", false, child_whitelist)
+                .excludes()
+        );
+        rules.by_directory.insert(
+            "folder".into(),
+            Layer {
+                rank: 3,
+                matcher: None,
+            },
+        );
+        assert!(
+            !rules
+                .vote("folder/private", false, child_whitelist)
+                .excludes()
+        );
+        assert!(
+            rules
+                .vote("sibling/private", false, child_whitelist)
+                .excludes()
+        );
+        assert!(rules.vote("folder/private", false, 4 << 1).excludes());
+        assert!(rules.vote("folder/.git", true, child_whitelist).excludes());
+        Ok(())
+    }
+
+    #[test]
     fn rejects_out_of_scope_candidates_and_descent_below_vetoed_parents() -> Result<()> {
         let cancel = AtomicBool::new(false);
-        let rules = Rules::default();
+        let rules = Rules {
+            filter: Filter {
+                exclude_git: true,
+                ..Filter::default()
+            },
+            ..Rules::default()
+        };
         let mut peer = Tree::default();
         let mut review = |selected: Option<&str>, depth, candidates: &[(&str, u8)]| {
             let mut packet = (candidates.len() as u32).to_le_bytes().to_vec();

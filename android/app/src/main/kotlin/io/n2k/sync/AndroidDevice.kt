@@ -24,6 +24,7 @@ import java.io.File
 /** Shared by the activity and a service started without an activity after boot. */
 internal class AndroidDevice(private val app: Context) {
     private val usb = app.getSystemService(UsbManager::class.java)
+    private val inbox = SharedInbox(app)
 
     val dark: Boolean get() = app.resources.configuration.uiMode and
         Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
@@ -39,11 +40,11 @@ internal class AndroidDevice(private val app: Context) {
 
     @Suppress("DEPRECATION")
     fun platformInfo(): String {
-        val base = app.externalMediaDirs.firstOrNull() ?: app.getExternalFilesDir(null) ?: app.filesDir
+        val shared = Environment.getExternalStorageDirectory()
         return JSONObject()
             .put("state", File(app.noBackupFilesDir, "n2k").absolutePath)
-            .put("inbox", File(base, "Sync").absolutePath)
-            .put("shared", Environment.getExternalStorageDirectory().absolutePath)
+            .put("inbox", File(shared, SharedInbox.PATH).absolutePath)
+            .put("shared", shared.absolutePath)
             .put("device", Build.MODEL)
             .put("all_files", Environment.isExternalStorageManager())
             .put("lan", lan)
@@ -54,13 +55,29 @@ internal class AndroidDevice(private val app: Context) {
             .toString()
     }
 
+    // Old registrations keep their exact storage location, including either
+    // fallback that was used before Documents/N2K became the shared inbox.
+    @Suppress("DEPRECATION")
+    fun isLegacyInbox(path: String): Boolean {
+        val location = File(path).canonicalFile.toPath()
+        val roots = app.externalMediaDirs.filterNotNull() + listOfNotNull(app.getExternalFilesDir(null), app.filesDir)
+        return roots.any { base ->
+            val expected = File(base.canonicalFile, "Sync")
+            expected.isDirectory && expected.canonicalFile == expected && location.startsWith(expected.toPath())
+        }
+    }
+
+    fun inboxAuthorized() = inbox.authorized()
+    fun prepareInbox(uri: String) = inbox.prepare(uri.toUri())
+    fun inboxExists(child: String) = inbox.exists(child)
+    fun inboxUri(child: String, reuse: Boolean) = inbox.location(child, reuse).toString()
+
     fun folderLabel(uri: String): String = DocumentTree.label(app.contentResolver, uri.toUri())
 
     // Only for comparing local targets. Opening a file must still go through SAF.
     fun treePath(uri: String): String {
         val tree = uri.toUri()
-        DocumentTree.checkUri(tree)
-        val id = DocumentsContract.getTreeDocumentId(tree)
+        val id = DocumentTree.documentId(tree)
         val key = id.substringBefore(':')
         val root = app.getSystemService(StorageManager::class.java).storageVolumes
             .firstOrNull { if (key == "primary") it.isPrimary else it.uuid.equals(key, true) }
@@ -76,6 +93,7 @@ internal class AndroidDevice(private val app: Context) {
     }
 
     fun openTree(uri: String) = DocumentTree(app, uri.toUri())
+    fun openTreeForValidation(uri: String) = DocumentTree(app, uri.toUri(), readOnly = true)
 
     fun folderMonitor() = DocumentMonitor(app)
 
@@ -83,7 +101,7 @@ internal class AndroidDevice(private val app: Context) {
         val id = if (grant.isNotEmpty()) {
             val tree = grant.toUri()
             DocumentTree.label(app.contentResolver, tree)
-            DocumentsContract.getTreeDocumentId(tree)
+            DocumentTree.documentId(tree)
         } else {
             val folder = File(path).canonicalFile
             check(folder.isDirectory) { "フォルダーが見つからない。" }
@@ -137,13 +155,16 @@ internal class AndroidDevice(private val app: Context) {
 
     fun retainFolders(json: String) {
         val list = JSONArray(json)
-        val saved = (0 until list.length()).map { list.get(it) as String }.toSet()
+        val saved = (0 until list.length()).mapTo(mutableSetOf()) {
+            DocumentTree.permissionUri(list.getString(it).toUri())
+        }
         val resolver = app.contentResolver
         synchronized(folderResults) {
+            inbox.permission()?.let { saved.add(it) }
             for (grant in resolver.persistedUriPermissions) {
                 val uri = grant.uri
                 if (uri.authority != DocumentTree.STORAGE || !DocumentsContract.isTreeUri(uri) ||
-                    uri.toString() in saved || uri.toString() in heldFolders) continue
+                    uri in saved || uri.toString() in heldFolders) continue
                 val read = if (grant.isReadPermission) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0
                 val write = if (grant.isWritePermission) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0
                 resolver.releasePersistableUriPermission(uri, read or write)

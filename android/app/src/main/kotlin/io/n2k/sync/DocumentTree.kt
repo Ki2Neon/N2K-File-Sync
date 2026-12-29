@@ -20,9 +20,9 @@ import java.util.UUID
  * file descriptors. Data never goes through a JSON string or the WebView.
  * Use IDs returned by the provider, never a path supplied by the network.
  */
-class DocumentTree(context: Context, private val tree: Uri) {
+class DocumentTree(context: Context, private val tree: Uri, private val readOnly: Boolean = false) {
     private val resolver = context.contentResolver
-    private val rootId = Docs.getTreeDocumentId(tree)
+    private val rootId = documentId(tree)
     private val dirs = mutableMapOf("" to rootId)
     private val files = mutableMapOf<String, String>()
     private val ids = mutableSetOf(rootId)
@@ -62,6 +62,34 @@ class DocumentTree(context: Context, private val tree: Uri) {
             }
         }
 
+        // A normal picker grant and a document within a grant are different
+        // objects. Only the inbox can narrow a picker grant to a child root.
+        // File enumeration and monitoring must start at that child.
+        fun permissionUri(tree: Uri): Uri {
+            if (tree.pathSegments.size == 2) {
+                checkUri(tree)
+                return tree
+            }
+            require(Docs.isTreeUri(tree) && tree.pathSegments.size == 4) {
+                "保存先のフォルダーを指定し直す。"
+            }
+            val base = Docs.getTreeDocumentId(tree)
+            val permission = Docs.buildTreeDocumentUri(STORAGE, base)
+            val id = Docs.getDocumentId(tree)
+            require((base == SharedInbox.DOCUMENTS || base == SharedInbox.ROOT) &&
+                tree == Docs.buildDocumentUriUsingTree(permission, id) &&
+                (id == SharedInbox.ROOT || id.startsWith(SharedInbox.ROOT + "/") &&
+                    SharedInbox.validChild(id.removePrefix(SharedInbox.ROOT + "/")))) {
+                "N2K の保存先の範囲外。"
+            }
+            return permission
+        }
+
+        fun documentId(tree: Uri): String {
+            val grant = permissionUri(tree)
+            return if (grant == tree) Docs.getTreeDocumentId(tree) else Docs.getDocumentId(tree)
+        }
+
         private fun node(cursor: android.database.Cursor): Node {
             val flags = cursor.getInt(3)
             check(flags and (Doc.FLAG_VIRTUAL_DOCUMENT or Doc.FLAG_PARTIAL) == 0) {
@@ -86,11 +114,11 @@ class DocumentTree(context: Context, private val tree: Uri) {
         }
 
         fun label(resolver: ContentResolver, tree: Uri): String {
-            checkUri(tree)
+            val grant = permissionUri(tree)
             check(resolver.persistedUriPermissions.any {
-                it.uri == tree && it.isReadPermission && it.isWritePermission
-            }) { "アクセスの許可がない。「フォルダーを選択」で許可し直す。" }
-            val id = Docs.getTreeDocumentId(tree)
+                it.uri == grant && it.isReadPermission && it.isWritePermission
+            }) { "アクセスの許可がない。保存先を指定し直す。" }
+            val id = documentId(tree)
             val root = inspect(resolver, Docs.buildDocumentUriUsingTree(tree, id))
             check(root.dir && root.flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0) {
                 "書き込みが可能なフォルダーを選ぶ。"
@@ -105,7 +133,9 @@ class DocumentTree(context: Context, private val tree: Uri) {
 
     init {
         label(resolver, tree)
-        recover()
+        // Only the transfer owns its replacement journal. Registration may
+        // validate another destination in this tree while a write is pending.
+        if (!readOnly) recover()
     }
 
     private fun uri(id: String): Uri = Docs.buildDocumentUriUsingTree(tree, id)
@@ -161,6 +191,7 @@ class DocumentTree(context: Context, private val tree: Uri) {
     }
 
     private fun create(parent: String, name: String, directory: Boolean): Node {
+        check(!readOnly) { "保存先の確認中は書き込めない。" }
         val mime = if (directory) Doc.MIME_TYPE_DIR else "application/octet-stream"
         val created = Docs.createDocument(resolver, uri(directory(parent)), mime, name)
             ?: throw FileNotFoundException("項目を作成できない。")

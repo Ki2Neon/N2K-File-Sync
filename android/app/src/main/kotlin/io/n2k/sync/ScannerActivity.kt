@@ -102,7 +102,9 @@ class ScannerActivity : AppCompatActivity() {
         if (isFinishing || isDestroyed) return
         val changed = phase != next
         phase = next
-        if (next == ScannerBridge.CANCELLED) {
+        if (next == ScannerBridge.CANCELLED || next == ScannerBridge.CONTINUE_IN_APP) {
+            camera?.close()
+            camera = null
             finish()
             return
         }

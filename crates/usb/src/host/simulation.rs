@@ -283,6 +283,12 @@ fn encrypted_folder_sync_then_reconnect_on_same_cable_for_one_changed_block() ->
                 is_host: own == "pc",
                 mode: Mode::Both,
                 gitignore: false,
+                policy: Some(n2k_sync::Policy {
+                    source_is_host: true,
+                    prefer_source: true,
+                    exclude_git: false,
+                }),
+                relay: None,
             })
         };
         let host = options("pc", "phone")?;

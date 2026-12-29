@@ -11,6 +11,10 @@ use tempfile::tempdir;
 use crate::lan::test_port as port;
 #[path = "tests/destinations.rs"]
 mod destinations;
+#[path = "tests/direct.rs"]
+mod direct;
+#[path = "tests/initial.rs"]
+mod initial;
 #[path = "tests/new_features.rs"]
 mod new_features;
 
@@ -73,15 +77,42 @@ fn qr(
     destination: Option<&str>,
     mode: Direction,
 ) -> String {
-    let old_binding = |settings: &Settings| {
-        settings.targets.iter().find_map(|t| {
-            t.binding(&host.id)
-                .filter(|b| b.remote == id)
-                .map(|b| b.grant.clone())
-        })
+    let forwarding = destination.is_some_and(|id| {
+        guest
+            .settings()
+            .target(id)
+            .unwrap()
+            .devices
+            .iter()
+            .any(|b| b.peer != host.id)
+    });
+    qr_roles(
+        host,
+        id,
+        guest,
+        destination,
+        mode,
+        mode == Direction::Phone || (mode == Direction::Both && !forwarding),
+    )
+}
+
+fn scan_qr(
+    host: &Arc<Engine>,
+    server: PairTarget,
+    guest: &Arc<Engine>,
+    client: Option<PairTarget>,
+) {
+    let saved_grants = || {
+        guest
+            .settings()
+            .targets
+            .iter()
+            .filter_map(|t| t.binding(&host.id).map(|b| (t.id.clone(), b.grant.clone())))
+            .collect::<Vec<_>>()
     };
-    let previous = old_binding(&guest.settings());
-    host.offer(id, Method::Qr, mode, None).unwrap();
+    let before = saved_grants();
+    let kind = server.kind;
+    host.offer_target(server, Method::Qr, None).unwrap();
     let text = code(host);
     let mut invite = pairing::Invite::parse(&text).unwrap();
     assert_eq!(invite.id, host.id);
@@ -89,15 +120,40 @@ fn qr(
     wait("waiting for QR", || {
         lan::probe(invite.endpoints[0], false, &host.id).is_ok()
     });
-    guest.scan(destination.map(String::from)).unwrap();
+    guest.scan_target(client, Some(kind)).unwrap();
     guest.scanned(format!("{}:127.0.0.1", text.rsplit_once(':').unwrap().0));
     wait("second image", || {
         matches!(host.snapshot().1.pair, PairView::Show { second: true, .. })
     });
-    assert_eq!(old_binding(&guest.settings()), previous);
+    assert_eq!(saved_grants(), before);
     let second = code(host);
     assert!(second.starts_with("N2K2:"));
     guest.scanned(second);
+}
+
+fn qr_roles(
+    host: &Arc<Engine>,
+    id: &str,
+    guest: &Arc<Engine>,
+    destination: Option<&str>,
+    mode: Direction,
+    host_source: bool,
+) -> String {
+    let mut server = PairTarget::existing(host.settings().target(id).unwrap().clone());
+    let mut client =
+        destination.map(|id| PairTarget::existing(guest.settings().target(id).unwrap().clone()));
+    server.source = host_source;
+    server.send_only = mode == Direction::Phone;
+    if let Some(peer) = &mut client {
+        peer.source = !host_source;
+        peer.send_only = mode == Direction::Pc;
+        if host_source {
+            peer.kind = server.kind;
+        } else {
+            server.kind = peer.kind;
+        }
+    }
+    scan_qr(host, server, guest, client);
     wait("registration", || {
         matches!(guest.snapshot().1.pair, PairView::Done(..))
     });
@@ -153,7 +209,22 @@ fn qr_bridge_forwards_changes_after_restart_without_simultaneous_pcs() {
         a.platform.inbox.join("文書.txt").exists()
     });
     assert_eq!(fs::read(a.platform.inbox.join("文書.txt")).unwrap(), b"2");
-    assert_eq!(a.settings().target(&target).unwrap().devices.len(), 1);
+    wait("independent introduction from the phone", || {
+        let prefs = a.settings();
+        let t = prefs.target(&target).unwrap();
+        t.devices.len() == 2
+            && t.devices
+                .iter()
+                .any(|d| d.via.is_some() && d.remote == target_b)
+    });
+    assert!(
+        a.settings()
+            .target(&target)
+            .unwrap()
+            .binding(&p.id)
+            .unwrap()
+            .mobile
+    );
     assert!(matches!(p.snapshot().1.pair, PairView::None));
     stop(a);
     stop(p);
@@ -173,6 +244,8 @@ fn single_file_stays_limited_on_both_links_and_does_not_export_siblings() {
     let phone = p.settings().target(&middle).unwrap().clone();
     assert!(!phone.directory());
     assert_eq!(phone.label(), "研究.md");
+    assert_eq!(phone.profile.root, p.platform.inbox);
+    assert_eq!(phone.profile.selected.as_deref(), Some("研究.md"));
     assert!(!phone.profile.root.join("out-of-scope").exists());
     fs::write(phone.profile.root.join("private.txt"), b"not for beta").unwrap();
     fs::write(b.platform.inbox.join("unrelated"), b"not for phone").unwrap();

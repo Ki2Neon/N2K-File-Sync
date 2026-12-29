@@ -19,6 +19,9 @@ object ScannerBridge {
     const val PAIRED = 4
     const val ERROR = 5
     const val CANCELLED = 6
+    // Both QR codes were verified. The registration is still in progress
+    // and the main screen now owns any further decisions or cancellation.
+    const val CONTINUE_IN_APP = 7
 
     private val main = Handler(Looper.getMainLooper())
     private var scanner = WeakReference<ScannerActivity>(null)
@@ -57,10 +60,10 @@ object ScannerBridge {
     fun state(step: Int, message: String) {
         main.post {
             val current = this.step
-            if (current >= PAIRED || step !in FIRST..CANCELLED) return@post
+            if (current >= PAIRED || step !in FIRST..CONTINUE_IN_APP) return@post
             if (step < PAIRED && step != FIRST && step < current) return@post
             if (step == SECOND && current !in CONNECTING..SECOND) return@post
-            if (step == PAIRED && current != CONFIRMING) return@post
+            if ((step == PAIRED || step == CONTINUE_IN_APP) && current != CONFIRMING) return@post
             transition(step, message)
         }
     }
@@ -72,7 +75,8 @@ object ScannerBridge {
     }
 
     internal fun attach(activity: ScannerActivity) {
-        if (step == CANCELLED || activity.intent.getLongExtra("session", -1) != session) {
+        if (step == CANCELLED || step == CONTINUE_IN_APP ||
+            activity.intent.getLongExtra("session", -1) != session) {
             activity.finish()
             return
         }

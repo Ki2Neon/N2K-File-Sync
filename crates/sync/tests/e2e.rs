@@ -10,10 +10,13 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use n2k_sync::{Mode, Options, Phase, Progress, Summary, sync, sync_selected};
+use n2k_sync::{
+    Mode, Options, Phase, Progress, Summary, sync, sync_selected, validate_destination_file,
+};
 
 mod documents;
 mod gitignore;
+mod policy;
 
 const MIB: usize = 1024 * 1024;
 type Outcome = Result<Summary>;
@@ -47,6 +50,8 @@ impl Pair {
                 mode: Mode::Both,
                 is_host,
                 gitignore: false,
+                policy: None,
+                relay: None,
             })
         };
         Ok(Self {
@@ -100,6 +105,17 @@ impl Pair {
         self.host.mode = mode;
         self.guest.mode = mode;
     }
+}
+
+fn expect_excluded(result: &Summary) {
+    assert_eq!(
+        result,
+        &Summary {
+            peer_root: result.peer_root,
+            excluded: true,
+            ..Summary::default()
+        }
+    );
 }
 
 fn plain(mut stream: TcpStream, options: &Options) -> Outcome {
@@ -363,6 +379,27 @@ fn pinned_names_and_whole_folders_do_not_replace_each_others_history() -> Result
 }
 
 #[test]
+fn native_destination_check_is_read_only_and_limited_to_one_file() -> Result<()> {
+    let pair = Pair::new()?;
+    let root = &pair.guest.root;
+    let file = root.join("メモ.txt");
+    let folder = root.join("folder");
+    fs::create_dir(&folder)?;
+    validate_destination_file(root, "メモ.txt")?;
+    assert!(!file.exists());
+    fs::write(&file, "original")?;
+    validate_destination_file(root, "メモ.txt")?;
+    assert!(validate_destination_file(root, "folder").is_err());
+    assert!(validate_destination_file(root, "folder/file").is_err());
+    assert!(validate_destination_file(root, "../file").is_err());
+    assert!(validate_destination_file(&file, "child").is_err());
+    assert!(validate_destination_file(&root.join("missing"), "child").is_err());
+    assert_eq!(fs::read(file)?, b"original");
+    assert_eq!(fs::read_dir(root)?.count(), 2);
+    Ok(())
+}
+
+#[test]
 fn single_file_does_not_overwrite_a_case_alias() -> Result<()> {
     let mut pair = Pair::new()?;
     pair.host.root.push("Name.txt");
@@ -371,9 +408,11 @@ fn single_file_does_not_overwrite_a_case_alias() -> Result<()> {
     fs::write(&local, "keep")?;
     let alias = pair.guest.root.join("Name.txt");
     if alias.exists() {
+        assert!(validate_destination_file(&pair.guest.root, "Name.txt").is_err());
         let (host, guest) = pair.run(plain, plain);
         assert!(host.is_err() && guest.is_err());
     } else {
+        validate_destination_file(&pair.guest.root, "Name.txt")?;
         pair.good()?;
         assert_eq!(fs::read(&alias)?, b"incoming");
     }
@@ -468,6 +507,7 @@ fn hardlinks_are_not_exported() -> Result<()> {
     fs::write(outside.join("key"), "secret")?;
     let link = pair.host.root.join("linked");
     fs::hard_link(outside.join("key"), &link)?;
+    assert!(validate_destination_file(&pair.host.root, "linked").is_err());
     let (a, b) = pair.run(plain, plain);
     assert!(a.is_err() && b.is_err());
     assert!(!pair.guest.root.join("linked").exists());
@@ -485,6 +525,8 @@ fn linked_directory_is_not_exported() -> Result<()> {
     junction::create(&outside, &link)?;
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, &link)?;
+    assert!(validate_destination_file(&pair.host.root, "linked").is_err());
+    assert!(validate_destination_file(&link, "key").is_err());
     let (a, b) = pair.run(plain, plain);
     assert!(a.is_err() && b.is_err());
     assert!(!pair.guest.root.join("linked").exists());

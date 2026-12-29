@@ -3,7 +3,7 @@ use std::{fs, sync::atomic::AtomicBool, thread};
 use anyhow::Result;
 use n2k_sync::{Mode, Phase, Summary, sync};
 
-use super::{HalfDuplex, Pair, plain, selected};
+use super::{HalfDuplex, Pair, expect_excluded, plain, selected};
 
 // Git is only used as a reference in this test. Neither the application nor
 // the library needs a Git installation to match ignore rules.
@@ -196,13 +196,7 @@ fn selected_subfolder_uses_repository_ancestors_without_copying_them() -> Result
     fs::write(repo.join(".gitignore"), "source/\n!source/notes/\n")?;
     fs::write(a.join("new"), "secret")?;
     fs::write(b.join("local-file"), "secret")?;
-    assert_eq!(
-        pair.good()?.0,
-        Summary {
-            excluded: true,
-            ..Summary::default()
-        }
-    );
+    expect_excluded(&pair.good()?.0);
     assert!(!b.join("new").exists());
     assert!(!a.join("local-file").exists());
     Ok(())
@@ -281,7 +275,14 @@ fn independent_rules_are_combined_and_refresh_on_each_run() -> Result<()> {
     fs::write(b.join(".gitignore"), "/.gitignore\nprivate-b\n")?;
     fs::write(a.join("private-b"), "existing a")?;
     fs::write(b.join("private-a"), "existing b")?;
-    assert_eq!(pair.good()?.0, Summary::default());
+    let result = pair.good()?.0;
+    assert_eq!(
+        result,
+        Summary {
+            peer_root: result.peer_root,
+            ..Summary::default()
+        }
+    );
     for (dir, missing) in [(a, "private-a"), (b, "private-b")] {
         assert!(!dir.join(missing).exists());
     }
@@ -332,12 +333,8 @@ fn pinned_file_respects_either_side_and_does_not_widen_the_scope() -> Result<()>
     fs::write(a.join("personal.txt"), "not selected")?;
     fs::write(b.join(".gitignore"), "*.ini\n")?;
     let (host, guest) = pair.run(|s, o| selected(s, o, "one.ini"), plain);
-    let excluded = Summary {
-        excluded: true,
-        ..Summary::default()
-    };
-    assert_eq!(host?, excluded);
-    assert_eq!(guest?, excluded);
+    expect_excluded(&host?);
+    expect_excluded(&guest?);
     assert!(!b.join("one.ini").exists());
     fs::write(b.join(".gitignore"), "private\n")?;
     let (host, guest) = pair.run(plain, |s, o| selected(s, o, "one.ini"));

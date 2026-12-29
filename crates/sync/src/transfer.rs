@@ -5,7 +5,7 @@ use cap_fs_ext::MetadataExt;
 use cap_std::fs::File;
 
 use crate::{
-    BLOCK, BUFFER, CHECKPOINT_BLOCKS, CHECKPOINT_BYTES, Monitor, Phase, Summary, check,
+    BLOCK, BUFFER, CHECKPOINT_BLOCKS, CHECKPOINT_BYTES, Digest, Monitor, Phase, Summary, check,
     disk::{Folder, Root, Stage},
     manifest::Record,
     names,
@@ -19,6 +19,7 @@ pub fn execute<S: Read + Write>(
     root: &Root,
     plan: &Plan<'_>,
     monitor: &mut Monitor<'_>,
+    peer_root: Digest,
 ) -> Result<Summary> {
     let (send, receive) = if host {
         (&plan.to_guest, &plan.to_host)
@@ -34,16 +35,17 @@ pub fn execute<S: Read + Write>(
             .with_context(|| format!("フォルダーを作成できない {path}"))?;
     }
     let mut buf = vec![0u8; BLOCK];
-    // Guest first so a two-way conflict is preserved at the host before
-    // the host's candidate can replace the guest's original.
-    if host {
-        read_batch(stream, root, receive, monitor, &mut buf)?;
+    // A conflict copy must reach the preferred peer before the other
+    // endpoint receives a replacement for its original.
+    if host == plan.host_first {
         write_batch(stream.get_mut(), root, send, monitor, &mut buf)?;
+        read_batch(stream, root, receive, monitor, &mut buf)?;
     } else {
-        write_batch(stream.get_mut(), root, send, monitor, &mut buf)?;
         read_batch(stream, root, receive, monitor, &mut buf)?;
+        write_batch(stream.get_mut(), root, send, monitor, &mut buf)?;
     }
     Ok(Summary {
+        peer_root,
         excluded: false,
         received_rules: receive
             .jobs

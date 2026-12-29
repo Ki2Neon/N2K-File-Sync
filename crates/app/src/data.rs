@@ -121,7 +121,7 @@ impl Profile {
             let label = crate::platform::tree_label(uri)?;
             ensure!(
                 self.root == Path::new(&label),
-                "選択したフォルダーの場所が変わった。「フォルダーを選択」で指定し直す"
+                "選択したフォルダーの場所が変わった。保存先を指定し直す"
             );
             return Ok(());
         }
@@ -146,19 +146,18 @@ impl Profile {
             !root.starts_with(&state) && !state.starts_with(&root),
             "N2K の端末鍵・設定を含む場所は選択できない"
         );
-        if crate::platform::MOBILE {
-            let in_inbox = platform
-                .inbox
-                .canonicalize()
-                .is_ok_and(|p| root.starts_with(p));
-            let shared = platform.shared.canonicalize()?;
+        #[cfg(target_os = "android")]
+        {
+            let shared_file = platform.all_files
+                && platform.shared.canonicalize().is_ok_and(|shared| {
+                    root.strip_prefix(shared)
+                        .ok()
+                        .and_then(|relative| relative.components().next())
+                        .is_some_and(|part| !part.as_os_str().eq_ignore_ascii_case("Android"))
+                });
             ensure!(
-                in_inbox
-                    || (platform.all_files
-                        && root.starts_with(&shared)
-                        && root != shared
-                        && !root.starts_with(shared.join("Android"))),
-                "標準の Sync フォルダーか、許可した共有ストレージ内の項目を選ぶ"
+                shared_file || crate::platform::is_legacy_inbox(&root)?,
+                "共有ストレージへのアクセスを許可するか、保存先のフォルダーを指定し直す"
             );
         }
         Ok(())
@@ -208,12 +207,67 @@ pub fn random_hex(bytes: usize) -> Result<String> {
     Ok(buf.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// Item policy set by the device that provided the original selection.
+/// It is independent of the TLS client/server role.
+/// A mobile relay and an introduced PC can deliver the same policy over
+/// different routes. A counter is comparable only for the same source item.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyVersion {
+    origin: [u8; 16],
+    revision: u64,
+}
+
+impl PolicyVersion {
+    pub fn check_against(self, previous: Self) -> Result<()> {
+        ensure!(
+            self.origin != previous.origin || self.revision >= previous.revision,
+            "除外設定が古い。設定を変更した機器と同期してから再試行する"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncPolicy {
+    pub exclude_git: bool,
+    #[serde(default)]
+    pub version: PolicyVersion,
+}
+
 /// Last preferences received over the authenticated channel. None on 0.2 peers.
 /// Hints used by the scheduler and UI, never a substitute for negotiation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Features {
     pub gitignore: bool,
     pub instant: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<SyncPolicy>,
+}
+
+/// A direct LAN grant was introduced by this specific mobile registration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bridge {
+    pub peer: String,
+    pub grant: String,
+    /// Neither PC alone owns the target policy, so both must agree.
+    pub check_policy: bool,
+    /// Last negotiated policy owner, relative to this PC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_source: Option<bool>,
+}
+
+impl Bridge {
+    /// Two upgraded 0.3 listeners may both have supplied the same phone.
+    /// A direct connection alone must not take either PC's settings away.
+    pub(crate) fn has_local_source(&self, target: &Target) -> bool {
+        self.check_policy
+            && target.binding(&self.peer).is_some_and(|phone| {
+                phone.mobile
+                    && phone.via.is_none()
+                    && phone.grant == self.grant
+                    && phone.source == Some(true)
+            })
+    }
 }
 
 /// A grant is for exactly this local target, peer key, peer target, role,
@@ -223,9 +277,23 @@ pub struct Binding {
     pub peer: String,
     pub name: String,
     pub mobile: bool,
+    /// Android registration that introduced this LAN binding.
+    /// A directly paired device never carries this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Bridge>,
+    /// Last authenticated remote root ID, for a common mobile baseline
+    /// when two introduced PCs have not yet synchronized directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_root: Option<[u8; 32]>,
     pub remote: String,
     pub grant: String,
     pub host: bool,
+    /// Was this endpoint the data source during enrollment?
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<bool>,
+    /// Limited to the first comparison of this grant and these roots.
+    #[serde(default = "yes")]
+    pub prefer_source: bool,
     pub direction: Direction,
     pub link: Link,
     pub address: String,
@@ -248,6 +316,10 @@ impl Binding {
             Direction::Pc => !self.host,
         }
     }
+
+    pub fn receives(&self) -> bool {
+        self.direction == Direction::Both || !self.sends()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,7 +330,14 @@ pub struct Target {
     pub enabled: bool,
     #[serde(default)]
     pub gitignore: bool,
+    #[serde(default)]
+    pub exclude_git: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy_version: Option<PolicyVersion>,
     pub devices: Vec<Binding>,
+    /// A user who unpairs a PC must not be silently paired again by a phone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_peers: Vec<String>,
 }
 
 impl Target {
@@ -271,7 +350,10 @@ impl Target {
             scope,
             enabled: true,
             gitignore: false,
+            exclude_git: false,
+            policy_version: None,
             devices: vec![],
+            blocked_peers: vec![],
         })
     }
 
@@ -295,7 +377,53 @@ impl Target {
         Features {
             gitignore: self.gitignore,
             instant,
+            policy: Some(self.policy()),
         }
+    }
+
+    pub fn policy(&self) -> SyncPolicy {
+        SyncPolicy {
+            exclude_git: self.exclude_git,
+            version: self.policy_version.unwrap_or_else(|| self.local_version(0)),
+        }
+    }
+
+    fn local_version(&self, revision: u64) -> PolicyVersion {
+        let mut origin = [0; 16];
+        origin.copy_from_slice(&blake3::hash(self.id.as_bytes()).as_bytes()[..16]);
+        PolicyVersion { origin, revision }
+    }
+
+    pub fn revise_policy(&mut self) -> Result<()> {
+        let next = self
+            .policy()
+            .version
+            .revision
+            .checked_add(1)
+            .context("除外設定の更新回数が上限に達した")?;
+        self.policy_version = Some(self.local_version(next));
+        Ok(())
+    }
+
+    pub fn set_policy(&mut self, gitignore: bool, policy: SyncPolicy) {
+        self.gitignore = gitignore;
+        self.exclude_git = policy.exclude_git;
+        self.policy_version = Some(policy.version);
+    }
+
+    /// A phone forwarding an existing item uses its upstream settings.
+    /// An introduced computer never becomes a second configuration owner.
+    pub fn upstream(&self) -> Option<&Binding> {
+        self.devices
+            .iter()
+            .find(|b| b.via.is_none() && b.source == Some(false))
+            .or_else(|| {
+                self.devices.iter().find(|b| {
+                    b.via.as_ref().is_some_and(|via| {
+                        !via.has_local_source(self) && via.last_source.or(b.source) == Some(false)
+                    })
+                })
+            })
     }
 
     /// A single native file is watched and opened through its parent.
@@ -343,6 +471,19 @@ impl Target {
 
     pub fn contains_folder(&self, path: &Path) -> Result<bool> {
         Ok(self.directory() && Self::comparison_path(path).starts_with(self.selected_path()?))
+    }
+
+    /// Never replace a working registration with a destination where the
+    /// selected filename is already a directory, a link or an alias.
+    pub fn validate_destination_file(&self) -> Result<()> {
+        let Some(name) = self.profile.selected.as_deref() else {
+            return Ok(());
+        };
+        #[cfg(target_os = "android")]
+        if let Some(uri) = self.profile.tree_uri.as_deref() {
+            return crate::platform::validate_document_file(uri, name);
+        }
+        n2k_sync::validate_destination_file(&self.profile.root, name)
     }
 
     pub fn limit_to(&mut self, name: &str) -> Result<()> {
@@ -404,7 +545,7 @@ impl Totals {
 
     pub fn caption(&self) -> String {
         if self.excluded {
-            ".gitignore で対象全体を除外".into()
+            "対象全体を除外".into()
         } else if self.sent + self.received == 0 && self.folders == 0 && self.conflicts == 0 {
             "変更なし".into()
         } else {
@@ -559,6 +700,28 @@ impl Settings {
             }
             settings.migrated = true;
         }
+        // Through 0.3 the listener chose direction and enabling either
+        // endpoint's rules also excluded .git. Preserve that effective
+        // policy once. New registrations keep the two switches independent.
+        for t in &mut settings.targets {
+            // Up to 0.3 an item could be saved before pairing a device.
+            // A new filter edit always writes a policy revision, including
+            // edits made after removing the last peer.
+            if t.devices.is_empty() && t.policy_version.is_none() {
+                t.exclude_git |= t.gitignore;
+            }
+            for b in &mut t.devices {
+                if b.source.is_none() {
+                    b.source = Some(if b.direction == Direction::Both {
+                        b.host
+                    } else {
+                        b.sends()
+                    });
+                    t.gitignore |= b.remote_features.is_some_and(|remote| remote.gitignore);
+                    t.exclude_git |= t.gitignore;
+                }
+            }
+        }
         settings.interval = settings.interval.clamp(10, 3600);
         settings.validate()?;
         Ok(settings)
@@ -602,6 +765,10 @@ impl Settings {
                 valid_id(&t.id, 32) && targets.insert(&t.id),
                 "同期対象の識別子が不正または重複している"
             );
+            ensure!(
+                t.blocked_peers.iter().all(|peer| valid_id(peer, 64)),
+                "登録解除した機器の識別子が無効"
+            );
             if let Some(file) = &t.profile.selected {
                 ensure!(t.scope.directory, "ファイル専用の保存先が無効");
                 n2k_sync::validate_file_name(file)?;
@@ -620,6 +787,23 @@ impl Settings {
                     b.link != Link::Lan || b.port >= 1024,
                     "LAN の同期ポートが無効"
                 );
+                ensure!(
+                    b.direction == Direction::Both
+                        || (b.source.is_none_or(|source| source == b.sends()) && b.prefer_source),
+                    "一方向の同期では送信する端末を優先する"
+                );
+                if let Some(via) = &b.via {
+                    ensure!(
+                        !b.mobile
+                            && b.link == Link::Lan
+                            && b.source == Some(b.host)
+                            && !t.blocked_peers.contains(&b.peer)
+                            && valid_id(&via.peer, 64)
+                            && valid_id(&via.grant, 32)
+                            && via.peer != b.peer,
+                        "直接接続の登録内容が無効"
+                    );
+                }
             }
         }
         Ok(())

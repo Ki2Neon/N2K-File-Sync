@@ -4,11 +4,12 @@
 use super::{Fault, Link, MIB, Outcome, Pair, plain};
 use anyhow::Result;
 use n2k_sync::{
-    DocumentStage, DocumentTree, Mode, Options, Summary, sync_documents, sync_documents_selected,
+    DocumentStage, DocumentTree, Mode, Options, Policy, Summary, sync, sync_documents,
+    sync_documents_selected, validate_document_file,
 };
 use std::{
     fs,
-    io::Write,
+    io::{self, Read, Write},
     net::TcpStream,
     path::PathBuf,
     sync::{Arc, Mutex, atomic::AtomicBool},
@@ -56,6 +57,72 @@ impl Tree {
         let result = guest?;
         assert_eq!(host?.sent_bytes, result.received_bytes);
         Ok(result)
+    }
+
+    // Observe both directions above the authenticated transport. A raw
+    // filesystem listing is never itself evidence of what went on the wire.
+    fn capture(&self, pair: &Pair, selected: Option<&str>) -> Result<(Trace, Trace)> {
+        let mut native = Trace::default();
+        let mut documents = Trace::default();
+        let cancel = AtomicBool::new(false);
+        let (host, guest) = pair.run(
+            |s, o| sync(&mut Recorder(s, &mut native.0), o, |_| {}, &cancel),
+            |s, o| {
+                let mut opts = o.clone();
+                opts.root = URI.into();
+                sync_documents_selected(
+                    &mut Recorder(s, &mut documents.0),
+                    &opts,
+                    Arc::new(self.clone()),
+                    selected,
+                    |_| {},
+                    &cancel,
+                )
+            },
+        );
+        host?;
+        guest?;
+        for sent in [&native, &documents] {
+            assert!(!sent.contains(URI.as_bytes()));
+            assert!(!sent.contains(self.root.as_os_str().as_encoded_bytes()));
+            assert!(!sent.contains(pair.host.root.as_os_str().as_encoded_bytes()));
+        }
+        Ok((native, documents))
+    }
+}
+
+#[derive(Default)]
+struct Trace(Vec<u8>);
+
+impl Trace {
+    fn contains(&self, bytes: &[u8]) -> bool {
+        self.0.windows(bytes.len()).any(|part| part == bytes)
+    }
+
+    fn name(&self, name: &str) -> bool {
+        let mut encoded = (name.len() as u16).to_le_bytes().to_vec();
+        encoded.extend_from_slice(name.as_bytes());
+        self.contains(&encoded)
+    }
+}
+
+struct Recorder<'a>(TcpStream, &'a mut Vec<u8>);
+
+impl Read for Recorder<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.0.read(bytes)
+    }
+}
+
+impl Write for Recorder<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(bytes)?;
+        self.1.extend_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
 }
 
@@ -105,6 +172,11 @@ impl DocumentTree for Tree {
 
     fn open(&self, path: &str) -> Result<fs::File> {
         assert_relative(path);
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        assert!(
+            self.visited.lock().unwrap().iter().any(|p| p == parent),
+            "open before SAF enumeration: {path}"
+        );
         self.opened.lock().unwrap().push(path.into());
         Ok(fs::File::open(self.root.join(path))?)
     }
@@ -140,6 +212,194 @@ impl DocumentStage for Stage {
         }
         Ok(())
     }
+}
+
+#[test]
+fn document_destination_check_rejects_ambiguous_or_unreadable_children() -> Result<()> {
+    let pair = Pair::new()?;
+    let mut tree = Tree::new(&pair)?;
+    let check = |tree: &Tree, name: &str| validate_document_file(Arc::new(tree.clone()), name);
+    assert!(check(&tree, "../child").is_err());
+    assert!(tree.visited.lock().unwrap().is_empty());
+    let file = tree.root.join("note.txt");
+    check(&tree, "note.txt")?;
+    assert!(!file.exists());
+    fs::write(&file, "original")?;
+    fs::write(tree.root.join("sibling"), "private")?;
+    fs::create_dir(tree.root.join("folder"))?;
+    check(&tree, "note.txt")?;
+    assert!(check(&tree, "folder").is_err());
+    assert!(check(&tree, "NOTE.txt").is_err());
+    tree.listing = Some(vec![("note.txt".into(), false), ("Note.txt".into(), false)]);
+    assert!(check(&tree, "note.txt").is_err());
+    assert_eq!(*tree.opened.lock().unwrap(), ["note.txt"]);
+    tree.listing = Some(vec![("unavailable".into(), false)]);
+    assert!(check(&tree, "unavailable").is_err());
+    assert_eq!(*tree.opened.lock().unwrap(), ["note.txt", "unavailable"]);
+    assert!(tree.visited.lock().unwrap().iter().all(String::is_empty));
+    assert_eq!(fs::read(file)?, b"original");
+    assert_eq!(fs::read_dir(tree.root)?.count(), 3);
+    Ok(())
+}
+
+#[test]
+fn git_only_filter_skips_metadata_on_document_source_without_reading_ignore_rules() -> Result<()> {
+    let mut pair = Pair::new()?;
+    pair.policy(
+        Policy {
+            source_is_host: false,
+            exclude_git: true,
+            prefer_source: true,
+        },
+        false,
+    );
+    let mut tree = Tree::new(&pair)?;
+    tree.invalid_children = Some(".git".into());
+    fs::create_dir(tree.root.join(".git"))?;
+    fs::write(tree.root.join(".git/config"), "skip")?;
+    fs::write(tree.root.join(".gitignore"), [0xff])?;
+    fs::write(tree.root.join("note"), "from phone")?;
+    let result = tree.run(&pair)?;
+    assert_eq!((result.sent_files, result.received_files), (2, 0));
+    assert_eq!(fs::read(pair.host.root.join("note"))?, b"from phone");
+    assert_eq!(fs::read(pair.host.root.join(".gitignore"))?, [0xff]);
+    assert!(!pair.host.root.join(".git").exists());
+    assert!(tree.checked.lock().unwrap().is_empty());
+    assert_eq!(*tree.visited.lock().unwrap(), [""]);
+    Ok(())
+}
+
+#[test]
+fn document_rule_winner_is_used_before_overwriting_the_other_version() -> Result<()> {
+    for source_is_host in [true, false] {
+        let mut pair = Pair::new()?;
+        pair.policy(
+            Policy {
+                source_is_host,
+                exclude_git: false,
+                prefer_source: true,
+            },
+            true,
+        );
+        let tree = Tree::new(&pair)?;
+        let (winner, other) = if source_is_host {
+            (&pair.host.root, &tree.root)
+        } else {
+            (&tree.root, &pair.host.root)
+        };
+        for root in [winner, other] {
+            fs::create_dir(root.join("nested"))?;
+        }
+        fs::write(winner.join(".gitignore"), "*.tmp\n")?;
+        fs::write(other.join(".gitignore"), [0xff])?;
+        fs::write(other.join("nested/.gitignore"), "!reinclude.tmp\n")?;
+        fs::write(winner.join("nested/reinclude.tmp"), "permitted")?;
+        fs::write(other.join("nested/private.tmp"), "blocked")?;
+        let result = tree.run(&pair)?;
+        assert_eq!(result.conflicts, 1);
+        assert_eq!(fs::read(other.join("nested/reinclude.tmp"))?, b"permitted");
+        assert!(!winner.join("nested/private.tmp").exists());
+        for root in [winner, other] {
+            assert_eq!(fs::read(root.join(".gitignore"))?, b"*.tmp\n");
+            assert_eq!(fs::read(root.join(&result.conflict_paths[0]))?, [0xff]);
+        }
+        assert_eq!(*tree.visited.lock().unwrap(), ["", "nested"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn document_roles_and_git_options_bound_the_names_and_contents_sent_to_the_peer() -> Result<()> {
+    for source_is_host in [false, true] {
+        for exclude_git in [false, true] {
+            for gitignore in [false, true] {
+                let mut pair = Pair::new()?;
+                pair.policy(
+                    Policy {
+                        source_is_host,
+                        exclude_git,
+                        prefer_source: true,
+                    },
+                    gitignore,
+                );
+                let tree = Tree::new(&pair)?;
+                let (source, dest) = if source_is_host {
+                    (&pair.host.root, &tree.root)
+                } else {
+                    (&tree.root, &pair.host.root)
+                };
+                fs::create_dir(source.join(".git"))?;
+                fs::write(source.join(".git/head"), "source metadata")?;
+                fs::create_dir(dest.join(".git"))?;
+                fs::write(dest.join(".git/index"), "recipient metadata")?;
+                fs::write(source.join(".gitignore"), "*.tmp\n*.hidden/\n")?;
+                fs::write(source.join("source.tmp"), "private source body")?;
+                fs::write(dest.join("receiver.tmp"), "private destination body")?;
+                fs::create_dir(dest.join("stash.hidden"))?;
+                fs::write(dest.join("stash.hidden/pin"), "hidden body")?;
+                fs::write(source.join("shared.txt"), "public note")?;
+
+                let (pc, mobile) = tree.capture(&pair, None)?;
+                let (sent, returned) = if source_is_host {
+                    (pc, mobile)
+                } else {
+                    (mobile, pc)
+                };
+                assert!(sent.name("shared.txt") && sent.contains(b"public note"));
+                for trace in [&sent, &returned] {
+                    assert_eq!(trace.name(".git"), !exclude_git);
+                }
+                assert_eq!(sent.name(".git/head"), !exclude_git);
+                assert_eq!(returned.name(".git/index"), !exclude_git);
+                assert_eq!(sent.contains(b"source metadata"), !exclude_git);
+                assert_eq!(returned.contains(b"recipient metadata"), !exclude_git);
+                assert_eq!(dest.join(".git/head").exists(), !exclude_git);
+                assert_eq!(source.join(".git/index").exists(), !exclude_git);
+                assert_eq!(sent.name("source.tmp"), !gitignore);
+                assert_eq!(sent.contains(b"private source body"), !gitignore);
+                // The receiver presents immediate candidate names. A veto by
+                // the source prevents opening files or listing any descendants.
+                assert!(returned.name("receiver.tmp") && returned.name("stash.hidden"));
+                assert_eq!(returned.contains(b"private destination body"), !gitignore);
+                assert_eq!(returned.name("stash.hidden/pin"), !gitignore);
+                assert_eq!(returned.contains(b"hidden body"), !gitignore);
+                assert_eq!(
+                    tree.visited.lock().unwrap().iter().any(|s| s == ".git"),
+                    !exclude_git
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pinned_document_never_announces_siblings_or_rule_paths() -> Result<()> {
+    let mut pair = Pair::new()?;
+    pair.policy(
+        Policy {
+            source_is_host: false,
+            exclude_git: true,
+            prefer_source: true,
+        },
+        true,
+    );
+    let tree = Tree::new(&pair)?;
+    for root in [&tree.root, &pair.host.root] {
+        fs::write(root.join("sibling.txt"), "unselected sibling")?;
+        fs::write(root.join(".gitignore"), "unrelated pattern")?;
+    }
+    fs::write(tree.root.join("one.txt"), "selected text")?;
+    let (native, documents) = tree.capture(&pair, Some("one.txt"))?;
+    assert!(documents.name("one.txt") && documents.contains(b"selected text"));
+    for trace in [&native, &documents] {
+        assert!(!trace.name("sibling.txt"));
+        assert!(!trace.name(".gitignore"));
+        assert!(!trace.contains(b"unselected sibling"));
+        assert!(!trace.contains(b"unrelated pattern"));
+    }
+    assert_eq!(fs::read(pair.host.root.join("one.txt"))?, b"selected text");
+    Ok(())
 }
 
 #[test]
@@ -225,13 +485,7 @@ fn gitignore_in_a_document_tree_can_veto_a_single_file() -> Result<()> {
     fs::write(&pair.host.root, "initial")?;
     fs::write(tree.root.join("sibling"), "private")?;
     fs::write(tree.root.join(".gitignore"), "/report.txt\n")?;
-    assert_eq!(
-        tree.run(&pair)?,
-        Summary {
-            excluded: true,
-            ..Summary::default()
-        }
-    );
+    super::expect_excluded(&tree.run(&pair)?);
     assert!(!tree.root.join("report.txt").exists());
     assert_eq!(*tree.visited.lock().unwrap(), [""]);
     tree.visited.lock().unwrap().clear();

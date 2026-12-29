@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import re
 import secrets
-import shutil
 import socket
 import sys
 import tempfile
@@ -25,8 +24,8 @@ def workspace():
         raise RuntimeError("QA output must be inside the workspace")
     output.mkdir(exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="run-", dir=output))
-    executable = directory / "n2k.exe"
-    shutil.copyfile(target / "debug" / "n2k.exe", executable)
+    # Per-run state is isolated. Keep the executable at one stable path.
+    executable = target / "debug" / "n2k.exe"
     data = executable.read_bytes()
     if not all(flag in data for flag in (b"N2K_TEST_DIR", b"N2K_TEST_PORT")):
         raise RuntimeError("Rebuild the debug version with test isolation enabled")
@@ -40,7 +39,7 @@ def test_port():
         try:
             with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
                 tcp.bind(("127.0.0.1", port))
-                udp.bind(("0.0.0.0", port))
+                udp.bind(("127.0.0.1", port))
                 return port
         except OSError:
             continue
@@ -111,7 +110,8 @@ def enroll(host, guest, check_qr=False):
     host.click("PC とコード", "コードを表示")
     code = host.ui("code")
     assert re.fullmatch("[A-Z0-9]{4}", code)
-    guest.click("作業資料", "機器を追加", "PC とコード", "接続する")
+    guest.click("作業資料", "機器を追加", "相手から受け取る", "PC とコード")
+    assert not guest.ui("setup")["filters"] and guest.ui("setup")["direction"] is None
     guest.ui("enter", code)
     for src, dst in [(host, guest), (guest, host)]:
         name = src.directory.name
@@ -142,6 +142,13 @@ def smoke(a, b):
     for label, filename in [("機器", "devices"), ("履歴", "history"), ("設定", "settings")]:
         a.click(label)
         a.ui("shot", filename)
+        if filename == "devices":
+            assert a.ui("machines") == ["QA-B"]
+            a.click("QA-B", "作業資料", "戻る", "戻る")
+            assert a.ui("machines") == ["QA-B"]
+        if filename == "history":
+            rows = a.ui("history")
+            assert rows and all(r["height"] < 65 and not r["overflow"] for r in rows), rows
     colors = a.ui("colors")
     assert colors["light"] != colors["dark"], colors
     for label, mode in [("ライト", "light"), ("ダーク", "dark")]:
@@ -164,35 +171,70 @@ def smoke(a, b):
 
 
 def picker(stack, directory):
-    app = Desktop(directory, "picker")
-    stack.callback(app.dispose)
-    files = app.directory / "files"
+    """Check both choices and a real one-file conflict between clean profiles."""
+    sender, receiver = [Desktop(directory, name) for name in ("picker", "other")]
+    for app in (sender, receiver):
+        stack.callback(app.dispose)
+    files = sender.directory / "files"
     folder = files / "作業資料"
     folder.mkdir(parents=True)
+    other = receiver.directory / "files" / "保存先"
+    other.mkdir(parents=True)
     note = files / "研究ノート.md"
-    note.write_text("# N2K", encoding="utf-8")
-    app.start(test_port())
-    assert app.ui("home")["targets"] == 0
-    for count, (label, selected) in enumerate([
-        ("フォルダーを選択", folder), ("ファイルを選択", note)
-    ], 1):
-        if count > 1:
-            app.ui("click", "追加")
-        app.ui("click", label)
-        app.pick(selected)
-        # The originating empty state or dialog has been unmounted by now.
-        # The detail must open and the next Add button must remain usable.
-        app.ui("click", "戻る")
-        assert app.ui("home")["targets"] == count
-    app.ui("click", "追加")
-    app.ui("click", "フォルダーを選択")
-    app.pick()
-    app.ui("click", "追加")
-    app.ui("click", "閉じる")
-    saved = json.loads((app.directory / "state" / "settings.json").read_text(encoding="utf-8"))
-    assert [Path(t["profile"]["root"]) for t in saved["targets"]] == [folder, note]
-    assert not app.ui("errors")
-    print("First folder, second file and native picker cancellation passed")
+    note.write_text("before", encoding="utf-8")
+    (other / note.name).write_text("priority", encoding="utf-8")
+    (other / "private").write_text("other", encoding="utf-8")
+    (files / "never").write_text("private", encoding="utf-8")
+    port = test_port()
+    for app in (sender, receiver):
+        app.start(port)
+        assert app.ui("home")["targets"] == 0
+        assert app.ui("setup")["actions"] == ["ファイルを同期", "フォルダーを同期"]
+    sender.ui("shot", "start")
+    sender.ui("click", "フォルダーを同期")
+    sender.pick(folder)
+    sender.ui("click", "閉じる")
+    assert sender.ui("home")["targets"] == 0
+    sender.ui("click", "フォルダーを同期")
+    sender.pick()
+    sender.ui("click", "ファイルを同期")
+    sender.ui("click", "この端末のファイルを使う")
+    sender.pick(note)
+    sender.ui("click", "PC とコード")
+    setup = sender.ui("setup")
+    assert setup["filters"] == [[".gitignore を適用", "false"], [".git を除外", "false"]], setup
+    assert setup["direction"] == "both" and setup["priority"] == "この端末を優先", setup
+    sender.ui("click", "相手を優先")
+    assert sender.ui("setup")["priority"] == "相手を優先"
+    sender.ui("shot", "priority")
+    sender.ui("click", "コードを表示")
+    receiver.ui("click", "ファイルを同期")
+    receiver.ui("click", "相手から受け取る")
+    receiver.pick(other)
+    receiver.ui("enter", sender.ui("code"))
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if (note.read_text(encoding="utf-8") == "priority"
+                and all(list(p.glob("*n2k-conflict*")) for p in (files, other))):
+            break
+        time.sleep(.1)
+    assert note.read_text(encoding="utf-8") == "priority"
+    for path in (files, other):
+        copies = list(path.glob("*n2k-conflict*"))
+        assert len(copies) == 1 and copies[0].read_text(encoding="utf-8") == "before"
+    assert not (files / "private").exists() and not (other / "never").exists()
+    assert receiver.ui("setup")["inherited"] == 2 and not receiver.ui("setup")["editable"]
+    sender.ui("click", "戻る")
+    assert sender.ui("home")["targets"] == 1
+    sender.ui("click", "追加")
+    assert sender.ui("setup")["actions"] == ["ファイルを同期", "フォルダーを同期"]
+    sender.ui("click", "閉じる")
+    for app in (sender, receiver):
+        saved = json.loads((app.directory / "state" / "settings.json").read_text(encoding="utf-8"))
+        assert len(saved["targets"]) == 1
+        assert not saved["targets"][0]["devices"][0]["prefer_source"]
+        assert not app.ui("errors")
+    print("File and folder choices, cancellation, first-run priority, preserved copy and scope passed")
 
 
 def changes(stack, directory):
@@ -222,6 +264,7 @@ def changes(stack, directory):
     host_settings["interval"] = 900
     host.settings.write_text(json.dumps(host_settings), encoding="utf-8")
     (host.docs / ".git").mkdir()
+    (host.docs / ".git/HEAD").write_text("ref: refs/heads/main", encoding="utf-8")
     (host.docs / ".gitignore").write_text("*.local\n!ok.local\n", encoding="utf-8")
     (host.docs / "out.local").write_bytes(b"hidden")
     (host.docs / "ok.local").write_bytes(b"delivered")
@@ -236,23 +279,26 @@ def changes(stack, directory):
 
     host.click("設定", "変更時にすぐ同期")
     assert json.loads(host.settings.read_text(encoding="utf-8"))["instant"]
-    host.click("同期", "作業資料", "機器を追加", "PC とコード", "コードを表示")
-    select("受信先を指定")
+    host.click("同期", "作業資料", "機器を追加", "PC とコード", ".gitignore を適用", ".git を除外", "コードを表示")
+    select("フォルダーを同期")
     receiver.pick(two)
+    select("相手から受け取る")
     wait_for(lambda: receiver.ui("destination") == str(two), "receiver draft missing")
     select("選び直す")
     receiver.pick(one)
     wait_for(lambda: receiver.ui("destination") == str(one), "receiver did not replace draft")
     select("閉じる")
     assert receiver.ui("home")["targets"] == 0 and not read().get("targets")
-    select("受信先を指定")
+    select("フォルダーを同期")
     receiver.pick(one)
+    select("相手から受け取る")
+    select("PC とコード")
     wait_for(lambda: receiver.ui("destination") == str(one), "new selection missing")
-    select(".gitignore を適用")
+    assert not receiver.ui("setup")["filters"]
     receiver.ui("enter", host.ui("code"))
     wait_for(lambda: read().get("history"), "pairing or initial sync did not finish", 25)
     current = read()["targets"][0]
-    assert current["gitignore"] and Path(current["profile"]["root"]) == one
+    assert current["gitignore"] and current["exclude_git"] and Path(current["profile"]["root"]) == one
     grant = current["devices"][0]["grant"]
     assert (one / "ok.local").read_bytes() == b"delivered"
     assert not (one / "out.local").exists() and not (one / ".git").exists()
@@ -266,11 +312,14 @@ def changes(stack, directory):
     (one / "reply.txt").write_bytes(b"reply")
     wait_for(lambda: (host.docs / "reply.txt").exists(), "missing receiver notification")
     receiver.restore()
-    select(".gitignore を適用")
+    host.restore()
+    assert receiver.ui("setup")["inherited"] == 2
+    host.click(".gitignore を適用")
     wait_for(lambda: (one / "out.local").exists(), "failed to turn off ignore")
-    wait_for(lambda: not host.bindings()[0]["remote_features"]["gitignore"], "peer still filtered")
-    select(".gitignore を適用")
-    wait_for(lambda: host.bindings()[0]["remote_features"]["gitignore"], "peer filter status")
+    wait_for(lambda: not read()["targets"][0]["gitignore"], "peer still filtered")
+    assert not (one / ".git").exists()
+    host.click(".gitignore を適用")
+    wait_for(lambda: read()["targets"][0]["gitignore"], "peer filter status")
     select("保存先を変更")
     receiver.pick(two)
     select("キャンセル")
@@ -293,41 +342,43 @@ def changes(stack, directory):
 
 
 def one_way(sender, receiver):
-    """A receiver can relax a local rule without writing to the sender."""
+    """One-way uses only the sender's rules and never sends receiver files back."""
     for device in (sender, receiver):
         settings = json.loads(device.settings.read_text(encoding="utf-8"))
         settings["interval"] = 900
+        settings["instant"] = True
         device.settings.write_text(json.dumps(settings), encoding="utf-8")
         (device.docs / ".git").mkdir()
         (device.docs / "site").mkdir()
-    # The receiver's own ignore file must survive a one-way sync.
-    (receiver.docs / "site/.gitignore").write_text("/.gitignore\n*.local\n", encoding="utf-8")
+    (receiver.docs / "site/.gitignore").write_text("*.txt\n", encoding="utf-8")
+    (sender.docs / ".gitignore").write_text("*.local\n", encoding="utf-8")
     (sender.docs / "site/build.local").write_bytes(b"initially ignored")
-    (sender.docs / "site/readme.md").write_bytes(b"initially visible")
+    (sender.docs / "site/readme.txt").write_bytes(b"from sender")
+    (receiver.docs / "site/readme.txt").write_bytes(b"old receiver copy")
     port = test_port()
     sender.start(port)
     receiver.start(port)
-    sender.click("作業資料", "機器を追加", "PC とコード")
+    sender.click("作業資料", "機器を追加", "PC とコード", ".gitignore を適用", "相手を優先")
     assert sender.ui("send-only") == "send"
     sender.click("コードを表示")
-    receiver.click("設定", "変更時にすぐ同期", "同期", "作業資料", "機器を追加",
-                   "PC とコード", "接続する", ".gitignore を適用")
+    receiver.click("作業資料", "機器を追加", "相手から受け取る", "PC とコード")
     receiver.ui("enter", sender.ui("code"))
-    expect_copies(sender, receiver, ["site/readme.md", "a.bin"])
+    expect_copies(sender, receiver, ["site/readme.txt", "a.bin"])
     assert not (receiver.docs / "site/build.local").exists()
     assert not (sender.docs / "b.bin").exists()
+    assert not (sender.docs / "site/.gitignore").exists()
+    copies = list((receiver.docs / "site").glob("*n2k-conflict*"))
+    assert len(copies) == 1 and copies[0].read_bytes() == b"old receiver copy"
+    assert receiver.bindings()[0]["prefer_source"]
     sender.hide()
     receiver.hide()
-    # Move the entire directory outside the receiver. There may be no
-    # individual notification for the .gitignore inside.
-    (receiver.docs / "site").rename(receiver.directory / "moved")
-    expect_copies(sender, receiver, ["site/build.local", "site/readme.md"], timeout=9)
+    (sender.docs / ".gitignore").write_text("", encoding="utf-8")
+    expect_copies(sender, receiver, ["site/build.local"], timeout=9)
     (receiver.docs / "private.txt").write_bytes(b"receiver-only")
-    (sender.docs / "site/next.md").write_bytes(b"one-way")
-    expect_copies(sender, receiver, ["site/next.md"], timeout=9)
+    (sender.docs / "site/next.txt").write_bytes(b"one-way")
+    expect_copies(sender, receiver, ["site/next.txt"], timeout=9)
     assert not (sender.docs / "private.txt").exists()
-    assert (receiver.directory / "moved/.gitignore").exists()
-    print("Receive-only rule removal, immediate download and no reverse transfer passed")
+    print("One-way protection, source-only rules, backup and immediate updates passed")
 
 
 def bridge(a, b, c):
@@ -341,7 +392,7 @@ def bridge(a, b, c):
     other = test_port()
     c.start(other)
     b.start(other)
-    enroll(c, b)
+    enroll(b, c)
     assert len({d["peer"] for d in b.bindings()}) == 2
     assert len(a.bindings()) == len(c.bindings()) == 1
     b.ui("shot", "bridge")
@@ -365,16 +416,55 @@ def bridge(a, b, c):
     print("Three-device relay passed, including non-overlapping endpoints")
 
 
+def compact(stack, directory):
+    device = Device(stack, directory, "history")
+    settings = json.loads(device.settings.read_text(encoding="utf-8"))
+    titles = ["長い名前の作業フォルダーと添付資料", "画像", "出張費.xlsx", "機密資料", "たくさんの変更", "失敗した文書"]
+    for i, name in enumerate(titles):
+        profile = dict(settings["targets"][0]["profile"], root=str(device.docs / name),
+                       link="Lan" if i % 2 else "Usb")
+        totals = dict(sent=[12, 0, 1, 0, 54234, 0][i], received=[3, 0, 1, 0, 45678, 0][i],
+                      sent_bytes=0, received_bytes=0, reused=0, skipped=0, folders=0,
+                      conflicts=int(i == 2), copies=["出張費.n2k-conflict.xlsx"] if i == 2 else [],
+                      excluded=i == 3)
+        settings["history"].append(dict(
+            profile=profile, totals=totals, at=f"2026/12/29 15:{50-i:02d}" + (" UTC" if i == 3 else ""),
+            peer="開発用のとても長い端末名での表示確認" if i == 0 else "PC-B",
+            duration_ms=800, error="保存先を確認する" if i == 5 else None))
+    device.settings.write_text(json.dumps(settings), encoding="utf-8")
+    device.start(test_port())
+    device.click("履歴")
+    for width, rows in device.ui("compact").items():
+        print(width, "px history", [r["height"] for r in rows], flush=True)
+        assert len(rows) == len(titles)
+        assert all(44 <= r["height"] <= 62 and not r["overflow"] and
+                   r["width"] == int(width) and r["nameWidth"] >= 60 for r in rows), rows
+        assert all(not r["clipped"] for r in rows), rows
+        assert "54234" in rows[4]["result"] and "45678" in rows[4]["result"]
+    device.click("要確認")
+    assert [r["name"] for r in device.ui("history")] == [titles[2], titles[5]]
+    device.click(titles[2])
+    assert "出張費.n2k-conflict.xlsx" in device.ui("detail")
+    device.click("閉じる", titles[5])
+    assert "保存先を確認する" in device.ui("detail")
+    device.stop()
+    print("Compact history and detail verification passed", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--bridge", action="store_true", help="run the three-device relay scenario")
     group.add_argument("--picker", action="store_true", help="exercise the Windows file dialogs")
     group.add_argument("--changes", action="store_true", help="receive, filter, watch and change destinations")
-    group.add_argument("--one-way", action="store_true", help="change rules on a receive-only target")
+    group.add_argument("--one-way", action="store_true", help="verify sender-only rules and conflict copies")
+    group.add_argument("--compact", action="store_true", help="check narrow and wide history rows and details")
     args = parser.parse_args()
     directory = workspace()
     with ExitStack() as stack:
+        if args.compact:
+            compact(stack, directory)
+            sys.exit(0)
         if args.changes:
             changes(stack, directory)
             sys.exit(0)

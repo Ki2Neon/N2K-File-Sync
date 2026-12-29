@@ -120,6 +120,12 @@ impl Inner {
 impl Engine {
     pub(super) fn invalidate_watches(&self) {
         self.watch_revision.fetch_add(1, Ordering::Release);
+        // A completion notification can wake this worker before the first
+        // successful direct session has published its new LAN address. Do not
+        // leave the worker sleeping on an empty route list for a full minute.
+        if let Some(worker) = self.workers[2].get() {
+            worker.unpark();
+        }
     }
 
     fn watch_issue(&self, message: String) {

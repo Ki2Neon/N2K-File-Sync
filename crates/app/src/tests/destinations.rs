@@ -12,8 +12,9 @@ fn register(
     host: &Arc<Engine>,
     id: &str,
     guest: &Arc<Engine>,
-    selection: PairTarget,
+    mut selection: PairTarget,
 ) -> Result<String> {
+    selection.source = false;
     host.offer(id, Method::Qr, Direction::Both, None)?;
     let first = code(host);
     wait("waiting for host", || {
@@ -24,7 +25,7 @@ fn register(
         )
         .is_ok()
     });
-    guest.scan_target(Some(selection), false, None)?;
+    guest.scan_target(Some(selection), None)?;
     guest.scanned(format!("{}:127.0.0.1", first.rsplit_once(':').unwrap().0));
     wait("second QR", || {
         matches!(host.snapshot().1.pair, PairView::Show { second: true, .. })
@@ -58,21 +59,26 @@ fn picking_a_directory_never_implicitly_relays_a_previously_received_file() {
     let first = item(&a, source);
     let dest = add(&phone);
     qr(&a, &first, &phone, Some(&dest), Direction::Both);
-    let picked = || {
-        phone
-            .destination(Profile::new(&phone.platform), false)
-            .unwrap()
-    };
+    let picked = |kind| phone.prepare(Profile::new(&phone.platform), kind, false);
     let photo = add(&b);
     fs::write(b.platform.inbox.join("photo.jpg"), b"photo").unwrap();
-    let selection = picked();
+    // Folder enrollment knows its entire scope before authentication.
+    // Reject an overlap before opening the camera or sharing any names.
+    assert!(
+        picked(Kind::Folder)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("重なる")
+    );
+    let selection = picked(Kind::File).unwrap();
     assert!(selection.item.directory());
     assert_ne!(selection.item.id, dest);
     assert!(
         register(&b, &photo, &phone, selection)
             .unwrap_err()
             .to_string()
-            .contains("重なる")
+            .contains("種類")
     );
     assert!(!b.platform.inbox.join("note.md").exists());
     assert!(!phone.platform.inbox.join("photo.jpg").exists());
@@ -80,7 +86,10 @@ fn picking_a_directory_never_implicitly_relays_a_previously_received_file() {
     assert_eq!(phone.settings().targets.len(), 1);
     assert_eq!(phone.settings().target(&dest).unwrap().devices.len(), 1);
     // Re-scan the exact original link. Only this link may reuse its slot.
-    assert_eq!(register(&a, &first, &phone, picked()).unwrap(), dest);
+    assert_eq!(
+        register(&a, &first, &phone, picked(Kind::File).unwrap()).unwrap(),
+        dest
+    );
     assert_eq!(phone.settings().targets.len(), 1);
     stop(a);
     stop(b);
@@ -99,8 +108,9 @@ fn independent_files_can_share_a_destination_but_not_the_same_leaf() {
         let source = host.platform.inbox.join(name);
         fs::write(&source, name).unwrap();
         let id = item(&host, source);
+        host.set_gitignore(&id, filter).unwrap();
         let choice = guest
-            .destination(Profile::new(&guest.platform), filter)
+            .prepare(Profile::new(&guest.platform), Kind::File, false)
             .unwrap();
         let result = register(&host, &id, &guest, choice).unwrap();
         ids.push(result);

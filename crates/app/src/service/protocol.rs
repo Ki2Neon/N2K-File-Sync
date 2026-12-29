@@ -61,6 +61,47 @@ fn link(addr: Option<SocketAddrV4>) -> Link {
     if addr.is_some() { Link::Lan } else { Link::Usb }
 }
 
+/// Resolve policy from the authenticated source on every run. A stale cached
+/// destination preference must neither widen nor narrow a new registration.
+fn transfer_policy(
+    target: &Target,
+    device: &Binding,
+    remote: Option<Features>,
+    exchange: &direct::Exchange,
+) -> Result<(bool, Option<n2k_sync::Policy>)> {
+    let Some(source) = device.source else {
+        return Ok((
+            target.gitignore || remote.is_some_and(|f| f.gitignore),
+            None,
+        ));
+    };
+    let peer = remote.context("相手の N2K を更新して同期する")?;
+    let policy = peer.policy.context("相手の N2K を更新して同期する")?;
+    let local = target.policy();
+    ensure!(
+        !exchange.check_policy
+            || (target.gitignore == peer.gitignore && local.exclude_git == policy.exclude_git),
+        "除外設定が一致しない。設定元と同期し、両方の PC の除外設定を確認する"
+    );
+    let source_is_host = exchange.source_is_host.unwrap_or(source == device.host);
+    let (gitignore, effective, previous) = if source_is_host == device.host {
+        (target.gitignore, local, policy)
+    } else {
+        (peer.gitignore, policy, local)
+    };
+    // Either endpoint might see a newer revision through the direct route
+    // first. Reject the stale route before scanning even a single directory.
+    effective.version.check_against(previous.version)?;
+    Ok((
+        gitignore,
+        Some(n2k_sync::Policy {
+            source_is_host,
+            exclude_git: effective.exclude_git,
+            prefer_source: device.prefer_source,
+        }),
+    ))
+}
+
 // Only one PC can be attached to the phone. Postpone other USB routes
 // until the next interval (or a cable-change wake-up), including the route
 // that prompted this handshake. Otherwise it loops every five seconds.
@@ -80,7 +121,7 @@ pub(super) fn usb_route(data: &mut Inner, expected: &Key, peer: &str, now: Insta
                 continue;
             }
             let requested = data.schedule.requested.contains_key(&key);
-            if !data.prefs.resident && !requested {
+            if !requested && (!data.prefs.resident || data.schedule.priority.deferred(b, now)) {
                 continue;
             }
             let next = data.schedule.next.get(&key).copied();
@@ -161,6 +202,7 @@ impl Engine {
         let Some((target, device)) = self
             .authorized(&key, true, transport)
             .filter(|_| selected_usb.is_none_or(|selected| selected == &key))
+            .filter(|(_, b)| b.via.is_none() || addr.is_some_and(|a| lan::on_link(*a.ip())))
             .filter(|(_, b)| b.remote == remote && b.grant == grant && b.direction == direction)
         else {
             send(&mut session, &Reply::Unavailable)?;
@@ -170,7 +212,11 @@ impl Engine {
             send(&mut session, &Reply::Busy)?;
             bail!("ほかの対象を同期中");
         };
-        let reply = if remote_features.is_some() {
+        let reply = if device.source.is_some() && remote_features.and_then(|f| f.policy).is_none() {
+            self.incompatible(&key);
+            send(&mut session, &Reply::Unavailable)?;
+            bail!("相手の N2K が同期設定に未対応");
+        } else if remote_features.is_some() {
             Reply::ReadyWith(target.features(self.inner().prefs.instant))
         } else if target.gitignore {
             self.incompatible(&key);
@@ -186,7 +232,7 @@ impl Engine {
     fn incompatible(&self, key: &Key) {
         self.inner().status.errors.insert(
             key.clone(),
-            "除外対象を保護するため同期を停止。相手の N2K を 0.3 以降に更新する。".into(),
+            "同期設定を適用できないため停止。相手の N2K も同じ版に更新する。".into(),
         );
         self.publish();
     }
@@ -264,6 +310,10 @@ impl Engine {
         let (target, binding) = self
             .authorized(key, false, transport)
             .context("同期設定が変更された")?;
+        ensure!(
+            binding.via.is_none() || addr.is_some_and(|a| lan::on_link(*a.ip())),
+            "直接接続する PC は同じ LAN に接続する"
+        );
         let _gate = self
             .transfer
             .try_lock()
@@ -280,9 +330,9 @@ impl Engine {
             },
         )?;
         match read::<_, Reply>(&mut session)? {
-            Reply::Ready if local.gitignore => {
+            Reply::Ready if local.gitignore || binding.source.is_some() => {
                 self.incompatible(key);
-                bail!("相手の N2K を 0.3 以降に更新してから .gitignore を使用する")
+                bail!("相手の N2K を更新してから同期する")
             }
             Reply::Ready => self.run_sync(session, control, target, binding, addr, None),
             Reply::ReadyWith(remote) => {
@@ -311,7 +361,7 @@ impl Engine {
         control.check()?;
         control.timeout(1800)?;
         let started = Instant::now();
-        {
+        let recent = {
             let mut data = self.inner();
             control.check()?;
             #[cfg(not(target_os = "android"))]
@@ -329,6 +379,7 @@ impl Engine {
                     && current.scope == target.scope
                     && current.profile.selected == target.profile.selected
                     && current.gitignore == target.gitignore
+                    && current.policy() == target.policy()
                     && current.binding(&key.1) == Some(&device),
                 "同期設定が変わった"
             );
@@ -341,12 +392,23 @@ impl Engine {
                 progress: None,
             });
             self.publish();
-        }
+            data.schedule.priority.recent(&target, &device, started)
+        };
         let mut refresh_rules = false;
+        let mut exchange = direct::Exchange::default();
         let result = (|| -> Result<Totals> {
             target.validate(&self.live_platform()?)?;
-            let gitignore = target.gitignore || remote_features.is_some_and(|f| f.gitignore);
-            if gitignore && profile.tree_uri.is_some() {
+            exchange = direct::Exchange::negotiate(
+                &mut session,
+                self,
+                &target,
+                &device,
+                remote_features,
+                recent,
+            )?;
+            let (gitignore, policy) =
+                transfer_policy(&target, &device, remote_features, &exchange)?;
+            if policy.map_or(gitignore, |p| p.exclude_git) && profile.tree_uri.is_some() {
                 ensure!(
                     !target
                         .location()?
@@ -365,7 +427,9 @@ impl Engine {
                 peer_id: format!("{}:{}", device.peer, device.grant),
                 is_host: device.host,
                 mode: device.direction.mode(),
+                relay: direct::baseline(&target, &device),
                 gitignore,
+                policy,
             };
             let report = |progress: n2k_sync::Progress| {
                 use n2k_sync::Phase::*;
@@ -404,6 +468,7 @@ impl Engine {
                 )?,
             };
             session.finish().context("相手の転送完了を確認できない")?;
+            exchange.peer_root = Some(summary.peer_root);
             refresh_rules = gitignore && summary.received_rules;
             Ok(summary.into())
         })();
@@ -420,7 +485,14 @@ impl Engine {
             totals: result.as_ref().ok().cloned().unwrap_or_default(),
             error,
         };
-        self.complete(key, &device, entry, remote_features, refresh_rules);
+        self.complete(
+            key,
+            &device,
+            entry,
+            remote_features,
+            refresh_rules,
+            exchange,
+        );
         result.map(|_| ())
     }
 
@@ -431,6 +503,7 @@ impl Engine {
         entry: Entry,
         remote_features: Option<Features>,
         refresh_rules: bool,
+        exchange: direct::Exchange,
     ) {
         let now = Instant::now();
         let mut data = self.inner();
@@ -439,6 +512,10 @@ impl Engine {
         data.task = None;
         self.publish();
         let manual = data.schedule.requested.remove(&key).is_some();
+        let interval = Duration::from_secs(data.prefs.interval);
+        data.schedule
+            .priority
+            .record(device, entry.error.is_none(), now, interval);
         let mut prefs = data.prefs.clone();
         let resident = prefs.resident;
         let immediate = prefs.instant || remote_features.is_some_and(|f| f.instant);
@@ -468,6 +545,10 @@ impl Engine {
             data.status.errors.remove(&key);
             data.schedule.failures.remove(&key);
             b.last = Some(entry.at.clone());
+            b.peer_root = exchange.peer_root;
+            if let Some(via) = &mut b.via {
+                via.last_source = exchange.source_is_host.map(|host| host == device.host);
+            }
             b.excluded = entry.totals.excluded;
             b.name = entry.peer.clone();
             b.address = entry.profile.address.clone();
@@ -475,26 +556,55 @@ impl Engine {
                 self.invalidate_watches();
             }
             b.remote_features = remote_features;
+            let local_source = exchange
+                .source_is_host
+                .map(|host| host == device.host)
+                .or(device.source);
+            let mut policy_changed = false;
+            // Before v0.4 a phone could have more than one manual upstream.
+            // Use the first one as its displayed/forwarded policy. Each other
+            // legacy link still uses its own sender's rules on the wire.
+            if local_source == Some(false)
+                && !exchange.check_policy
+                && (device.via.is_some() || t.upstream().is_none_or(|b| b.peer == device.peer))
+                && let Some(peer) = remote_features
+                && let Some(policy) = peer.policy
+                && (t.gitignore != peer.gitignore || t.policy() != policy)
+            {
+                t.set_policy(peer.gitignore, policy);
+                policy_changed = true;
+                self.invalidate_watches();
+            }
             // A rule removed on the sender can still veto a file on the
             // receiver in this pass. Reconcile once with the new rule even
             // if an OS watcher is still starting or that side is receive-only.
             if resident && immediate && refresh_rules {
                 data.schedule.dirty.insert(key.clone());
             }
-            // A phone acts as a store-and-forward bridge. After a receive,
-            // notify all of this target's other links without trusting them
-            // to initiate sessions against one another.
-            if resident && (entry.totals.received > 0 || entry.totals.folders > 0) {
-                for other in t.devices.iter().filter(|x| x.enabled && x.peer != key.1) {
-                    let next = (key.0.clone(), other.peer.clone());
-                    data.schedule.wake(&next, now);
-                    if other.host {
-                        data.schedule.requested.insert(next, now + REQUEST_LIFETIME);
-                    }
-                }
+            // A new or newly upgraded PC needs to be introduced to the
+            // existing PCs even if the very first sync transferred no files.
+            let introduce = exchange.introducing
+                && (previous.is_none() || device.remote_features.and_then(|f| f.policy).is_none());
+            if resident {
+                data.schedule.wake_others(
+                    t,
+                    device,
+                    &entry.totals,
+                    &exchange,
+                    introduce || policy_changed,
+                    now,
+                );
+            }
+            for changed in exchange.apply(&mut prefs, &key, device) {
+                data.schedule.next.remove(&changed);
+                data.schedule.failures.remove(&changed);
+                data.schedule.dirty.remove(&changed);
+                data.schedule.requested.remove(&changed);
+                data.status.waiting.remove(&changed);
+                data.status.errors.remove(&changed);
+                self.invalidate_watches();
             }
         }
-        let interval = Duration::from_secs(prefs.interval);
         if data.schedule.dirty.contains(&key) && resident {
             data.schedule.next.insert(key, now);
         } else {

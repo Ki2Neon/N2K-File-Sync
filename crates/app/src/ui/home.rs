@@ -4,9 +4,6 @@ use dioxus::html::HasFileData;
 fn list_location(profile: &Profile, platform: &Platform) -> String {
     let root = &profile.root;
     if MOBILE {
-        if let Ok(relative) = root.strip_prefix(&platform.inbox) {
-            return PathBuf::from("Sync").join(relative).display().to_string();
-        }
         for base in [
             platform.shared.as_path(),
             std::path::Path::new("内部ストレージ"),
@@ -66,9 +63,6 @@ pub(super) fn Home() -> Element {
                 h1 { "同期対象" }
                 if !prefs.targets.is_empty() {
                     div { class: "actions",
-                        if MOBILE {
-                            button { class: "outline square", disabled:(ui.busy)(), aria_label:"QR で追加", title:"QR で追加", onclick: move |_| ui.connect(None), {icon("scan")} }
-                        }
                         button { class: "primary", disabled:(ui.busy)(), onclick: move |_| ui.modal.set(Modal::Add), {icon("plus")} "追加" }
                     }
                 }
@@ -108,48 +102,34 @@ pub(super) fn Home() -> Element {
 
 #[component]
 fn Empty() -> Element {
-    let ui = use_context::<Ui>();
     rsx! {
         div { class:"welcome",
             div { class:"intro",
                 div { class:"symbol", {icon("stack")} }
-                h2 { "同期する場所を選択" }
-                p { "ファイルやフォルダーごとに、同期する機器を登録できる。" }
+                h2 { "同期を始める" }
+                p { "両方の機器で、同じ種類を選ぶ。" }
             }
-            div { class:"list",
-                button { class:"row", disabled:(ui.busy)(), onclick:move |_| ui.pick(true),
-                    span { class:"tile", {icon("folder")} }
-                    span { class:"grow", strong { "フォルダーを選択" } span { class:"sub", "中のファイルとサブフォルダーを同期" } }
-                    {icon("right")}
-                }
-                button { class:"row", disabled:(ui.busy)(), onclick:move |_| ui.pick(false),
-                    span { class:"tile file", {icon("file")} }
-                    span { class:"grow", strong { "ファイルを選択" } span { class:"sub", "指定したファイルだけを同期" } }
-                    {icon("right")}
-                }
-                ReceiveRow {}
-            }
+            Choices {}
             if !MOBILE { p { class:"hint", "ここにドラッグ＆ドロップしても追加できる" } }
         }
     }
 }
 
 #[component]
-pub(super) fn ReceiveRow() -> Element {
+pub(super) fn Choices() -> Element {
     let ui = use_context::<Ui>();
     rsx! {
-        button { class:"row", disabled:(ui.busy)(), onclick:move |_| ui.connect(None),
-            span { class:"tile mint", {icon(if MOBILE {"scan"} else {"receive"})} }
-            span { class:"grow",
-                if MOBILE {
-                    strong { "QR で追加" }
-                    span { class:"sub", "受信先を選んで PC の QR を読み取る" }
-                } else {
-                    strong { "受信先を指定" }
-                    span { class:"sub", "フォルダーを選んで別の PC と接続" }
+        div { class:"list",
+            for (kind, title, description, glyph) in [
+                (Kind::File, "ファイルを同期", "指定したファイルだけを同期", "file"),
+                (Kind::Folder, "フォルダーを同期", "中のファイルとサブフォルダーを同期", "folder")
+            ] {
+                button { class:"row", disabled:(ui.busy)(), onclick: move |_| ui.start(kind),
+                    span { class:if kind == Kind::File {"tile file"} else {"tile"}, {icon(glyph)} }
+                    span { class:"grow", strong { "{title}" } span { class:"sub", "{description}" } }
+                    {icon("right")}
                 }
             }
-            {icon("right")}
         }
     }
 }
@@ -251,12 +231,9 @@ pub(super) fn Detail(target: Target) -> Element {
     let on = target.enabled;
     let detail_id = target.id.clone();
     let folder_id = target.id.clone();
-    let filter_id = target.id.clone();
+    let owner = target.upstream().map(|b| b.name.clone());
     let filter = target.gitignore;
-    let filtered_elsewhere = target
-        .devices
-        .iter()
-        .any(|b| b.enabled && b.remote_features.is_some_and(|f| f.gitignore));
+    let exclude_git = target.exclude_git;
     let instant_elsewhere = !ui.prefs.read().instant
         && target
             .devices
@@ -315,29 +292,47 @@ pub(super) fn Detail(target: Target) -> Element {
             div { class:"section-head",
                 h2 { "同期設定" }
                 button { class:"plain text-link", disabled:active.is_some() || *ui.busy.read(),
-                    onclick:move |_| ui.pick_as(true, FolderAction::Relocate(Box::new(change_target.clone()))),
+                    onclick:move |_| ui.pick_as(FolderAction::Relocate(Box::new(change_target.clone()))),
                     {icon("edit")} "保存先を変更"
                 }
             }
-            div { class:"list",
-                div { class:"row preference",
-                    {icon("filter")}
-                    div { class:"grow",
-                        strong { ".gitignore を適用" }
-                        p { class:"sub", "除外された項目と .git を送受信しない" }
+            if let Some(owner) = owner {
+                p { class:"hint", "除外設定は「{owner}」で変更できる。" }
+                div { class:"list",
+                    for (name, checked) in [(".gitignore を適用",filter),(".git を除外",exclude_git)] {
+                        div { class:"row inherited",
+                            span { class:"grow", "{name}" }
+                            span { class:if checked {"tag ok"} else {"tag"}, if checked {"オン"} else {"オフ"} }
+                        }
                     }
-                    button { class:"toggle", role:"switch", aria_label:".gitignore を適用", aria_checked:"{filter}", disabled:active.is_some(),
-                        onclick:move |_| { ui.set_filter(&filter_id,!filter); }, i {} }
+                }
+            } else {
+                div { class:"list",
+                    for (is_rules, name, hint, checked) in [
+                        (true, ".gitignore を適用", "規則に一致する項目を送受信しない", filter),
+                        (false, ".git を除外", "Git の管理データを送受信しない", exclude_git),
+                    ] {
+                        {
+                            let id = target.id.clone();
+                            rsx! {
+                                div { class:"row preference",
+                                    {icon("filter")}
+                                    div { class:"grow", strong { "{name}" } p { class:"sub", "{hint}" } }
+                                    button { class:"toggle", role:"switch", aria_label:name, aria_checked:"{checked}", disabled:active.is_some(),
+                                        onclick:move |_| ui.set_filter(&id,is_rules.then_some(!checked),(!is_rules).then_some(!checked)), i {} }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            if !filter && filtered_elsewhere { p { class:"hint", "相手側の設定で除外が有効。" } }
             if instant_elsewhere { p { class:"hint", "相手側で即時同期がオンのため、この項目の変更を監視中。" } }
         }
         section {
             div { class:"section-head",
                 h2 { "同期する機器" small { "{target.devices.len()}" } }
                 if has_devices {
-                    button { class:"plain text-link", onclick:move |_| ui.connect(Some(add_id.clone())), {icon(if MOBILE {"scan"} else {"plus"})} "機器を追加" }
+                    button { class:"plain text-link", onclick:move |_| ui.connect(&add_id), {icon(if MOBILE {"scan"} else {"plus"})} "機器を追加" }
                 }
             }
             if has_devices {
@@ -347,7 +342,7 @@ pub(super) fn Detail(target: Target) -> Element {
                     }
                 }
                 if MOBILE {
-                    p { class:"hint", "ここに別の PC を追加すると、この端末を経由して同期できる。" }
+                    p { class:"hint", "同じ項目の PC 同士は同じ LAN 上で直接同期する。スマホとの登録を外した後も PC 間の登録は残る。" }
                 }
             } else {
                 div { class:"list start",
@@ -355,7 +350,7 @@ pub(super) fn Detail(target: Target) -> Element {
                     h3 { "機器を追加して同期を開始" }
                     if MOBILE { p { "PC に表示される 2 枚の QR を続けて読み取る。" } }
                     else { p { "スマホとは QR コード、PC 同士は 4 文字のコードで接続。" } }
-                    button { class:"primary", onclick:move |_| ui.connect(Some(detail_id.clone())),
+                    button { class:"primary", onclick:move |_| ui.connect(&detail_id),
                         {icon(if MOBILE {"scan"} else {"plus"})}
                         if MOBILE { "QR を読み取る" } else { "機器を追加" }
                     }
@@ -405,7 +400,7 @@ fn BindingRow(id: String, device: crate::data::Binding, enabled: bool) -> Elemen
                 span { class:"tile subtle", {icon(if device.mobile {"phone"} else {"computer"})} }
                 div { class:"grow",
                     strong { "{device.name}" }
-                    div { class:"meta", span { "{device.link.label()}" } span { "{direction}" } }
+                    div { class:"meta", span { if device.via.is_some() { "LAN・直接" } else { "{device.link.label()}" } } span { "{direction}" } }
                 }
                 button { class:"toggle", role:"switch", aria_label:"{device.name} との同期", aria_checked: "{on}", disabled:!enabled,
                     onclick:move |_| { if let Err(e)=ui.engine.toggle(&toggle_id,Some(&peer),!on){ui.error(e);} },
@@ -420,7 +415,7 @@ fn BindingRow(id: String, device: crate::data::Binding, enabled: bool) -> Elemen
             if enabled && on && let Some(message) = error {
                 p { class:"notice warn", "{message}" }
             } else if enabled && on && device.excluded {
-                p { class:"notice warn", "この機器との同期は対象全体が除外された。両端末の .gitignore を確認する。" }
+                p { class:"notice warn", "対象全体が除外された。除外設定と .gitignore の規則を確認する。" }
             }
         }
     }

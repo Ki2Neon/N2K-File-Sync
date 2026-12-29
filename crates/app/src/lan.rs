@@ -36,6 +36,29 @@ fn local(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip.is_loopback() || ip.is_link_local()
 }
 
+/// A test state directory must never open a listener on the user's LAN.
+/// Emulator traffic to the host alias also arrives through loopback.
+fn isolated() -> bool {
+    cfg!(test)
+        || (cfg!(all(debug_assertions, windows)) && std::env::var_os("N2K_TEST_DIR").is_some())
+}
+
+fn udp_bind_addr() -> Ipv4Addr {
+    if isolated() {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    }
+}
+
+fn reachable(ip: Ipv4Addr) -> bool {
+    if isolated() {
+        ip.is_loopback()
+    } else {
+        local(ip)
+    }
+}
+
 pub fn parse(ip: &str, port: u16) -> Result<SocketAddrV4> {
     let ip: Ipv4Addr = ip.trim().parse().context("接続先の IPv4 アドレスが無効")?;
     ensure!(
@@ -47,14 +70,26 @@ pub fn parse(ip: &str, port: u16) -> Result<SocketAddrV4> {
 }
 
 fn local_interfaces() -> impl Iterator<Item = (String, Ifv4Addr)> {
-    if_addrs::get_if_addrs()
-        .unwrap_or_default()
+    let interfaces = if isolated() {
+        Vec::new()
+    } else {
+        if_addrs::get_if_addrs().unwrap_or_default()
+    };
+    interfaces
         .into_iter()
         .filter(|interface| interface.is_oper_up() && !interface.is_loopback())
         .filter_map(|interface| match interface.addr {
             IfAddr::V4(addr) if local(addr.ip) => Some((interface.name, addr)),
             _ => None,
         })
+}
+
+/// An introduced route is restricted to peers on a directly attached LAN.
+/// In particular, a saved private address may now resolve over a router.
+pub fn on_link(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || (local(ip)
+            && local_interfaces().any(|(_, addr)| (ip & addr.netmask) == (addr.ip & addr.netmask)))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -106,7 +141,7 @@ fn socket(kind: Type, protocol: Protocol, wifi_only: bool) -> Result<Socket> {
 
 pub fn connect(addr: SocketAddrV4, wifi_only: bool) -> Result<TcpStream> {
     ensure!(
-        local(*addr.ip()) && addr.port() >= 1024,
+        reachable(*addr.ip()) && addr.port() >= 1024,
         "LAN の接続先が無効"
     );
     let socket = socket(Type::STREAM, Protocol::TCP, wifi_only)?;
@@ -255,7 +290,7 @@ pub struct Listener {
 #[cfg(test)]
 pub(crate) fn test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
-    // A TCP ephemeral port is not necessarily available for wildcard UDP
+    // A TCP ephemeral port is not necessarily available for UDP
     // (e.g. Windows port exclusions). Check both, using disjoint candidates
     // across parallel tests before their actual listeners start.
     static NEXT: AtomicU16 = AtomicU16::new(23000);
@@ -277,7 +312,7 @@ impl Listener {
         let port = tcp.local_addr()?.port();
         // Broadcast reception on Windows needs a wildcard socket. Only reply
         // on local networks for which we also have an active TCP listener.
-        let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))
+        let udp = UdpSocket::bind((udp_bind_addr(), port))
             .with_context(|| format!("UDP ポート {port} を使用できない"))?;
         udp.set_nonblocking(true)?;
         let mut bindings = Bindings {
@@ -365,7 +400,7 @@ fn targets() -> BTreeSet<Ipv4Addr> {
     // Directed broadcasts also cover multiple private adapters when a VPN
     // changes the default route. Never broadcast to a public subnet.
     let mut ips = BTreeSet::from([Ipv4Addr::LOCALHOST]);
-    if cfg!(test) {
+    if isolated() {
         return ips;
     }
     for (_, addr) in local_interfaces() {
@@ -392,11 +427,14 @@ fn search(
     unicast: Option<Ipv4Addr>,
     timeout: Duration,
 ) -> Result<Vec<Found>> {
-    ensure!(port >= 1024 && unicast.is_none_or(local), "検索先が無効");
+    ensure!(
+        port >= 1024 && unicast.is_none_or(reachable),
+        "検索先が無効"
+    );
     let query = request(host_id)?;
     let socket = socket(Type::DGRAM, Protocol::UDP, wifi_only)?;
-    socket.set_broadcast(unicast.is_none())?;
-    socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())?;
+    socket.set_broadcast(!isolated() && unicast.is_none())?;
+    socket.bind(&SocketAddrV4::new(udp_bind_addr(), 0).into())?;
     let socket = UdpSocket::from(socket);
     socket.set_read_timeout(Some(Duration::from_millis(50)))?;
     let destinations = unicast.map_or_else(targets, |ip| BTreeSet::from([ip]));
@@ -476,6 +514,25 @@ mod tests {
     const ID: &str = "cafe0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab";
     const OTHER: &str = "0000000000000000000000000000000000000000000000000000000000000000";
     const TICKET: &str = "a0b1c2d3e4f56789a0b1c2d3e4f56789";
+
+    #[test]
+    fn isolated_tests_never_listen_or_search_on_a_lan() {
+        let listener = Listener::bind(test_port()).unwrap();
+        let mut bindings = listener.bindings.lock().unwrap();
+        bindings.refresh(listener.port);
+        assert_eq!(bindings.tcp.len(), 1);
+        assert!(
+            bindings
+                .tcp
+                .values()
+                .all(|(_, tcp)| tcp.local_addr().unwrap().ip().is_loopback())
+        );
+        assert!(listener.udp.local_addr().unwrap().ip().is_loopback());
+        assert_eq!(targets(), BTreeSet::from([Ipv4Addr::LOCALHOST]));
+        let lan = Ipv4Addr::new(192, 168, 0, 1);
+        assert!(!reachable(lan));
+        assert!(!on_link(lan));
+    }
 
     #[test]
     fn address_policy() {

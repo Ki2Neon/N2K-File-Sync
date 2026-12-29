@@ -72,7 +72,7 @@ fn instant_updates_both_directions_without_waiting_for_a_fifteen_minute_tick() {
 }
 
 #[test]
-fn filter_is_per_target_negotiated_in_both_directions_and_changeable_after_pairing() {
+fn source_controls_independent_exclusions_per_target_on_each_connection() {
     let dir = tempdir().unwrap();
     let host = device(dir.path(), "host", port());
     let phone = device(dir.path(), "phone", port());
@@ -92,45 +92,45 @@ fn filter_is_per_target_negotiated_in_both_directions_and_changeable_after_pairi
     fs::create_dir(&elsewhere).unwrap();
     let other = item(&host, &elsewhere);
     host.set_gitignore(&h, true).unwrap();
+    phone.set_exclusions(&p, None, Some(true)).unwrap();
     assert!(!host.settings().target(&other).unwrap().gitignore);
     qr(&host, &h, &phone, Some(&p), Direction::Both);
-    assert!(!dst.join(".git").exists() && !dst.join("ignore.local").exists());
+    assert!(dst.join(".git/HEAD").exists() && !dst.join("ignore.local").exists());
     assert!(dst.join("keep.txt").exists() && !src.join("phone.local").exists());
-    assert!(
-        Settings::load(&host.platform)
-            .unwrap()
-            .target(&h)
-            .unwrap()
-            .gitignore
+    let settings = Settings::load(&phone.platform).unwrap();
+    let saved = settings.target(&p).unwrap();
+    assert!(saved.gitignore && !saved.exclude_git);
+    assert_eq!(saved.upstream().unwrap().peer, host.id);
+    assert!(phone.set_exclusions(&p, Some(false), Some(true)).is_err());
+    wait("settled before filter change", || {
+        settled(&host, &h) && settled(&phone, &p)
+    });
+    host.set_exclusions(&h, Some(false), Some(true)).unwrap();
+    wait("remote settings and newly allowed files", || {
+        let settings = phone.settings();
+        let target = settings.target(&p).unwrap();
+        !target.gitignore
+            && target.exclude_git
+            && dst.join("ignore.local").exists()
+            && src.join("phone.local").exists()
+            && settled(&host, &h)
+            && settled(&phone, &p)
+    });
+    fs::write(src.join(".git/HEAD"), "changed").unwrap();
+    fs::write(src.join("marker"), "ok").unwrap();
+    phone.request(&p).unwrap();
+    wait("second run", || {
+        dst.join("marker").exists() && settled(&host, &h) && settled(&phone, &p)
+    });
+    assert_eq!(
+        fs::read(dst.join(".git/HEAD")).unwrap(),
+        b"ref: refs/heads/main"
     );
-    phone.set_gitignore(&p, true).unwrap();
-    wait("remote preference", || {
-        host.settings().target(&h).unwrap().devices[0]
-            .remote_features
-            .unwrap()
-            .gitignore
+    host.set_exclusions(&h, None, Some(false)).unwrap();
+    wait("include git again", || {
+        fs::read(dst.join(".git/HEAD")).is_ok_and(|x| x == b"changed")
     });
-    host.set_gitignore(&h, false).unwrap();
-    wait("host preference", || {
-        !phone.settings().target(&p).unwrap().devices[0]
-            .remote_features
-            .unwrap()
-            .gitignore
-    });
-    assert!(!dst.join("ignore.local").exists() && !src.join("phone.local").exists());
-    phone.set_gitignore(&p, false).unwrap();
-    wait("include again", || {
-        dst.join("ignore.local").exists() && src.join("phone.local").exists()
-    });
-    wait("settled", || settled(&host, &h) && settled(&phone, &p));
-    host.set_gitignore(&h, true).unwrap();
-    wait("re-enable", || {
-        phone.settings().target(&p).unwrap().devices[0]
-            .remote_features
-            .unwrap()
-            .gitignore
-    });
-    assert_eq!(fs::read(dst.join("ignore.local")).unwrap(), b"left");
+    assert!(!host.settings().target(&other).unwrap().exclude_git);
     stop(host);
     stop(phone);
 }
@@ -201,19 +201,18 @@ fn new_targets_and_changes_to_existing_filters_commit_only_after_pairing() {
     let dir = tempdir().unwrap();
     let host = device(dir.path(), "host", port());
     let guest = device(dir.path(), "phone", port());
-    let new_host = host
-        .destination(Profile::new(&host.platform), false)
+    let mut new_host = host
+        .prepare(Profile::new(&host.platform), Kind::Folder, true)
         .unwrap();
     let new_guest = guest
-        .destination(Profile::new(&guest.platform), true)
+        .prepare(Profile::new(&guest.platform), Kind::Folder, false)
         .unwrap();
+    new_host.item.gitignore = true;
     let first_id = new_host.item.id.clone();
     let second_id = new_guest.item.id.clone();
-    host.offer_target(new_host.clone(), Method::Qr, Direction::Both, None)
+    host.offer_target(new_host.clone(), Method::Qr, None)
         .unwrap();
-    guest
-        .scan_target(Some(new_guest.clone()), false, None)
-        .unwrap();
+    guest.scan_target(Some(new_guest.clone()), None).unwrap();
     host.cancel_pair();
     guest.cancel_pair();
     assert!(host.settings().targets.is_empty() && guest.settings().targets.is_empty());
@@ -223,8 +222,7 @@ fn new_targets_and_changes_to_existing_filters_commit_only_after_pairing() {
     fs::write(src.join(".gitignore"), "*.secret\n").unwrap();
     fs::write(src.join("one.secret"), "stay").unwrap();
     fs::write(src.join("two.txt"), "copy").unwrap();
-    host.offer_target(new_host, Method::Qr, Direction::Both, None)
-        .unwrap();
+    host.offer_target(new_host, Method::Qr, None).unwrap();
     let text = code(&host);
     wait("server", || {
         lan::probe(
@@ -234,7 +232,7 @@ fn new_targets_and_changes_to_existing_filters_commit_only_after_pairing() {
         )
         .is_ok()
     });
-    guest.scan_target(Some(new_guest), false, None).unwrap();
+    guest.scan_target(Some(new_guest), None).unwrap();
     guest.scanned(format!("{}:127.0.0.1", text.rsplit_once(':').unwrap().0));
     wait("second frame", || {
         matches!(host.snapshot().1.pair, PairView::Show { second: true, .. })
@@ -246,17 +244,17 @@ fn new_targets_and_changes_to_existing_filters_commit_only_after_pairing() {
     });
     assert!(!dst.join("one.secret").exists());
     assert!(guest.settings().target(&second_id).unwrap().gitignore);
-    let candidate = host
-        .destination(Profile::new(&host.platform), true)
+    let mut candidate = host
+        .prepare(Profile::new(&host.platform), Kind::Folder, true)
         .unwrap();
     assert_eq!(candidate.item.id, first_id);
     assert!(candidate.item.gitignore);
-    host.offer_target(candidate, Method::Qr, Direction::Both, None)
-        .unwrap();
+    candidate.item.gitignore = false;
+    host.offer_target(candidate, Method::Qr, None).unwrap();
     host.cancel_pair();
-    assert!(!host.settings().target(&first_id).unwrap().gitignore);
+    assert!(host.settings().target(&first_id).unwrap().gitignore);
     let known = guest
-        .destination(Profile::new(&guest.platform), false)
+        .prepare(Profile::new(&guest.platform), Kind::Folder, false)
         .unwrap();
     assert!(known.item.gitignore);
     stop(host);
@@ -331,14 +329,10 @@ fn one_way_instant_sync_rechecks_newly_allowed_files_on_both_sides() {
     });
     let now = Instant::now();
     fs::write(src.join(".gitignore"), "/.gitignore\n").unwrap();
-    // A rule excluding itself stays local. The old rule on the receiver must
-    // continue to protect x.local independently until that rule too is lifted.
-    thread::sleep(SECOND);
-    assert!(!dst.join("x.local").exists());
-    fs::write(dst.join(".gitignore"), "/.gitignore\n").unwrap();
-    wait("local rule edited on receiver", || {
-        dst.join("x.local").exists()
-    });
+    // The sender stopped excluding x.local. The stale receiver rule must
+    // not veto the transfer, even though the new rule excludes itself.
+    wait("sender rule lifted", || dst.join("x.local").exists());
+    assert_eq!(fs::read(dst.join(".gitignore")).unwrap(), b"*.local\n");
     assert!(now.elapsed() < SECOND * 6);
     assert!(!src.join("private").exists());
     stop(host);
@@ -358,7 +352,7 @@ fn incoming_rule_update_triggers_one_way_reconciliation() {
     fs::write(src.join("x.local"), "newly permitted").unwrap();
     let a = add(&host);
     let b = add(&guest);
-    host.set_gitignore(&a, true).unwrap();
+    guest.set_gitignore(&b, true).unwrap();
     qr(&host, &a, &guest, Some(&b), Direction::Pc);
     assert!(!dst.join("x.local").exists());
     wait("initial rules applied", || {

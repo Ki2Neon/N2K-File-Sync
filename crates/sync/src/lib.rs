@@ -25,8 +25,14 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use crate::{disk::Root, history::History, plan::Plan, wire::Hello};
-pub use documents::{DocumentStage, DocumentTree};
+use crate::{
+    disk::Root,
+    history::History,
+    plan::{Plan, Resolution},
+    wire::Hello,
+};
+pub use disk::validate_destination_file;
+pub use documents::{DocumentStage, DocumentTree, validate_document_file};
 pub use gitignore::gitignore_ancestors;
 pub use names::component as validate_file_name;
 
@@ -45,6 +51,28 @@ pub enum Mode {
     GuestToHost = 2,
 }
 
+/// Settings chosen before pairing. The data source can be either end of the
+/// authenticated connection, independently of which endpoint listens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy {
+    pub source_is_host: bool,
+    pub exclude_git: bool,
+    pub prefer_source: bool,
+}
+
+/// A previously synchronized link to the same item on a shared relay.
+/// Both values come from the caller's local authenticated registration.
+#[derive(Clone, Debug)]
+pub struct Relay {
+    /// The shared relay's authenticated device ID and item ID, excluding the
+    /// pair-specific grant. This must identify the same item on both PCs.
+    pub item_id: String,
+    /// The exact Options::peer_id used for the relay, including its grant.
+    pub peer_id: String,
+    /// The last root reported by the relay in a successful session.
+    pub peer_root: [u8; 32],
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// An existing local file or folder. A file limits both peers to that name.
@@ -56,9 +84,13 @@ pub struct Options {
     pub peer_id: String,
     pub is_host: bool,
     pub mode: Mode,
-    /// Limit both directions to paths allowed by both peers' .gitignore files.
-    /// Either peer can enable this. Both must understand filtered transfers.
+    /// The source's .gitignore setting, agreed by both endpoints.
     pub gitignore: bool,
+    /// None retains the legacy exchange, including its combined exclusions.
+    pub policy: Option<Policy>,
+    /// Optional shared baseline for a direct connection. Never changes
+    /// the scope, credentials, or destination of the direct session.
+    pub relay: Option<Relay>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +116,8 @@ pub struct Progress {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
+    /// Opaque identifier for this peer's selected root, not a pathname.
+    pub peer_root: [u8; 32],
     /// A rule on either side excludes the selection itself (including a
     /// single file). No manifest or file data was exchanged in this case.
     pub excluded: bool,
@@ -257,14 +291,42 @@ fn run<S: Read + Write>(
     let remote = wire::exchange(&mut stream, host, |w| local.write(w), Hello::read)
         .context("相手と同期条件を交換できなかった")?;
     let selection = local.negotiate(&remote)?;
-    let history = History::open(options, &local, &remote)?;
-    let filtered = local.gitignore || remote.gitignore;
+    let mut history = History::open(options, &local, &remote)?;
+    let initial = history.negotiate(&mut stream, options, &local)?;
+    let resolution = Resolution {
+        mode: options.mode,
+        prefer_host: !initial
+            || options
+                .policy
+                .is_none_or(|p| p.prefer_source == p.source_is_host),
+    };
+    let gitignore = local.gitignore || remote.gitignore;
+    let source = options.policy.is_none_or(|p| p.source_is_host == host);
+    let agree_rules =
+        gitignore && options.policy.is_some() && options.mode == Mode::Both && selection.is_none();
+    let filter = gitignore::Filter {
+        read_rules: gitignore && (source || agree_rules),
+        source,
+        resolution: agree_rules.then_some(resolution),
+        exclude_git: options
+            .policy
+            .map_or(gitignore, |policy| policy.exclude_git),
+    };
+    let filtered = gitignore || filter.exclude_git;
     let (approved, peer_approved, checks) = if filtered {
-        let Some((ours, theirs, checks)) =
-            gitignore::select(&mut stream, host, &root, selection, &mut monitor)?
+        let Some((ours, theirs, checks)) = gitignore::select(
+            &mut stream,
+            host,
+            &root,
+            selection,
+            filter,
+            &history,
+            &mut monitor,
+        )?
         else {
             monitor.at(Phase::Finishing, "")?;
             return Ok(Summary {
+                peer_root: remote.id,
                 excluded: true,
                 ..Summary::default()
             });
@@ -286,7 +348,7 @@ fn run<S: Read + Write>(
         &mut stream,
         host,
         |w| wire::write_manifest(w, &mine, filtered, cancel),
-        |r| wire::read_manifest(r, selection, peer_approved, cancel),
+        |r| wire::read_manifest(r, selection, peer_approved, history.uses_relay(), cancel),
     )
     .context("ファイル一覧を交換できなかった")?;
     let (pc, guest) = if host {
@@ -310,9 +372,9 @@ fn run<S: Read + Write>(
             ),
         }
     }
-    let plan = Plan::build(options.mode, pc, guest, cancel)?;
+    let plan = Plan::build(resolution, pc, guest, cancel)?;
     wire::agree(&mut stream, host, &plan.fingerprint())?;
-    let result = transfer::execute(&mut stream, host, &root, &plan, &mut monitor)?;
+    let result = transfer::execute(&mut stream, host, &root, &plan, &mut monitor, remote.id)?;
     monitor.at(Phase::Finishing, "")?;
     let staged = history.stage(&plan, cancel)?;
     wire::agree(&mut stream, host, b"ready")?;

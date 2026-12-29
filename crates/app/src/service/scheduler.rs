@@ -228,7 +228,7 @@ impl Engine {
                 }
                 let key = (target.id.clone(), b.peer.clone());
                 let requested = data.schedule.requested.contains_key(&key);
-                if !data.prefs.resident && !requested {
+                if !requested && (!data.prefs.resident || data.schedule.priority.deferred(b, now)) {
                     continue;
                 }
                 let when = data.schedule.next.get(&key).copied();
@@ -344,7 +344,10 @@ impl Engine {
         match b.link {
             Link::Lan => {
                 ensure!(platform.lan, "ローカルネットワークを許可する");
-                let endpoints: Vec<_> = lan::parse(&b.address, b.port).into_iter().collect();
+                let endpoints: Vec<_> = lan::parse(&b.address, b.port)
+                    .into_iter()
+                    .filter(|a| b.via.is_none() || lan::on_link(*a.ip()))
+                    .collect();
                 let wifi = self.inner().prefs.wifi_only;
                 let (session, addr) = self.dial(&endpoints, b.port, &b.peer, wifi, &control)?;
                 self.resume(session, Some(addr), key, &control)
@@ -738,6 +741,10 @@ mod tests {
             peer: peer.into(),
             name: peer.into(),
             mobile: host,
+            via: None,
+            peer_root: None,
+            source: None,
+            prefer_source: true,
             host,
             remote: "remote".into(),
             grant: "grant".into(),

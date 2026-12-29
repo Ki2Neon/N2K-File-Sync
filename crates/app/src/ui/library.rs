@@ -2,48 +2,68 @@ use super::*;
 
 #[component]
 pub(super) fn Devices() -> Element {
-    let ui = use_context::<Ui>();
+    let mut ui = use_context::<Ui>();
     let prefs = ui.prefs.read();
     let mut devices = std::collections::BTreeMap::new();
     for t in &prefs.targets {
         for b in &t.devices {
-            devices.entry(&b.peer).or_insert(b);
+            let (latest, count, active) = devices.entry(&b.peer).or_insert((b, 0, false));
+            if b.last > latest.last {
+                *latest = b;
+            }
+            *count += 1;
+            *active |= t.enabled && b.enabled;
         }
+    }
+    let mut rows = devices.into_values().collect::<Vec<_>>();
+    rows.sort_by_cached_key(|(b, _, _)| b.name.to_lowercase());
+    let selected = ui.machine.read();
+    if let Some((b, count, _)) = rows.iter().find(|(b, _, _)| b.peer == *selected) {
+        return rsx! {
+            button { class:"plain back", onclick:move |_| ui.back(), {icon("back")} "戻る" }
+            div { class:"title-block",
+                span { class:"tile mint big", {icon(if b.mobile {"phone"} else {"computer"})} }
+                div { class:"grow", h1 { "{b.name}" } p { class:"path fingerprint", "{b.peer}" } }
+            }
+            section {
+                h2 { "同期対象" small { "{count}" } }
+                div { class:"list",
+                    for t in &prefs.targets {
+                        if t.binding(&b.peer).is_some() {
+                            DeviceItem { key:"{t.id}", target:t.clone(), peer:b.peer.clone() }
+                        }
+                    }
+                }
+            }
+        };
     }
     rsx! {
         div { class:"heading", h1 { "機器" } }
-        section {
-            h2 { "この端末" }
+        if rows.is_empty() {
+            div { class:"list start",
+                span { class:"tile subtle", {icon("devices")} }
+                h3 { "同期する機器はまだない" }
+                p { "「同期」からファイルかフォルダーを指定して登録できる。" }
+                button { class:"outline", onclick: move |_| ui.switch(Page::Home), "同期対象を開く" {icon("right")} }
+            }
+        } else {
             div { class:"list",
-                button { class:"row", onclick:move |_| ui.switch(Page::Settings),
-                    span { class:"tile", {icon(if MOBILE {"phone"} else {"computer"})} }
-                    span { class:"grow", strong { "{prefs.name}" } span { class:"sub", "同期対象 {prefs.targets.len()} 件" } }
-                    {icon("right")}
-                }
-            }
-        }
-        section {
-            h2 { "登録した機器" small { "{devices.len()}" } }
-            if devices.is_empty() {
-                div { class:"list start",
-                    span { class:"tile subtle", {icon("devices")} }
-                    h3 { "登録した機器はまだない" }
-                    p { "同期したいフォルダーやファイルから機器を追加できる。" }
-                    button { class:"outline", onclick: move |_| ui.switch(Page::Home), "同期対象を開く" {icon("right")} }
-                }
-            }
-            for (_, b) in devices {
-                div { class:"list machine", key:"{b.peer}",
-                    div { class:"row",
-                        span { class:"tile mint", {icon(if b.mobile {"phone"} else {"computer"})} }
-                        div { class:"grow",
-                            strong { "{b.name}" }
-                            span { class:"sub fingerprint", title:b.peer.clone(), {b.peer.chars().take(16).collect::<String>()} }
-                        }
-                    }
-                    for t in prefs.targets.iter() {
-                        if let Some(device)=t.binding(&b.peer) {
-                            DeviceItem { target:t.clone(), peer:device.peer.clone() }
+                for (b, count, active) in rows {
+                    {
+                        let peer = b.peer.clone();
+                        rsx! {
+                            button { class:"row machine", key:"{b.peer}", onclick:move |_| ui.machine.set(peer.clone()),
+                                span { class:"tile mint", {icon(if b.mobile {"phone"} else {"computer"})} }
+                                span { class:"grow",
+                                    strong { "{b.name}" }
+                                    span { class:"meta",
+                                        span { if b.mobile { "Android" } else { "PC" } }
+                                        span { "同期対象 {count} 件" }
+                                    }
+                                }
+                                if !active { span { class:"tag", "一時停止" } }
+                                {icon("right")}
+                            }
                         }
                     }
                 }
@@ -121,16 +141,24 @@ pub(super) fn HistoryRow(item: Entry) -> Element {
     } else {
         item.totals.caption()
     };
+    let t = &item.totals;
+    // Keep both counts visible on a phone even for a large initial sync.
+    let counts = if !bad
+        && !t.excluded
+        && (t.sent >= 100 || t.received >= 100 || (t.sent >= 10 && t.received >= 10))
+    {
+        format!("↑ {}　↓ {}", t.sent, t.received)
+    } else {
+        text.clone()
+    };
     let details = item.clone();
     rsx! {
-        button { class:"row", onclick: move |_| ui.modal.set(Modal::Entry(Box::new(details.clone()))),
-            span { class:if bad {"tile warn"} else {"tile mint"}, {icon(if bad {"alert"} else {"check"})} }
-            span { class:"grow",
-                strong { "{item.profile.label()}" }
-                span { class:"meta", span { "{item.peer}" } span { "{item.profile.link.label()}" } }
-                span { class:"sub", "{item.at}" }
-            }
-            span { class:if bad {"summary warn"} else {"summary"}, "{text}" }
+        button { class:"row history-row", onclick: move |_| ui.modal.set(Modal::Entry(Box::new(details.clone()))),
+            span { class:if bad {"warn"} else {"ok"}, {icon(if bad {"alert"} else {"check"})} }
+            strong { class:"cut", title:item.profile.label(), "{item.profile.label()}" }
+            span { class:"meta", span { title:item.peer.clone(), "{item.peer}" } span { "{item.profile.link.label()}" } }
+            time { "{item.at}" }
+            span { class:if bad {"summary cut warn"} else {"summary cut"}, title:text.clone(), aria_label:text, "{counts}" }
             {icon("right")}
         }
     }

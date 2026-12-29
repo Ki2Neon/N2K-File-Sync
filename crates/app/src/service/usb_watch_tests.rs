@@ -41,17 +41,19 @@ fn pair(dir: &Path) -> (Arc<Engine>, Arc<Engine>) {
         let b = add(&phone);
         let grant = random_hex(16).unwrap();
         let bind = |e: &Engine, other: &Engine, local: &str, remote: &str, host: bool| {
+            let remote_features = other.settings().target(remote).unwrap().features(!host);
             let mut data = e.inner();
             data.prefs.target_mut(local).unwrap().devices.push(Binding {
                 peer: other.id.clone(),
                 name: other.platform.device.clone(),
                 mobile: host,
+                via: None,
+                peer_root: None,
+                source: Some(host),
+                prefer_source: true,
                 remote: remote.to_owned(),
                 grant: grant.clone(),
-                remote_features: Some(Features {
-                    instant: !host,
-                    gitignore: false,
-                }),
+                remote_features: Some(remote_features),
                 host,
                 direction: Direction::Both,
                 link: Link::Usb,

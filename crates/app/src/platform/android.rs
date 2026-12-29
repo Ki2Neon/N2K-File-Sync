@@ -21,8 +21,9 @@ mod folders;
 pub use folders::{FolderMonitor, open_folder};
 mod tree;
 pub use tree::{
-    choose_folder, finish_folder, open_tree, retain_folders, take_folder_result, tree_label,
-    tree_path,
+    choose_folder, choose_inbox, finish_folder, inbox_authorized, inbox_exists, inbox_uri,
+    is_legacy_inbox, open_tree, prepare_inbox, retain_folders, take_folder_result, tree_label,
+    tree_path, validate_document_file,
 };
 
 static VM: OnceLock<JavaVM> = OnceLock::new();

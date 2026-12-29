@@ -218,6 +218,12 @@ mod phone {
                 .iter()
                 .position(|g| g == &b.grant)
                 .filter(|_| sent.contains(&b.grant));
+            if !data.schedule.requested.contains_key(&key)
+                && hint.is_none_or(|index| index >= notice.requested)
+                && data.schedule.priority.deferred(b, now)
+            {
+                continue;
+            }
             if due || (hint.is_some() && !data.schedule.failures.contains_key(&key)) {
                 // An explicit PC selection must win. Otherwise prefer the
                 // oldest deadline: one constantly changing directory should

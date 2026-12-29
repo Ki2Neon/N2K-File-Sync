@@ -1,13 +1,82 @@
 //! Android's picker returns a persisted content URI. The Kotlin provider
 //! resolves children through that grant and hands open descriptors to Rust.
-use std::{fs::File, io, os::fd::FromRawFd, path::PathBuf, sync::Arc};
+use std::{
+    fs::File,
+    io,
+    os::fd::FromRawFd,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use jni::objects::{GlobalRef, JString, JValue};
 use n2k_sync::{DocumentStage, DocumentTree};
 use serde::Deserialize;
 
-use super::{activity, call, device};
+use super::{action, activity, call, device};
+
+pub fn choose_inbox() -> Result<()> {
+    action("chooseInbox")
+}
+
+pub fn inbox_authorized() -> Result<bool> {
+    device(|env, app| Ok(env.call_method(app, "inboxAuthorized", "()Z", &[])?.z()?))
+}
+
+/// Create Documents/N2K inside the selected tree, then pin its permission.
+/// As for other picker results the caller still releases the temporary hold.
+pub fn prepare_inbox(grant: &str) -> Result<()> {
+    folder_action("prepareInbox", grant)
+}
+
+pub fn inbox_exists(name: &str) -> Result<bool> {
+    n2k_sync::validate_file_name(name)?;
+    device(|env, app| {
+        let name = env.new_string(name)?;
+        Ok(env
+            .call_method(
+                app,
+                "inboxExists",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&name)],
+            )?
+            .z()?)
+    })
+}
+
+/// A single file is restricted by Profile.selected directly in Documents/N2K.
+/// Only an explicit reuse decision can select an existing subdirectory.
+pub fn inbox_uri(child: Option<&str>, reuse: bool) -> Result<String> {
+    if let Some(name) = child {
+        n2k_sync::validate_file_name(name)?;
+    }
+    device(|env, app| {
+        let name = env.new_string(child.unwrap_or_default())?;
+        let uri = env
+            .call_method(
+                app,
+                "inboxUri",
+                "(Ljava/lang/String;Z)Ljava/lang/String;",
+                &[JValue::Object(&name), JValue::Bool(reuse.into())],
+            )?
+            .l()?;
+        Ok(env.get_string(&JString::from(uri))?.into())
+    })
+}
+
+pub fn is_legacy_inbox(path: &Path) -> Result<bool> {
+    device(|env, app| {
+        let path = env.new_string(path.to_str().context("保存先の場所を確認できない")?)?;
+        Ok(env
+            .call_method(
+                app,
+                "isLegacyInbox",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&path)],
+            )?
+            .z()?)
+    })
+}
 
 pub fn choose_folder(current: Option<&str>) -> Result<()> {
     activity(|env, app| {
@@ -80,7 +149,7 @@ fn tree_location(action: &str, uri: &str) -> Result<String> {
             .l()?;
         Ok(env.get_string(&JString::from(label))?.into())
     })
-    .context("同期フォルダーを開けない。「フォルダーを選択」で指定し直す")
+    .context("同期フォルダーを開けない。保存先とアクセス許可を確認する")
 }
 
 pub fn tree_label(uri: &str) -> Result<String> {
@@ -93,12 +162,22 @@ pub fn tree_path(uri: &str) -> Result<PathBuf> {
 }
 
 pub fn open_tree(uri: &str) -> Result<Arc<dyn DocumentTree>> {
+    provider(uri, "openTree")
+}
+
+/// A transfer in this directory may own a live replacement journal.
+/// Registration must never recover or modify it.
+pub fn validate_document_file(uri: &str, name: &str) -> Result<()> {
+    n2k_sync::validate_document_file(provider(uri, "openTreeForValidation")?, name)
+}
+
+fn provider(uri: &str, method: &str) -> Result<Arc<dyn DocumentTree>> {
     let provider = device(|env, app| {
         let tree = env.new_string(uri)?;
         let value = env
             .call_method(
                 app,
-                "openTree",
+                method,
                 "(Ljava/lang/String;)Lio/n2k/sync/DocumentTree;",
                 &[JValue::Object(&tree)],
             )?

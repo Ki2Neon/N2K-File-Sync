@@ -253,13 +253,18 @@ class MainActivity : WryActivity() {
         wakeRenderer()
     }
 
-    fun chooseFolder(current: String) = runOnUiThread {
+    fun chooseInbox() = openFolderPicker("", SharedInbox.DOCUMENTS)
+
+    fun chooseFolder(current: String) = openFolderPicker(current,
+        if (device.inboxAuthorized()) SharedInbox.ROOT else SharedInbox.DOCUMENTS)
+
+    private fun openFolderPicker(current: String, defaultId: String) = runOnUiThread {
         try {
             val initial = if (current.isEmpty()) {
-                DocumentsContract.buildDocumentUri(DocumentTree.STORAGE, "primary:Documents")
+                DocumentsContract.buildDocumentUri(DocumentTree.STORAGE, defaultId)
             } else {
                 val tree = current.toUri()
-                DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+                DocumentsContract.buildDocumentUriUsingTree(tree, DocumentTree.documentId(tree))
             }
             selectFolder.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
                 putExtra(Intent.EXTRA_LOCAL_ONLY, true)

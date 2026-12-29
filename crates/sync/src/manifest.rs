@@ -6,7 +6,7 @@ use crate::{
     BLOCK, Digest, Heartbeat, Monitor, Phase,
     disk::{Folder, Root},
     gitignore::Paths,
-    history::History,
+    history::{History, Previous},
     names,
 };
 
@@ -27,7 +27,7 @@ pub struct Record {
     pub size: u64,
     pub hash: Digest,
     pub blocks: Vec<Digest>,
-    pub previous: Option<Digest>,
+    pub previous: Previous,
     /// Only used for local mutation checks. Never used to decide equality.
     pub modified: Option<SystemTime>,
 }

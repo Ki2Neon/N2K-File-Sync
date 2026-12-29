@@ -62,12 +62,15 @@ impl Root {
         Ok(Self {
             id: blake3::derive_key("io.n2k.sync document tree root v1", uri.as_bytes()),
             selection: None,
-            base: Arc::new(Folder::Documents(DocumentFolder {
-                tree,
-                parent: String::new(),
-            })),
+            base: Arc::new(Folder::Documents(DocumentFolder::root(tree))),
         })
     }
+}
+
+/// Check a destination filename as in [`crate::validate_destination_file`],
+/// resolving only the direct child of the granted document tree.
+pub fn validate_document_file(tree: Arc<dyn DocumentTree>, name: &str) -> Result<()> {
+    Folder::Documents(DocumentFolder::root(tree)).validate_destination(name)
 }
 
 pub struct DocumentFolder {
@@ -76,6 +79,13 @@ pub struct DocumentFolder {
 }
 
 impl DocumentFolder {
+    fn root(tree: Arc<dyn DocumentTree>) -> Self {
+        Self {
+            tree,
+            parent: String::new(),
+        }
+    }
+
     pub fn child(&self, name: &str) -> Self {
         Self {
             tree: self.tree.clone(),

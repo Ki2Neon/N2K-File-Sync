@@ -107,7 +107,7 @@ impl ChangeClient {
         }
         if self.socket.is_none() {
             let s = socket(Type::DGRAM, Protocol::UDP, wifi_only)?;
-            s.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())?;
+            s.bind(&SocketAddrV4::new(udp_bind_addr(), 0).into())?;
             s.set_nonblocking(true)?;
             self.socket = Some(s.into());
         }
@@ -142,7 +142,10 @@ impl ChangeClient {
             }
         }
         for (grant, endpoint) in routes {
-            if self.pending.get(grant).is_some_and(|p| p.next > now) || changed.contains(grant) {
+            if !reachable(*endpoint.ip())
+                || self.pending.get(grant).is_some_and(|p| p.next > now)
+                || changed.contains(grant)
+            {
                 continue;
             }
             let query = message(request(None)?, grant, WATCH);

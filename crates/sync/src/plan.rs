@@ -14,6 +14,25 @@ use crate::{
     names,
 };
 
+/// Resolve ordinary files and the rule files used to select them identically.
+#[derive(Clone, Copy)]
+pub struct Resolution {
+    pub mode: Mode,
+    pub prefer_host: bool,
+}
+
+impl Resolution {
+    pub fn host_sends(self, host: Digest, guest: Digest, baseline: Option<Digest>) -> bool {
+        match self.mode {
+            Mode::HostToGuest => true,
+            Mode::GuestToHost => false,
+            Mode::Both if baseline == Some(host) => false,
+            Mode::Both if baseline == Some(guest) => true,
+            Mode::Both => self.prefer_host,
+        }
+    }
+}
+
 pub struct Job<'a> {
     pub source: &'a str,
     pub target: String,
@@ -88,6 +107,8 @@ impl<'a> Batch<'a> {
 
 #[derive(Default)]
 pub struct Plan<'a> {
+    /// Send the version that needs preserving before replacing that original.
+    pub host_first: bool,
     pub to_host: Batch<'a>,
     pub to_guest: Batch<'a>,
     pub skipped: u64,
@@ -98,11 +119,12 @@ pub struct Plan<'a> {
 
 impl<'a> Plan<'a> {
     pub fn build(
-        mode: Mode,
+        resolution: Resolution,
         host: &'a Manifest,
         guest: &'a Manifest,
         cancel: &AtomicBool,
     ) -> Result<Self> {
+        let mode = resolution.mode;
         let paths: BTreeSet<&str> = host
             .keys()
             .chain(guest.keys())
@@ -118,7 +140,10 @@ impl<'a> Plan<'a> {
                 "大文字・小文字や文字正規化で名前が重複する {path}"
             );
         }
-        let mut plan = Self::default();
+        let mut plan = Self {
+            host_first: mode == Mode::Both && !resolution.prefer_host,
+            ..Self::default()
+        };
         for path in paths {
             check(cancel)?;
             let (a, b) = (host.get(path), guest.get(path));
@@ -164,12 +189,8 @@ impl<'a> Plan<'a> {
                     host.hash
                 }
                 (Some(Entry::File(host)), Some(Entry::File(guest))) => {
-                    let baseline = host.previous.filter(|hash| guest.previous == Some(*hash));
-                    let host_sends = match mode {
-                        Mode::HostToGuest => true,
-                        Mode::GuestToHost => false,
-                        Mode::Both => baseline != Some(host.hash),
-                    };
+                    let baseline = host.previous.common(guest.previous);
+                    let host_sends = resolution.host_sends(host.hash, guest.hash, baseline);
                     let (from, to) = if host_sends {
                         (host, guest)
                     } else {
@@ -185,10 +206,13 @@ impl<'a> Plan<'a> {
                             plan.conflict_paths.push(copy.clone());
                         }
                         if mode == Mode::Both {
-                            // The guest sends the preserved version first. Only
-                            // then may the host send its version to the guest.
-                            plan.to_host.add(path, &copy, guest, None, None);
-                            plan.common.insert(copy.clone(), guest.hash);
+                            let batch = if host_sends {
+                                &mut plan.to_host
+                            } else {
+                                &mut plan.to_guest
+                            };
+                            batch.add(path, &copy, to, None, None);
+                            plan.common.insert(copy.clone(), to.hash);
                         }
                         Some(copy)
                     } else {
@@ -216,6 +240,9 @@ impl<'a> Plan<'a> {
                 .update(s.as_bytes());
         }
         let mut h = blake3::Hasher::new();
+        if self.host_first {
+            h.update(b"host-first");
+        }
         for batch in [&self.to_host, &self.to_guest] {
             h.update(&(batch.dirs.len() as u32).to_le_bytes());
             for dir in &batch.dirs {

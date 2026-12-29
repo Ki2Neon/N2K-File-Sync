@@ -33,23 +33,39 @@ fn contains(parent: &Path, child: &Path) -> bool {
     child.starts_with(parent)
 }
 
+fn root_metadata(path: &Path) -> Result<fs::Metadata> {
+    let md =
+        fs::symlink_metadata(path).context("選択したファイルまたはフォルダーが見つからない")?;
+    ensure!(
+        md.is_dir() || md.is_file(),
+        "リンクや特殊ファイルは選択できない"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            md.file_attributes() & 0x400 == 0,
+            "再解析ポイントは選択できない"
+        );
+    }
+    Ok(md)
+}
+
+/// Check a single filename in an existing native destination directory before
+/// saving the selection. Accept a missing child or an exact, readable regular
+/// file. This does not write anything or replace checks at synchronization time.
+pub fn validate_destination_file(root: &Path, name: &str) -> Result<()> {
+    ensure!(
+        root_metadata(root)?.is_dir(),
+        "保存先のフォルダーを選択する"
+    );
+    Folder::native(root)?.validate_destination(name)
+}
+
 impl Root {
     pub fn open(options: &Options) -> Result<Self> {
         ensure!(!options.peer_id.is_empty(), "相手の識別子が必要");
-        let md = fs::symlink_metadata(&options.root)
-            .context("選択したファイルまたはフォルダーが見つからない")?;
-        ensure!(
-            md.is_dir() || md.is_file(),
-            "リンクや特殊ファイルは選択できない"
-        );
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            ensure!(
-                md.file_attributes() & 0x400 == 0,
-                "再解析ポイントは選択できない"
-            );
-        }
+        let md = root_metadata(&options.root)?;
         let canonical = options.root.canonicalize()?;
         fs::create_dir_all(&options.state_dir)?;
         let state = options.state_dir.canonicalize()?;
@@ -188,6 +204,16 @@ impl Folder {
             Self::Native(folder) => Listing::Native(folder),
             Self::Documents(folder) => Listing::Documents(folder.entries()?),
         })
+    }
+
+    pub fn validate_destination(&self, name: &str) -> Result<()> {
+        names::component(name)?;
+        if self.listing()?.selected(name)? {
+            // Check the opened file too, e.g. for hard links or a provider
+            // entry which disappeared after the listing.
+            self.read_file(name)?;
+        }
+        Ok(())
     }
 
     /// Check for a newly created rule file without rebuilding the whole listing.

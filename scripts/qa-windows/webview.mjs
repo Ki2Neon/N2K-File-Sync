@@ -108,6 +108,56 @@ async function execute() {
         return direction.value;
       });
     case "destination": return evaluate(() => document.querySelector(".pairing-path .path")?.textContent || "");
+    case "setup": return evaluate(() => ({
+      actions: [...document.querySelectorAll(".welcome .row strong,.dialog .list .row strong")].map(e => e.innerText),
+      filters: [...document.querySelectorAll(".dialog .pair-filter .toggle")].map(e =>
+        [e.getAttribute("aria-label"),e.getAttribute("aria-checked")]),
+      direction: document.querySelector('.dialog select[aria-label="同期方向"]')?.value ?? null,
+      priority: document.querySelector('.dialog [aria-label="初回の優先端末"] .selected')?.innerText ?? null,
+      receiver: !!document.querySelector(".dialog .roles button:nth-child(2).selected"),
+      inherited: document.querySelectorAll(".target-settings .inherited").length,
+      editable: document.querySelectorAll(".target-settings .toggle").length,
+    }));
+    case "machines": return evaluate(() => [...document.querySelectorAll(".machine strong")].map(e => e.innerText));
+    case "compact": {
+      if (await evaluate(() => !document.querySelector(".history-row") ||
+          !!document.querySelector(".dialog,.qr,.code.output,input.code"))) {
+        throw Error("Expected history without any open dialogs");
+      }
+      const sizes = {};
+      try {
+        for (const width of [320, 360, 412, 781, 880]) {
+          await send("Emulation.setDeviceMetricsOverride", {
+            width, height: 686, deviceScaleFactor: 1, mobile: false,
+          });
+          await delay(180);
+          sizes[width] = await evaluate(() => [...document.querySelectorAll(".history-row")].map(row => {
+            const result = row.querySelector(".summary");
+            const time = row.querySelector("time");
+            const box = row.getBoundingClientRect();
+            const clipped = e => e.scrollWidth > e.clientWidth + 1;
+            return {
+              width: innerWidth, height: box.height,
+              overflow: clipped(row) || box.right > innerWidth || box.left < 0 || clipped(time),
+              result: result.innerText, clipped: clipped(result),
+              nameWidth: row.querySelector("strong").clientWidth,
+            };
+          }));
+          const { data } = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
+          writeFileSync(`history-${width}.png`, Buffer.from(data, "base64"));
+        }
+      } finally {
+        await send("Emulation.clearDeviceMetricsOverride");
+      }
+      return sizes;
+    }
+    case "detail": return evaluate(() => document.querySelector(".dialog")?.innerText);
+    case "history": return evaluate(() => [...document.querySelectorAll(".history-row")].map(e => ({
+      height: e.getBoundingClientRect().height,
+      overflow: e.scrollWidth > e.clientWidth + 1,
+      name: e.querySelector("strong").innerText,
+      result: e.querySelector(".summary").innerText,
+    })));
     case "code": return evaluate(() => document.querySelector(".code.output")?.innerText.trim());
     case "enter":
       await click("4 文字のコード");

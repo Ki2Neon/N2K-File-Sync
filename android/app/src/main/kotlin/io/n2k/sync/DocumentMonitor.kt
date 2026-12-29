@@ -42,7 +42,7 @@ internal class DocumentMonitor(context: Context) : Closeable {
             val file = if (item.isNull(2)) null else item.getString(2)
             try {
                 DocumentTree.label(resolver, tree)
-                val root = Directory(item.getString(0), tree, Docs.getTreeDocumentId(tree),
+                val root = Directory(item.getString(0), tree, DocumentTree.documentId(tree),
                     file, 0, item.getBoolean(3))
                 roots.add(root)
                 root.update(false)

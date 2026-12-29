@@ -9,17 +9,22 @@ use std::{
 use anyhow::{Result, bail, ensure};
 
 use crate::{
-    BUFFER, Digest, Mode, Options, check,
+    BUFFER, Digest, Mode, Options, Policy, check,
     disk::Root,
     gitignore::Paths,
+    history::Previous,
     manifest::{Budget, Entry, MAX_ENTRIES, Manifest, Record},
     names,
 };
 
 const MAGIC: &[u8; 8] = b"N2KFS\x01\r\n";
-// Old peers reject unknown modes before scanning. With the bit clear on both
-// sides, the entire exchange remains byte-compatible with protocol version 1.
+const POLICY_MAGIC: &[u8; 8] = b"N2KFS\x02\r\n";
+// Policy links negotiate the v2 flags. Legacy links retain the v1 marker and
+// original gitignore bit so unsupported peers still stop before scanning.
 const GITIGNORE: u8 = 0x80;
+const EXCLUDE_GIT: u8 = 0x40;
+const HOST_SOURCE: u8 = 0x20;
+const PREFER_SOURCE: u8 = 0x10;
 
 pub fn read<const N: usize>(r: &mut dyn Read) -> Result<[u8; N]> {
     let mut bytes = [0; N];
@@ -116,6 +121,7 @@ pub struct Hello {
     mode: Mode,
     selection: Option<String>,
     pub gitignore: bool,
+    policy: Option<Policy>,
 }
 
 impl Hello {
@@ -126,26 +132,51 @@ impl Hello {
             mode: options.mode,
             selection: root.selection.clone(),
             gitignore: options.gitignore,
+            policy: options.policy,
         }
     }
 
     pub fn write(&self, w: &mut dyn Write) -> Result<()> {
-        w.write_all(MAGIC)?;
-        let flags = if self.gitignore { GITIGNORE } else { 0 };
+        let mut flags = if self.gitignore { GITIGNORE } else { 0 };
+        if let Some(policy) = self.policy {
+            w.write_all(POLICY_MAGIC)?;
+            if policy.exclude_git {
+                flags |= EXCLUDE_GIT;
+            }
+            if policy.source_is_host {
+                flags |= HOST_SOURCE;
+            }
+            if policy.prefer_source {
+                flags |= PREFER_SOURCE;
+            }
+        } else {
+            w.write_all(MAGIC)?;
+        }
         w.write_all(&[u8::from(self.host), self.mode as u8 | flags])?;
         w.write_all(&self.id)?;
         write_name(w, self.selection.as_deref().unwrap_or(""))
     }
 
     pub fn read(r: &mut dyn Read) -> Result<Self> {
+        let magic = read::<8>(r)?;
         ensure!(
-            &read::<8>(r)? == MAGIC,
+            &magic == MAGIC || &magic == POLICY_MAGIC,
             "相手の同期プロトコルに対応していない"
         );
         let [host, mode] = read(r)?;
         ensure!(host <= 1, "端末の役割が不正");
         let gitignore = mode & GITIGNORE != 0;
-        let mode = match mode & !GITIGNORE {
+        let policy = (&magic == POLICY_MAGIC).then_some(Policy {
+            source_is_host: mode & HOST_SOURCE != 0,
+            exclude_git: mode & EXCLUDE_GIT != 0,
+            prefer_source: mode & PREFER_SOURCE != 0,
+        });
+        let flags = if policy.is_some() {
+            GITIGNORE | EXCLUDE_GIT | HOST_SOURCE | PREFER_SOURCE
+        } else {
+            GITIGNORE
+        };
+        let mode = match mode & !flags {
             0 => Mode::Both,
             1 => Mode::HostToGuest,
             2 => Mode::GuestToHost,
@@ -165,15 +196,28 @@ impl Hello {
             mode,
             selection,
             gitignore,
+            policy,
         })
     }
 
     pub fn negotiate<'a>(&'a self, other: &'a Self) -> Result<Option<&'a str>> {
         ensure!(self.host != other.host, "両端末が同じ役割になっている");
         ensure!(
+            self.policy == other.policy
+                && (self.policy.is_none() || self.gitignore == other.gitignore),
+            "同期元または同期設定が一致しない"
+        );
+        ensure!(
             self.mode == other.mode,
             "同期方向が一致しない。両端末で同じ方向を選択"
         );
+        if let Some(policy) = self.policy {
+            ensure!(
+                self.mode == Mode::Both
+                    || policy.source_is_host == (self.mode == Mode::HostToGuest),
+                "同期元と送信側が一致しない"
+            );
+        }
         if let (Some(a), Some(b)) = (&self.selection, &other.selection) {
             ensure!(
                 a == b,
@@ -181,6 +225,51 @@ impl Hello {
             );
         }
         Ok(self.selection.as_deref().or(other.selection.as_deref()))
+    }
+}
+
+/// Both links must be new to apply the initial priority. A relay comparison
+/// additionally requires matching freshness states and exact relay scope.
+pub fn history<S: Read + Write>(
+    stream: &mut BufReader<&mut S>,
+    host: bool,
+    new: bool,
+    relay: Option<Digest>,
+) -> Result<(bool, bool)> {
+    let mut state = [0u8; 34];
+    state[0] = u8::from(new);
+    if let Some(scope) = relay {
+        state[1] = 1;
+        state[2..].copy_from_slice(&scope);
+    }
+    let other = exchange(stream, host, |w| Ok(w.write_all(&state)?), read::<34>)?;
+    ensure!(other[0] <= 1 && other[1] <= 1, "同期履歴の状態が不正");
+    Ok((new && other[0] == 1, relay.is_some() && state == other))
+}
+
+impl Previous {
+    /// The low bit retains the v1 format. The second bit is only legal
+    /// after a successful relay-history negotiation.
+    pub fn flags(self) -> u8 {
+        u8::from(self.direct.is_some()) | (u8::from(self.relay.is_some()) << 1)
+    }
+
+    pub fn write(self, w: &mut dyn Write) -> Result<()> {
+        if let Some(hash) = self.direct {
+            w.write_all(&hash)?;
+        }
+        if let Some(hash) = self.relay {
+            w.write_all(&hash)?;
+        }
+        Ok(())
+    }
+
+    pub fn read(r: &mut dyn Read, flags: u8, relay: bool) -> Result<Self> {
+        ensure!(flags <= if relay { 3 } else { 1 }, "同期履歴の指定が不正");
+        Ok(Self {
+            direct: (flags & 1 != 0).then(|| read(r)).transpose()?,
+            relay: (flags & 2 != 0).then(|| read(r)).transpose()?,
+        })
     }
 }
 
@@ -199,12 +288,10 @@ pub fn write_manifest(
         match entry {
             Entry::Dir => w.write_all(&[0])?,
             Entry::File(file) => {
-                w.write_all(&[if file.previous.is_some() { 2 } else { 1 }])?;
+                w.write_all(&[1 + file.previous.flags()])?;
                 w.write_all(&file.size.to_le_bytes())?;
                 w.write_all(&file.hash)?;
-                if let Some(base) = &file.previous {
-                    w.write_all(base)?;
-                }
+                file.previous.write(w)?;
                 for chunk in file.blocks.chunks(1024) {
                     check(cancel)?;
                     w.write_all(chunk.as_flattened())?;
@@ -219,6 +306,7 @@ pub fn read_manifest(
     r: &mut dyn Read,
     selected: Option<&str>,
     approved: Option<Paths>,
+    relay: bool,
     cancel: &AtomicBool,
 ) -> Result<Manifest> {
     let count = u32::from_le_bytes(read(r)?) as usize;
@@ -263,11 +351,11 @@ pub fn read_manifest(
         );
         let entry = match kind {
             0 if selected.is_none() => Entry::Dir,
-            1 | 2 => {
+            1..=4 => {
                 let size = u64::from_le_bytes(read(r)?);
                 let count = budget.blocks(size)?;
                 let hash = read(r)?;
-                let previous = if kind == 2 { Some(read(r)?) } else { None };
+                let previous = Previous::read(r, kind - 1, relay)?;
                 let mut blocks = vec![[0u8; 32]; count];
                 for chunk in blocks.chunks_mut(1024) {
                     check(cancel)?;
@@ -342,6 +430,7 @@ mod tests {
             mode: Mode::GuestToHost,
             selection: None,
             gitignore: false,
+            policy: None,
         };
         let mut wire = Vec::new();
         hello.write(&mut wire)?;
@@ -361,18 +450,49 @@ mod tests {
     }
 
     #[test]
+    fn relay_history_requires_agreement_and_cannot_override_a_different_shared_base() -> Result<()>
+    {
+        let both = Previous {
+            direct: Some([5; 32]),
+            relay: Some([7; 32]),
+        };
+        let mut bytes = Vec::new();
+        both.write(&mut bytes)?;
+        assert!(Previous::read(&mut bytes.as_slice(), both.flags(), false).is_err());
+        assert!(Previous::read(&mut bytes.as_slice(), 4, true).is_err());
+        assert!(Previous::read(&mut &bytes[..63], both.flags(), true).is_err());
+        let remote = Previous::read(&mut bytes.as_slice(), both.flags(), true)?;
+        assert_eq!(remote.common(both), both.relay);
+        assert_eq!(
+            remote.common(Previous {
+                relay: Some([8; 32]),
+                ..both
+            }),
+            both.direct
+        );
+        assert_eq!(
+            remote.common(Previous {
+                direct: None,
+                relay: Some([8; 32])
+            }),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
     fn filtered_manifests_cannot_add_paths_or_change_types() -> Result<()> {
         let cancel = AtomicBool::new(false);
         let approved = || Some(Paths::from([("folder".to_owned(), true)]));
         let mut data = 1u32.to_le_bytes().to_vec();
         data.push(0);
-        let good = read_manifest(&mut data.as_slice(), None, approved(), &cancel)?;
+        let good = read_manifest(&mut data.as_slice(), None, approved(), false, &cancel)?;
         assert!(matches!(good.get("folder"), Some(Entry::Dir)));
         data[4] = 1;
         data.extend_from_slice(&[0; 40]);
-        assert!(read_manifest(&mut data.as_slice(), None, approved(), &cancel).is_err());
+        assert!(read_manifest(&mut data.as_slice(), None, approved(), false, &cancel).is_err());
         data[0] = 2;
-        assert!(read_manifest(&mut data.as_slice(), None, approved(), &cancel).is_err());
+        assert!(read_manifest(&mut data.as_slice(), None, approved(), false, &cancel).is_err());
         Ok(())
     }
 
@@ -392,10 +512,12 @@ mod tests {
             header(1, "file", 255),
             header(1, "partial", 1),
         ] {
-            assert!(read_manifest(&mut data.as_slice(), None, None, &cancel).is_err());
+            assert!(read_manifest(&mut data.as_slice(), None, None, false, &cancel).is_err());
         }
         let data = header(1, "injected", 0);
-        assert!(read_manifest(&mut data.as_slice(), Some("only"), None, &cancel).is_err());
-        assert!(read_manifest(&mut data.as_slice(), Some("injected"), None, &cancel).is_err());
+        assert!(read_manifest(&mut data.as_slice(), Some("only"), None, false, &cancel).is_err());
+        assert!(
+            read_manifest(&mut data.as_slice(), Some("injected"), None, false, &cancel).is_err()
+        );
     }
 }

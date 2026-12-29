@@ -9,6 +9,7 @@ mod documents;
 mod gitignore;
 mod history;
 pub mod inventory;
+mod lanes;
 mod manifest;
 mod names;
 mod plan;
@@ -37,6 +38,8 @@ pub use delta::{Delta, DeltaReport, IndexedFile};
 pub use disk::validate_destination_file;
 pub use documents::{DocumentStage, DocumentTree, validate_document_file};
 pub use gitignore::gitignore_ancestors;
+pub use history::restore_legacy_history;
+pub use lanes::{Duplex, Lane, LaneSetup};
 pub use names::component as validate_file_name;
 
 type Digest = [u8; 32];
@@ -44,6 +47,30 @@ const BUFFER: usize = 256 * 1024;
 const BLOCK: usize = 1024 * 1024;
 const CHECKPOINT_BLOCKS: usize = 64;
 const CHECKPOINT_BYTES: u64 = (CHECKPOINT_BLOCKS * BLOCK) as u64;
+
+// All syncs share a bounded pool. Keep rayon work out of the UI and
+// unrelated global executors, including nested BLAKE3 parallel hashing.
+fn hash_pool() -> Result<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    let _guard = START.lock().unwrap_or_else(|err| err.into_inner());
+    if POOL.get().is_none() {
+        let limit = if cfg!(target_os = "android") { 4 } else { 8 };
+        let threads = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(limit);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|n| format!("n2k-hash-{n}"))
+            .build()
+            .context("同期ワーカーを起動できない")?;
+        return Ok(POOL.get_or_init(|| pool));
+    }
+    POOL.get().context("同期ワーカーが未初期化")
+}
 
 /// Both endpoints must independently choose the same direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +264,7 @@ pub fn sync_selected<S: Read + Write>(
         None,
         report,
         cancel,
+        None,
     )
     .map(|(summary, _)| summary)
 }
@@ -274,6 +302,7 @@ pub fn sync_documents_selected<S: Read + Write>(
         None,
         report,
         cancel,
+        None,
     )
     .map(|(summary, _)| summary)
 }
@@ -301,9 +330,39 @@ pub fn sync_delta<S: Read + Write>(
         Some(delta),
         report,
         cancel,
+        None,
     )
 }
 
+/// Use only after both authenticated endpoints negotiated fast sync v1.
+/// USB callers supply a setup that returns no additional connections.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_fast<S: Read + Write>(
+    stream: &mut S,
+    options: &Options,
+    tree: Option<Arc<dyn DocumentTree>>,
+    selected: Option<&str>,
+    delta: &Delta,
+    report: impl Fn(Progress),
+    cancel: &AtomicBool,
+    lanes: &mut dyn LaneSetup,
+) -> Result<(Summary, DeltaReport)> {
+    run(
+        stream,
+        options,
+        || match tree {
+            Some(tree) => Root::documents(options, tree),
+            None => Root::open(options),
+        },
+        selected,
+        Some(delta),
+        report,
+        cancel,
+        Some(lanes),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run<S: Read + Write>(
     stream: &mut S,
     options: &Options,
@@ -312,8 +371,10 @@ fn run<S: Read + Write>(
     delta: Option<&Delta>,
     report: impl Fn(Progress),
     cancel: &AtomicBool,
+    lanes: Option<&mut dyn LaneSetup>,
 ) -> Result<(Summary, DeltaReport)> {
     let mut monitor = Monitor::new(&report, cancel);
+    let fast = lanes.is_some();
     monitor.at(Phase::Scanning, "")?;
     let mut root = open()?;
     if let Some(name) = selected {
@@ -376,7 +437,7 @@ fn run<S: Read + Write>(
     let filtered = gitignore || filter.exclude_git;
     let full = scope.is_none();
     let preapproved = filtered || !full;
-    let (approved, peer_approved, checks) = if preapproved {
+    let (approved, mut peer_approved, checks) = if preapproved {
         let Some((ours, theirs, checks)) = gitignore::select(
             &mut stream,
             host,
@@ -407,22 +468,79 @@ fn run<S: Read + Write>(
     } else {
         (None, None, gitignore::Checks::default())
     };
-    let mine = manifest::scan(&root, selection, approved, &history, &mut monitor, || {
-        wire::scan_status(&mut stream, host, false, cancel)
-    })?;
+    let can_send = match options.mode {
+        Mode::HostToGuest => host,
+        Mode::GuestToHost => !host,
+        Mode::Both => true,
+    };
+    let mut mine = manifest::scan(
+        &root,
+        selection,
+        approved,
+        &history,
+        &mut monitor,
+        &|path| {
+            fast && can_send
+                && peer_approved
+                    .as_ref()
+                    .is_none_or(|paths| !paths.contains_key(path))
+        },
+        || wire::scan_status(&mut stream, host, false, cancel),
+    )?;
+    let other = if fast {
+        checks.verify(&root, cancel, || {
+            wire::scan_status(&mut stream, host, false, cancel)
+        })?;
+        wire::scan_status(&mut stream, host, true, cancel)?;
+        let mut peer = wire::exchange(
+            &mut stream,
+            host,
+            |w| wire::write_manifest(w, &mine, preapproved, true, cancel),
+            |r| {
+                wire::read_manifest(
+                    r,
+                    selection,
+                    peer_approved.take(),
+                    history.uses_relay(),
+                    true,
+                    cancel,
+                )
+            },
+        )?;
+        manifest::resolve(&root, &mut mine, &mut peer, options, &mut monitor, || {
+            wire::scan_status(&mut stream, host, false, cancel)
+        })?;
+        Some(peer)
+    } else {
+        None
+    };
     monitor.progress.completed_files = 0;
     monitor.at(Phase::Comparing, "")?;
     checks.verify(&root, cancel, || {
         wire::scan_status(&mut stream, host, false, cancel)
     })?;
     wire::scan_status(&mut stream, host, true, cancel)?;
-    let theirs = wire::exchange(
-        &mut stream,
-        host,
-        |w| wire::write_manifest(w, &mine, preapproved, cancel),
-        |r| wire::read_manifest(r, selection, peer_approved, history.uses_relay(), cancel),
-    )
-    .context("ファイル一覧を交換できなかった")?;
+    let theirs = if let Some(mut peer) = other {
+        wire::digests(&mut stream, host, &mine, &mut peer, cancel)?;
+        peer
+    } else {
+        wire::exchange(
+            &mut stream,
+            host,
+            |w| wire::write_manifest(w, &mine, preapproved, false, cancel),
+            |r| {
+                wire::read_manifest(
+                    r,
+                    selection,
+                    peer_approved,
+                    history.uses_relay(),
+                    false,
+                    cancel,
+                )
+            },
+        )
+        .context("ファイル一覧を交換できなかった")?
+    };
     let (pc, guest) = if host {
         (&mine, &theirs)
     } else {
@@ -444,12 +562,13 @@ fn run<S: Read + Write>(
             ),
         }
     }
-    let plan = Plan::build(resolution, pc, guest, cancel)?;
-    let changed = history.merge(&plan, scope, cancel)?;
+    let mut plan = Plan::build(resolution, pc, guest, cancel)?;
+    history.validate(&plan, scope.as_ref(), cancel)?;
     wire::agree(&mut stream, host, &plan.fingerprint())?;
     let mut published = Vec::new();
-    let result = transfer::execute(
+    let result = lanes::execute(
         &mut stream,
+        lanes,
         host,
         &root,
         &plan,
@@ -458,6 +577,8 @@ fn run<S: Read + Write>(
         delta.map(|_| &mut published),
     )?;
     monitor.at(Phase::Finishing, "")?;
+    plan.resolve_deferred()?;
+    let changed = history.merge(&plan, scope, cancel)?;
     let staged = changed.then(|| history.stage(cancel)).transpose()?;
     wire::agree(&mut stream, host, b"ready")?;
     if let Some(staged) = staged {

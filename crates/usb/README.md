@@ -23,6 +23,7 @@ PC が USB ホストとなり、Android 端末を Android Open Accessory（AOA�
 - Google の VID `18D1` と PID `2D00`、`2D01`、`2D04`、`2D05` が対象。AOA インターフェース `FF/FF/00` の bulk IN/OUT を使い、ADB の `FF/42/01` には同期データを送らない。音声専用の組み合わせ `2D02`、`2D03` は除外する。[AOA 2.0 仕様](https://source.android.com/docs/core/interaction/accessories/aoa2)
 - Android 側は許可済みの `UsbManager.openAccessory()` から得たファイル記述子を Rust に一度だけ渡す。短い読み出しで転送の残りが失われるため、常に 16 KiB の受信バッファで読み、呼び出し元が要求しなかった分を保持する。[Android UsbManager](https://developer.android.com/reference/android/hardware/usb/UsbManager#openAccessory(android.hardware.usb.UsbAccessory))、[Android カーネルの実装](https://android.googlesource.com/kernel/common/+/android14-6.1/drivers/usb/gadget/function/f_accessory.c)
 - 送信は 1 回最大 16,383 バイト。転送末尾が必ず短い USB パケットになるよう分割し、ゼロ長パケット待ちを避ける。PC 側で送受信各 8 件、Android 側で送信 4 件までキューに入れる。送信ターンの末尾で `flush()` し、終了時は両側で TLS セッションを閉じる。
+- 同期中は TLS が暗号文を出力するたびに送信キューの完了を待つ処理を省く。方向切替と終了時には残りを待つ。PC は続きがある場合だけ 16,383 バイトを送る。末尾がちょうどこの長さのときは 16,382 バイトと 1 バイトに分割する。高速同期に合意した Android は 16,383 バイトを受け取ると、復号中に次の 1 件を同じバッファへ先読みする。機器登録中と旧版からの受信では先読みしない。
 - 両端で TLS の `finish()` を完了し、前回のストリームを破棄してから次の接続を開く。同じケーブルを維持したまま次の TLS 接続に進める。Android のアクセサリーは排他使用のため、同時には開けない。
 - 通常の入出力は最大 180 秒の無応答で打ち切る。`UsbStream::wait_for_peer()` を呼んだ待受側の初回受信だけ時間制限を外す。待受中も通信中もキャンセルは約 100 ms 間隔で確認する。Android カーネル内で既に停止している入出力はケーブルを抜くまで戻らない場合がある。この場合も呼び出し元には中止を返す。再接続できない場合は両端で中止し、ケーブルを抜き差しする。
 

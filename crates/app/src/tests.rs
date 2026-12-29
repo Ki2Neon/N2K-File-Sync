@@ -183,6 +183,71 @@ fn qr_roles(
 }
 
 #[test]
+fn authenticated_lanes_transfer_both_directions_and_close_with_primary() -> Result<()> {
+    let root = tempdir()?;
+    let host = device(root.path(), "host", port());
+    let guest = device(root.path(), "guest", port());
+    let h = add(&host);
+    let g = add(&guest);
+    let data = |blocks: usize| {
+        (0..blocks)
+            .flat_map(|i| vec![i as u8; 1024 * 1024])
+            .chain([87, 55, 2])
+            .collect::<Vec<_>>()
+    };
+    let a = data(5);
+    let b = data(4);
+    fs::write(host.platform.inbox.join("a"), &a)?;
+    fs::write(guest.platform.inbox.join("b"), &b)?;
+    // Exercise the full production connection path with small test files.
+    for engine in [&host, &guest] {
+        // Without background sync the listener must stay open for the
+        // active request, even after the registration offer is consumed.
+        engine.edit(|s| {
+            s.resident = false;
+            Ok(())
+        })?;
+        engine.lane_test.force.store(3, Ordering::Relaxed);
+    }
+    qr(&host, &h, &guest, Some(&g), Direction::Both);
+    for engine in [&host, &guest] {
+        assert_eq!(engine.lane_test.opened.load(Ordering::Relaxed), 3);
+        assert!(engine.settings().history[0].error.is_none());
+        assert!(engine.lanes.lock().unwrap().is_none());
+    }
+    assert!(fs::read(guest.platform.inbox.join("a"))? == a);
+    assert!(fs::read(host.platform.inbox.join("b"))? == b);
+    wait("all auxiliary sessions closed", || {
+        host.handshakes.load(Ordering::Acquire) == 0
+    });
+
+    // Leave only one listener slot. The primary gets it and the first
+    // auxiliary handshake fails. Both peers must agree to one stream.
+    host.handshakes.store(5, Ordering::Release);
+    fs::write(host.platform.inbox.join("fallback"), b"fallback")?;
+    host.request(&h)?;
+    guest.request(&g)?;
+    wait("fallback to the primary stream", || {
+        host.handshakes.load(Ordering::Acquire) == 5
+            && guest.platform.inbox.join("fallback").is_file()
+            && [&host, &guest].iter().all(|e| {
+                e.lane_test.opened.load(Ordering::Relaxed) == 0 && e.inner().task.is_none()
+            })
+    });
+    host.handshakes.store(0, Ordering::Release);
+    assert_eq!(
+        fs::read(guest.platform.inbox.join("fallback"))?,
+        b"fallback"
+    );
+    assert!(host.lanes.lock().unwrap().is_none());
+    assert_eq!(host.restore_legacy_history()?, 1);
+    assert_eq!(host.restore_legacy_history()?, 0);
+    stop(host);
+    stop(guest);
+    Ok(())
+}
+
+#[test]
 fn qr_bridge_forwards_changes_after_restart_without_simultaneous_pcs() {
     let root = tempdir().unwrap();
     let pa = port();

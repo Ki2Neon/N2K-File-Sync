@@ -307,7 +307,12 @@ impl Engine {
             }
             _ => (),
         }
-        Duration::from_millis(35)
+        // During lane setup the next TLS connection is already on its way.
+        if self.lanes.lock().unwrap().is_some() {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_millis(35)
+        }
     }
 
     fn next_action(&self) -> Option<Action> {
@@ -472,7 +477,8 @@ impl Engine {
                         ensure!(data.pair.is_none() && data.usb.is_none(), "USB を使用中");
                         data.usb = Some(control.clone());
                     }
-                    let result = platform::open_usb(control.stop.clone())
+                    let result = control
+                        .open_usb()
                         .and_then(|s| self.outgoing_usb(s, key, control));
                     self.inner().usb = None;
                     result

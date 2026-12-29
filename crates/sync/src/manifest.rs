@@ -1,9 +1,12 @@
-use std::{collections::BTreeMap, io::Read, time::SystemTime};
+use cap_fs_ext::MetadataExt;
+use std::{collections::BTreeMap, io::Read, sync::OnceLock, time::SystemTime};
+mod workers;
+use workers::Reads;
 
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    BLOCK, Digest, Heartbeat, Monitor, Phase,
+    BLOCK, Digest, Heartbeat, Monitor, Phase, check,
     disk::{Folder, Root},
     gitignore::Paths,
     history::{History, Previous},
@@ -23,7 +26,16 @@ pub enum Entry {
 }
 
 #[derive(Debug)]
+pub struct FileHashes {
+    pub hash: Digest,
+    pub blocks: Vec<Digest>,
+}
+
+#[derive(Debug)]
 pub struct Record {
+    // Only a file absent on the destination may acquire its hash during send.
+    pub deferred: Option<OnceLock<Box<FileHashes>>>,
+    pub identity: Option<(u64, u64)>,
     pub size: u64,
     pub hash: Digest,
     pub blocks: Vec<Digest>,
@@ -73,43 +85,53 @@ pub fn scan(
     approved: Option<Paths>,
     history: &History,
     monitor: &mut Monitor<'_>,
+    can_defer: &dyn Fn(&str) -> bool,
     mut heartbeat: impl FnMut() -> Result<()>,
 ) -> Result<Manifest> {
-    let mut scanner = Scanner {
-        manifest: Manifest::new(),
-        budget: Budget::default(),
-        history,
-        monitor,
-        heartbeat: Heartbeat::new(&mut heartbeat),
-        buffer: vec![0u8; BLOCK],
-    };
-    if let Some(approved) = approved {
-        scanner.approved(root, approved)?;
-    } else {
-        match selection {
-            Some(name) if root.base.listing()?.selected(name)? => {
-                scanner.budget.name(name)?;
-                scanner
-                    .file(&root.base, name, name)
-                    .with_context(|| format!("読み込み失敗 {name}"))?;
+    workers::with_reads(monitor.cancel, |reads| {
+        let mut scanner = Scanner {
+            manifest: Manifest::new(),
+            budget: Budget::default(),
+            history,
+            monitor,
+            heartbeat: Heartbeat::new(&mut heartbeat),
+            reads,
+            can_defer,
+        };
+        if let Some(approved) = approved {
+            scanner.approved(root, approved)?;
+        } else {
+            match selection {
+                Some(name) if root.base.listing()?.selected(name)? => {
+                    scanner.budget.name(name)?;
+                    scanner
+                        .file(&root.base, name, name)
+                        .with_context(|| format!("読み込み失敗 {name}"))?;
+                }
+                Some(_) => (),
+                None => scanner.folder(&root.base, "")?,
             }
-            Some(_) => (),
-            None => scanner.folder(&root.base, "")?,
         }
-    }
-    Ok(scanner.manifest)
+        scanner.reads.drain(
+            &mut scanner.manifest,
+            &mut scanner.heartbeat,
+            &mut *scanner.monitor,
+        )?;
+        Ok(scanner.manifest)
+    })
 }
 
-struct Scanner<'a, 'm> {
+struct Scanner<'a, 'm, 's, 'pool> {
     manifest: Manifest,
     budget: Budget,
     history: &'a History,
     monitor: &'a mut Monitor<'m>,
     heartbeat: Heartbeat<'a>,
-    buffer: Vec<u8>,
+    reads: Reads<'s, 'pool>,
+    can_defer: &'a dyn Fn(&str) -> bool,
 }
 
-impl Scanner<'_, '_> {
+impl Scanner<'_, '_, '_, '_> {
     fn tick(&mut self, path: &str) -> Result<()> {
         self.monitor.at(Phase::Scanning, path)?;
         self.heartbeat.tick()
@@ -162,41 +184,154 @@ impl Scanner<'_, '_> {
     }
 
     fn file(&mut self, folder: &Folder, name: &str, path: &str) -> Result<()> {
-        let mut file = folder.read_file(name)?;
+        let file = folder.read_file(name)?;
         let md = file.metadata()?;
         let size = md.len();
         let modified = md.modified().ok().map(|time| time.into_std());
-        let count = self.budget.blocks(size)?;
-        let mut blocks = Vec::with_capacity(count);
-        let mut hash = blake3::Hasher::new();
-        let mut remaining = size;
-        while remaining > 0 {
-            self.tick(path)?;
-            let n = remaining.min(BLOCK as u64) as usize;
-            let buf = &mut self.buffer[..n];
-            file.read_exact(buf)?;
-            hash.update(buf);
-            if count != 0 {
-                blocks.push(*blake3::hash(buf).as_bytes());
-            }
-            remaining -= n as u64;
-        }
-        let after = file.metadata()?;
-        ensure!(
-            size == after.len() && modified == after.modified().ok().map(|time| time.into_std()),
-            "走査中にファイルが変更された {path}"
-        );
-        self.manifest.insert(
-            path.to_owned(),
-            Entry::File(Record {
+        self.budget.blocks(size)?;
+        let previous = self.history.get(path)?;
+        // Native Windows reads exclude open writers (see Folder::read_file).
+        // A stable identity is checked again before and after sending. Providers
+        // and other platforms use the existing full scan and revalidation.
+        let stable = (self.can_defer)(path)
+            && cfg!(windows)
+            && matches!(folder, Folder::Native(_))
+            && modified.is_some()
+            && md.ino() != 0
+            && !name.eq_ignore_ascii_case(".gitignore");
+        let record = Record {
+            size,
+            hash: [0; 32],
+            blocks: Vec::new(),
+            previous,
+            modified,
+            identity: stable.then(|| (md.dev(), md.ino())),
+            deferred: stable.then(OnceLock::new),
+        };
+        self.manifest.insert(path.to_owned(), Entry::File(record));
+        if !stable {
+            self.reads.submit(
+                path,
+                file,
                 size,
-                hash: *hash.finalize().as_bytes(),
-                blocks,
-                previous: self.history.get(path),
-                modified,
-            }),
-        );
-        self.monitor.progress.completed_files += 1;
+                &mut self.manifest,
+                &mut self.heartbeat,
+                self.monitor,
+            )?;
+        }
         Ok(())
     }
+}
+
+/// The peer can only affect which approved files require a second pass.
+/// Neither the scope nor the direction can be expanded here.
+pub fn resolve(
+    root: &Root,
+    mine: &mut Manifest,
+    peer: &mut Manifest,
+    options: &crate::Options,
+    monitor: &mut Monitor<'_>,
+    mut heartbeat: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let send = |host| match options.mode {
+        crate::Mode::Both => true,
+        crate::Mode::HostToGuest => host,
+        crate::Mode::GuestToHost => !host,
+    };
+    for (path, entry) in peer.iter_mut() {
+        check(monitor.cancel)?;
+        if let Entry::File(file) = entry
+            && (!send(!options.is_host) || mine.contains_key(path))
+        {
+            file.deferred = None;
+        }
+    }
+    let mut beat = Heartbeat::new(&mut heartbeat);
+    workers::with_reads(monitor.cancel, |mut reads| {
+        let mut current = String::new();
+        let mut dir = root.base.clone();
+        // Only a peer entry can turn a deferred send into a comparison.
+        // Borrow the peer's keys instead of duplicating the entire path list.
+        for path in peer.keys() {
+            let Some(Entry::File(record)) = mine.get_mut(path) else {
+                continue;
+            };
+            if record.deferred.take().is_none() {
+                continue;
+            }
+            monitor.at(Phase::Scanning, path)?;
+            beat.tick()?;
+            let (parent, name) = names::split(path);
+            if current != parent {
+                dir = root.directory(parent)?;
+                parent.clone_into(&mut current);
+            }
+            let file = dir.read_file(name)?;
+            let md = file.metadata()?;
+            ensure!(
+                record.identity == Some((md.dev(), md.ino()))
+                    && record.size == md.len()
+                    && record.modified == md.modified().ok().map(|time| time.into_std()),
+                "走査中にファイルが変更された {path}"
+            );
+            reads.submit(path, file, record.size, mine, &mut beat, monitor)?;
+        }
+        reads.drain(mine, &mut beat, monitor)
+    })
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn native_new_files_skip_the_content_scan_but_existing_files_do_not() -> Result<()> {
+    use crate::{Mode, Options, wire::Hello};
+    use std::{fs, sync::atomic::AtomicBool};
+    let temp = tempfile::tempdir()?;
+    let opts = Options {
+        root: temp.path().join("files"),
+        state_dir: temp.path().join("state"),
+        is_host: true,
+        mode: Mode::Both,
+        gitignore: false,
+        policy: None,
+        relay: None,
+        peer_id: "other".into(),
+    };
+    fs::create_dir(&opts.root)?;
+    fs::write(opts.root.join("added"), b"new file")?;
+    fs::write(opts.root.join("both"), b"existing file")?;
+    let root = Root::open(&opts)?;
+    let hello = Hello::new(&opts, &root);
+    let history = History::open(&opts, &hello, &hello)?;
+    let cancel = AtomicBool::new(false);
+    let mut monitor = Monitor::new(&|_| {}, &cancel);
+    let mut mine = scan(&root, None, None, &history, &mut monitor, &|_| true, || {
+        Ok(())
+    })?;
+    // Only completed body reads count towards scanning progress.
+    assert_eq!(monitor.progress.completed_files, 0);
+    let mut peer = scan(
+        &root,
+        Some("both"),
+        None,
+        &history,
+        &mut monitor,
+        &|_| true,
+        || Ok(()),
+    )?;
+    resolve(&root, &mut mine, &mut peer, &opts, &mut monitor, || Ok(()))?;
+    assert_eq!(monitor.progress.completed_files, 1);
+    let Entry::File(new) = &mine["added"] else {
+        unreachable!()
+    };
+    assert!(
+        new.deferred
+            .as_ref()
+            .is_some_and(|slot| slot.get().is_none())
+    );
+    let Entry::File(existing) = &mine["both"] else {
+        unreachable!()
+    };
+    assert!(existing.deferred.is_none());
+    assert_eq!(&existing.hash, blake3::hash(b"existing file").as_bytes());
+    Ok(())
 }

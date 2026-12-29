@@ -50,10 +50,10 @@ enum Source {
 }
 
 impl Source {
-    fn open(self, root: &Root) -> Result<Arc<Folder>> {
+    fn open(&self, root: &Root) -> Result<Arc<Folder>> {
         match self {
-            Self::Ancestor(path) => Ok(Arc::new(Folder::native(&path)?)),
-            Self::Local(parent) => root.directory(&parent),
+            Self::Ancestor(path) => Ok(Arc::new(Folder::native(path)?)),
+            Self::Local(parent) => root.directory(parent),
         }
     }
 }
@@ -88,13 +88,13 @@ impl Checks {
     // A rule can change or appear while a large tree is being hashed. Recheck
     // before exchanging manifests or writing either destination.
     pub fn verify(
-        self,
+        &self,
         root: &Root,
         cancel: &AtomicBool,
         mut heartbeat: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         let mut pulse = Heartbeat::new(&mut heartbeat);
-        for source in self.absent {
+        for source in &self.absent {
             check(cancel)?;
             pulse.tick()?;
             ensure!(
@@ -102,12 +102,12 @@ impl Checks {
                 "走査中に .gitignore が追加された"
             );
         }
-        for (source, digest) in self.loaded {
+        for (source, digest) in &self.loaded {
             check(cancel)?;
             pulse.tick()?;
             let current = read_rules(source.open(root)?.as_ref())?;
             ensure!(
-                blake3::hash(&current).as_bytes() == &digest,
+                blake3::hash(&current).as_bytes() == digest,
                 "走査中に .gitignore が変更された"
             );
         }

@@ -16,6 +16,7 @@ use n2k_sync::{
 
 mod delta;
 mod documents;
+mod fast;
 mod gitignore;
 mod policy;
 

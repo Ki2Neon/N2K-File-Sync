@@ -84,8 +84,16 @@ impl DeltaReport {
                 path: path.to_owned(),
                 size: file.size,
                 modified,
-                hash: file.hash,
-                blocks: file.blocks.clone(),
+                hash: file
+                    .deferred
+                    .as_ref()
+                    .and_then(|v| v.get())
+                    .map_or(file.hash, |h| h.hash),
+                blocks: file
+                    .deferred
+                    .as_ref()
+                    .and_then(|v| v.get())
+                    .map_or_else(|| file.blocks.clone(), |h| h.blocks.clone()),
             })
             .collect();
         let checked = mine

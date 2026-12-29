@@ -187,6 +187,7 @@ fn connection(is_host: bool, local: Identity, provider: CryptoProvider) -> Resul
 pub(super) struct Channel<S> {
     tls: Connection,
     stream: S,
+    usb_batching: bool,
     pub peer_id: Id,
 }
 
@@ -237,8 +238,31 @@ impl<S: Read + Write> Channel<S> {
         Ok(Self {
             tls,
             stream,
+            usb_batching: false,
             peer_id,
         })
+    }
+
+    pub fn enable_usb_batching(&mut self) {
+        self.tls.set_buffer_limit(Some(256 * 1024));
+        self.usb_batching = true;
+    }
+
+    // Stream::write calls complete_io, which drains the underlying USB
+    // queue on every write. Submit ciphertext immediately, but keep the
+    // last packets in flight while rustls encrypts the next batch. An
+    // explicit flush, a read on UsbStream, or close still waits for them.
+    fn write_usb(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.tls.writer().write(buf)?;
+        while self.tls.wants_write() {
+            match self.tls.write_tls(&mut self.stream) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(n)
     }
 
     pub fn export<const N: usize>(&self, label: &[u8], context: &[u8]) -> Result<[u8; N]> {
@@ -283,6 +307,9 @@ impl<S: Read + Write> Read for Channel<S> {
 
 impl<S: Read + Write> Write for Channel<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.usb_batching {
+            return self.write_usb(buf);
+        }
         match &mut self.tls {
             Connection::Client(c) => Stream::new(c, &mut self.stream).write(buf),
             Connection::Server(c) => Stream::new(c, &mut self.stream).write(buf),

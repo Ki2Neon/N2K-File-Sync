@@ -1,17 +1,20 @@
-//! Each pair of authenticated endpoints and selected roots has its own
-//! baseline. Store hashed names and contents, plus per-link sync generations.
-//! Generations are only compared on the same endpoint, never against a clock.
+//! A baseline belongs to exactly one pair of authenticated endpoints and
+//! selected roots. Only generations on the same endpoint are comparable.
+//! The private inventory is deliberately never a substitute for this history.
+
+mod legacy;
+mod store;
+#[cfg(test)]
+mod tests;
 
 use std::{
-    collections::HashMap,
     fs::{File, OpenOptions},
-    io::{BufReader, ErrorKind, Read, Write},
+    io::{BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
 
 use anyhow::{Context, Result, ensure};
-use tempfile::NamedTempFile;
 
 use crate::{
     Digest, Options, Relay, check,
@@ -20,12 +23,8 @@ use crate::{
     plan::Plan,
     wire::{self, Hello},
 };
-
-const MAGIC: &[u8; 8] = b"N2KBASE1";
-const GENERATIONS: &[u8; 8] = b"N2KBASE2";
-const HEADER: usize = GENERATIONS.len() + 8 + 32 + 8;
-const RECORD: usize = 64;
-const MAX_SIZE: usize = HEADER + MAX_ENTRIES * RECORD + 32;
+pub use legacy::restore_legacy_history;
+use store::Store;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Previous {
@@ -41,63 +40,73 @@ impl Previous {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Observed {
     // Hash of this endpoint's exact registration and roots, never a path.
     key: Digest,
     generation: u64,
 }
 
-#[derive(Default)]
-struct Snapshot {
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Header {
     generation: u64,
     observed: Observed,
-    files: HashMap<Digest, Digest>,
+    entries: usize,
 }
 
 pub struct History {
-    _lock: File,
     path: PathBuf,
     // An empty, successfully committed selection is distinct from a new link.
-    direct: Option<Snapshot>,
-    relay: Option<Snapshot>,
+    direct: Option<Store>,
+    relay: Option<Store>,
     generation: Option<u64>,
     observed: Observed,
+    validated_count: Option<usize>,
+    // Drop database connections before releasing the cross-process lock.
+    _lock: File,
 }
+
+pub struct Staged(Store);
 
 fn baseline(dir: &Path, local: &Digest, remote: &Digest, peer: &str) -> PathBuf {
     let mut key = blake3::Hasher::new();
-    key.update(MAGIC)
+    key.update(legacy::MAGIC)
         .update(local)
         .update(remote)
         .update(peer.as_bytes());
     dir.join(format!("{}.bin", key.finalize().to_hex()))
 }
 
+fn lock_session(dir: &Path) -> Result<File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("session.lock"))?;
+    #[cfg(windows)]
+    lock.try_lock().context("この端末で別の同期を実行中")?;
+    // std::fs::File::try_lock returns Unsupported on Android.
+    #[cfg(unix)]
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .context("同期履歴をロックできない。他の同期を終了して再試行")?;
+    Ok(lock)
+}
+
 impl History {
     pub fn open(opts: &Options, local: &Hello, remote: &Hello) -> Result<Self> {
         let dir = opts.state_dir.join("sync");
         std::fs::create_dir_all(&dir)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join("session.lock"))?;
-        #[cfg(windows)]
-        lock.try_lock().context("この端末で別の同期を実行中")?;
-        // std::fs::File::try_lock returns Unsupported on Android.
-        #[cfg(unix)]
-        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .context("同期履歴をロックできない。他の同期を終了して再試行")?;
+        let lock = lock_session(&dir)?;
         let path = baseline(&dir, &local.id, &remote.id, &opts.peer_id);
         Ok(Self {
-            _lock: lock,
             path,
             direct: None,
             relay: None,
             generation: None,
             observed: Observed::default(),
+            validated_count: None,
+            _lock: lock,
         })
     }
 
@@ -107,13 +116,13 @@ impl History {
         opts: &Options,
         local: &Hello,
     ) -> Result<bool> {
-        // Delay reading the full snapshots until both peers agree there is
+        // Delay opening and migrating databases until both peers agree there is
         // work. Idle polls do not constitute a fresh comparison with a relay.
-        self.direct = load(&self.path).context("同期履歴を読み込めない")?;
+        self.direct = Store::load(&self.path).context("同期履歴を読み込めない")?;
         if opts.policy.is_none() {
             return Ok(false);
         }
-        let last = self.direct.as_ref().map_or(0, |s| s.generation);
+        let last = self.direct.as_ref().map_or(0, |s| s.header.generation);
         self.generation = Some(
             last.checked_add(1)
                 .context("同期履歴の世代が上限を超えた")?,
@@ -142,7 +151,7 @@ impl History {
         let dir = self.path.parent().context("履歴フォルダーがない")?;
         let path = baseline(dir, &local.id, &relay.peer_root, &relay.peer_id);
         ensure!(path != self.path, "直接接続を中継履歴として指定できない");
-        let Some(snapshot) = load(&path).context("中継先との同期履歴を読み込めない")?
+        let Some(snapshot) = Store::load(&path).context("中継先との同期履歴を読み込めない")?
         else {
             return Ok(None);
         };
@@ -157,11 +166,11 @@ impl History {
             .update(relay.peer_id.as_bytes());
         self.observed = Observed {
             key: *key.finalize().as_bytes(),
-            generation: snapshot.generation,
+            generation: snapshot.header.generation,
         };
         if let Some(last) = &self.direct
-            && (last.observed.key != self.observed.key
-                || last.observed.generation >= self.observed.generation)
+            && (last.header.observed.key != self.observed.key
+                || last.header.observed.generation >= self.observed.generation)
         {
             return Ok(None);
         }
@@ -173,127 +182,95 @@ impl History {
         self.relay.is_some()
     }
 
-    pub fn get(&self, path: &str) -> Previous {
+    pub fn get(&self, path: &str) -> Result<Previous> {
         let name = blake3::hash(path.as_bytes());
-        let lookup = |s: &Snapshot| s.files.get(name.as_bytes()).copied();
-        Previous {
-            direct: self.direct.as_ref().and_then(lookup),
-            relay: self.relay.as_ref().and_then(lookup),
-        }
+        let lookup = |s: &Option<Store>| match s {
+            Some(store) => store.get(name.as_bytes()),
+            None => Ok(None),
+        };
+        Ok(Previous {
+            direct: lookup(&self.direct)?,
+            relay: lookup(&self.relay)?,
+        })
     }
 
     pub fn exists(&self) -> Result<bool> {
         self.path.try_exists().context("同期履歴を確認できない")
     }
 
+    // Check the old rows and the *resulting* size before any files can be
+    // published. Keep the same SQLite read snapshot through the ready barrier.
+    pub fn validate(
+        &mut self,
+        plan: &Plan<'_>,
+        scope: Option<&Scope>,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let mut count = plan.common.len();
+        if let Some(old) = &self.direct {
+            if let Some(scope) = scope {
+                // Subtract previous values for the union of checked paths and
+                // generated conflict names. Untouched siblings stay in place.
+                let mut removed = 0;
+                for key in &scope.checked {
+                    check(cancel)?;
+                    removed += usize::from(old.get(key)?.is_some());
+                }
+                for path in plan.common.keys() {
+                    check(cancel)?;
+                    let key = blake3::hash(path.as_bytes());
+                    if !scope.checked.contains(key.as_bytes()) {
+                        removed += usize::from(old.get(key.as_bytes())?.is_some());
+                    }
+                }
+                count += old
+                    .header
+                    .entries
+                    .checked_sub(removed)
+                    .context("同期履歴の件数が不正")?;
+            } else {
+                old.visit(|_, _| check(cancel))?;
+            }
+        }
+        ensure!(
+            count <= MAX_ENTRIES,
+            "同期履歴の件数上限を超えた。全件を照合する"
+        );
+        self.validated_count = Some(count);
+        Ok(())
+    }
+
     pub fn merge(
         &mut self,
         plan: &Plan<'_>,
-        mut scope: Option<Scope>,
+        scope: Option<Scope>,
         cancel: &AtomicBool,
     ) -> Result<bool> {
-        // Retain the last common hashes of siblings outside a sparse scan.
-        let files = &mut self.direct.get_or_insert_with(Snapshot::default).files;
-        let mut changed = scope.is_none();
-        if changed {
-            files.clear();
-        }
-        for (path, hash) in &plan.common {
-            check(cancel)?;
-            let key = *blake3::hash(path.as_bytes()).as_bytes();
-            if let Some(scope) = &mut scope {
-                scope.checked.remove(&key);
-            }
-            changed |= files.insert(key, *hash) != Some(*hash);
-        }
-        if let Some(scope) = scope {
-            for key in scope.checked {
-                check(cancel)?;
-                changed |= files.remove(&key).is_some();
-            }
-        }
-        ensure!(
-            files.len() <= MAX_ENTRIES,
-            "同期履歴の件数上限を超えた。全件を照合する"
-        );
-        // The policy protocol also commits the observed relay generation.
-        Ok(changed || self.generation.is_some())
-    }
-
-    pub fn stage(&self, cancel: &AtomicBool) -> Result<NamedTempFile> {
-        let files = &self.direct.as_ref().context("同期履歴が未確定")?.files;
-        let mut bytes = Vec::with_capacity(HEADER + files.len() * RECORD + 32);
-        if let Some(generation) = self.generation {
-            bytes.extend_from_slice(GENERATIONS);
-            bytes.extend_from_slice(&generation.to_le_bytes());
-            bytes.extend_from_slice(&self.observed.key);
-            bytes.extend_from_slice(&self.observed.generation.to_le_bytes());
-        } else {
-            bytes.extend_from_slice(MAGIC);
-        }
-        for (path, hash) in files {
-            check(cancel)?;
-            bytes.extend_from_slice(path);
-            bytes.extend_from_slice(hash);
-        }
-        let sum = blake3::hash(&bytes);
-        bytes.extend_from_slice(sum.as_bytes());
-        let mut file = NamedTempFile::new_in(self.path.parent().context("履歴フォルダーがない")?)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        Ok(file)
-    }
-
-    pub fn commit(&self, file: NamedTempFile) -> Result<()> {
-        file.persist(&self.path)
-            .map_err(|e| e.error)
-            .context("同期履歴を保存できない")?;
-        Ok(())
-    }
-}
-
-fn load(path: &Path) -> Result<Option<Snapshot>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let mut bytes = Vec::new();
-    file.take(MAX_SIZE as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        (MAGIC.len() + 32..=MAX_SIZE).contains(&bytes.len()),
-        "不正な履歴形式"
-    );
-    let (body, sum) = bytes.split_at(bytes.len() - 32);
-    ensure!(blake3::hash(body).as_bytes() == sum, "履歴の整合性エラー");
-    let (generation, observed, records) = if let Some(mut records) = body.strip_prefix(GENERATIONS)
-    {
-        let generation = u64::from_le_bytes(wire::read(&mut records)?);
-        ensure!(generation > 0, "同期履歴の世代が不正");
-        let observed = Observed {
-            key: wire::read(&mut records)?,
-            generation: u64::from_le_bytes(wire::read(&mut records)?),
+        check(cancel)?;
+        let header = Header {
+            generation: self.generation.unwrap_or_default(),
+            observed: self.observed,
+            entries: self
+                .validated_count
+                .take()
+                .context("同期履歴の件数が未確認")?,
         };
-        (generation, observed, records)
-    } else {
-        (
-            0,
-            Observed::default(),
-            body.strip_prefix(MAGIC).context("不正な履歴形式")?,
-        )
-    };
-    ensure!(records.len().is_multiple_of(RECORD), "履歴サイズが不正");
-    let mut files = HashMap::with_capacity(records.len() / RECORD);
-    for entry in records.chunks_exact(RECORD) {
-        let (key, value) = entry.split_at(32);
-        ensure!(
-            files.insert(key.try_into()?, value.try_into()?).is_none(),
-            "履歴に重複がある"
-        );
+        if self.direct.is_none() {
+            self.direct = Some(Store::create(&self.path)?);
+        }
+        let store = self.direct.as_ref().context("同期履歴を開けない")?;
+        store.apply(plan, scope.map(|s| s.checked), header, cancel)
     }
-    Ok(Some(Snapshot {
-        generation,
-        observed,
-        files,
-    }))
+
+    pub fn stage(&mut self, cancel: &AtomicBool) -> Result<Staged> {
+        check(cancel)?;
+        Ok(Staged(self.direct.take().context("同期履歴が未確定")?))
+    }
+
+    pub fn commit(&self, staged: Staged) -> Result<()> {
+        staged
+            .0
+            .commit(&self.path)
+            .context("同期履歴を保存できない")
+    }
 }

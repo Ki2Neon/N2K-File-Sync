@@ -106,7 +106,7 @@ impl Rules {
             let listing = folder.listing()?;
             if listing.has_rules()? {
                 let (bytes, hash) = self.read(&folder, Source::Local(parent.clone()))?;
-                let previous = level.history.get(&names::join(parent, ".gitignore"));
+                let previous = level.history.get(&names::join(parent, ".gitignore"))?;
                 local.insert(parent.clone(), (Version { hash, previous }, bytes));
             }
             if let Listing::Documents(entries) = listing {

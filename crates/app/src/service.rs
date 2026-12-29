@@ -2,6 +2,7 @@
 //! lifetime dependency in the scheduler, transport or sync worker.
 mod direct;
 mod index;
+mod lanes;
 mod pairing;
 mod protocol;
 mod scheduler;
@@ -102,9 +103,20 @@ impl Status {
 #[derive(Clone, Default)]
 struct Control {
     stop: Arc<AtomicBool>,
+    #[cfg(target_os = "android")]
+    usb_read_ahead: Arc<AtomicBool>,
     socket: Arc<Mutex<Option<TcpStream>>>,
+    lanes: Arc<Mutex<Vec<std::sync::Weak<TcpStream>>>>,
 }
 impl Control {
+    #[cfg(target_os = "android")]
+    fn open_usb(&self) -> Result<n2k_usb::UsbStream> {
+        self.usb_read_ahead.store(false, Ordering::Release);
+        let mut stream = platform::open_usb(self.stop.clone())?;
+        stream.read_ahead_when(self.usb_read_ahead.clone());
+        Ok(stream)
+    }
+
     fn attach(&self, stream: &TcpStream) -> Result<()> {
         stream.set_nodelay(true)?;
         *self.socket.lock().unwrap() = Some(stream.try_clone()?);
@@ -120,7 +132,19 @@ impl Control {
     }
     fn cancel(&self) {
         self.stop.store(true, Ordering::Release);
+        self.shutdown();
+    }
+    fn shutdown(&self) {
         if let Some(socket) = self.socket.lock().unwrap().take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        for socket in self
+            .lanes
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter_map(|s| s.upgrade())
+        {
             let _ = socket.shutdown(Shutdown::Both);
         }
     }
@@ -341,6 +365,9 @@ pub struct Engine {
     port: u16,
     inner: Mutex<Inner>,
     transfer: Mutex<()>,
+    lanes: Mutex<Option<lanes::Pending>>,
+    #[cfg(all(test, not(target_os = "android")))]
+    lane_test: lanes::TestConfig,
     index: index::Index,
     changes: tokio::sync::watch::Sender<()>,
     workers: [OnceLock<thread::Thread>; 3],
@@ -413,6 +440,9 @@ impl Engine {
             workers: Default::default(),
             watch_revision: AtomicUsize::new(1),
             transfer: Mutex::new(()),
+            lanes: Mutex::new(None),
+            #[cfg(all(test, not(target_os = "android")))]
+            lane_test: Default::default(),
             handshakes: AtomicUsize::new(0),
             inner: Mutex::new(Inner {
                 prefs,

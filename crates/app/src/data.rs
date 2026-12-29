@@ -240,6 +240,8 @@ pub struct SyncPolicy {
 pub struct Features {
     #[serde(default)]
     pub delta: bool,
+    #[serde(default)]
+    pub fast_sync: u8,
     pub gitignore: bool,
     pub instant: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -378,6 +380,7 @@ impl Target {
     pub fn features(&self, instant: bool) -> Features {
         Features {
             delta: true,
+            fast_sync: 1,
             gitignore: self.gitignore,
             instant,
             policy: Some(self.policy()),

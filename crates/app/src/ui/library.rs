@@ -238,6 +238,13 @@ pub(super) fn Preferences() -> Element {
         section {
             h2 { "アプリ情報" }
             div { class:"list",
+                button { class:"row preference", onclick:move |_| ui.modal.set(Modal::RestoreHistory),
+                    {icon("clock")}
+                    span { class:"grow", strong { "共通履歴を旧形式に変換" }
+                        span { class:"sub", "この端末のアプリを旧版に戻すときに使用" }
+                    }
+                    {icon("right")}
+                }
                 div { class:"row preference", {icon("shield")}
                     div { class:"grow", strong { "端末間の暗号化" } p { class:"sub", "TLS 1.3 · X25519MLKEM768 · ML-DSA-65" } }
                 }

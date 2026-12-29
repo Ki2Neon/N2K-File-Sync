@@ -277,15 +277,12 @@ impl Index {
         let mut paths = Vec::new();
         let mut through = ack;
         let mut bytes = 0;
-        {
+        if !full {
             let mut stmt =
                 tx.prepare("SELECT seq,path FROM changes WHERE id=? AND seq>? ORDER BY seq")?;
             let mut rows = stmt.query(params![t.id, ack])?;
             while let Some(row) = rows.next()? {
                 through = row.get(0)?;
-                if full {
-                    continue;
-                }
                 let path: String = row.get(1)?;
                 bytes += path.len();
                 if path.is_empty()
@@ -298,10 +295,20 @@ impl Index {
                 {
                     full = true;
                     paths.clear();
+                    break;
                 } else {
                     paths.push(path);
                 }
             }
+        }
+        if full {
+            // Capture the same transaction's high water mark without visiting
+            // every queued path. Never acknowledge a later edit.
+            through = tx.query_row(
+                "SELECT coalesce(max(seq), ?2) FROM changes WHERE id=?1 AND seq>?2",
+                params![t.id, ack],
+                |row| row.get(0),
+            )?;
         }
         tx.execute(
             "INSERT OR REPLACE INTO links(id,grant_id,ack,interrupted,filtered) VALUES(?,?,?,1,?)",
@@ -726,20 +733,29 @@ impl Index {
             tree(&t.profile)?,
             t.profile.selected.as_deref(),
         )?;
-        let mut changed = false;
         let mut total = 0;
+        let mut results = Vec::with_capacity(rows.len());
         for (path, digest) in rows {
             yield_io(0)?;
             let result = inventory.digest(&path, |n| {
                 total += n;
                 yield_io(n)
             });
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction()?;
-            // A transient read error should never bury a candidate or block
-            // the remaining files. Leave the old digest and retry it soon.
             let verified = matches!(&result, Ok(Some(_)));
             let different = !matches!(&result,Ok(Some(hash)) if digest==hash);
+            results.push((path, digest, verified, different));
+            if total >= 16 * 1024 * 1024 {
+                break;
+            }
+        }
+        // A single durable commit per audit batch. All disk reads and
+        // waits happen outside the lock. Never supersede a newer digest.
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let mut changed = false;
+        for (path, digest, verified, different) in results {
+            // A transient read error should never bury a candidate or block
+            // the remaining files. Leave the old digest and retry it soon.
             let next = clock + if verified { DAY } else { 900 };
             let updated = tx.execute(
                 "UPDATE entries SET due=?, verified=CASE WHEN ? THEN ? ELSE verified END
@@ -750,16 +766,32 @@ impl Index {
                 note(&tx, &t.id, &path)?;
                 changed = true;
             }
-            tx.commit()?;
-            if total >= 16 * 1024 * 1024 {
-                break;
-            }
         }
+        tx.commit()?;
         Ok(changed)
     }
 }
 
 impl Engine {
+    pub fn restore_legacy_history(&self) -> Result<usize> {
+        let _gate = self
+            .transfer
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("同期の終了を待ってから変換する"))?;
+        {
+            let data = self.inner();
+            ensure!(
+                !data.prefs.resident,
+                "先にバックグラウンドでの自動同期をオフにする"
+            );
+            ensure!(
+                data.task.is_none() && data.pair.is_none() && data.schedule.requested.is_empty(),
+                "同期と機器登録を終了してから変換する"
+            );
+        }
+        n2k_sync::restore_legacy_history(&self.platform.state)
+    }
+
     fn set_patrol_error(&self, id: &str, error: Option<String>) {
         let mut data = self.inner();
         if data.status.patrol_errors.get(id) != error.as_ref() {

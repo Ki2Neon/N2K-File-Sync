@@ -13,6 +13,9 @@ const CONTROL_MAX: usize = 8192;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Hello {
+    Lane {
+        ticket: String,
+    },
     Pair {
         handle: String,
     },
@@ -38,7 +41,7 @@ enum Reply {
     Unavailable,
 }
 
-pub(super) fn send<S: Write, T: Serialize>(stream: &mut S, value: &T) -> Result<()> {
+pub(super) fn send<S: Write + ?Sized, T: Serialize>(stream: &mut S, value: &T) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
     ensure!(bytes.len() <= CONTROL_MAX, "登録情報が大きすぎる");
     stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
@@ -47,7 +50,7 @@ pub(super) fn send<S: Write, T: Serialize>(stream: &mut S, value: &T) -> Result<
     Ok(())
 }
 
-pub(super) fn read<S: Read, T: DeserializeOwned>(stream: &mut S) -> Result<T> {
+pub(super) fn read<S: Read + ?Sized, T: DeserializeOwned>(stream: &mut S) -> Result<T> {
     let mut header = [0; 4];
     stream.read_exact(&mut header)?;
     let size = u32::from_be_bytes(header) as usize;
@@ -134,7 +137,7 @@ pub(super) fn usb_route(data: &mut Inner, expected: &Key, peer: &str, now: Insta
 }
 
 impl Engine {
-    pub(super) fn incoming<S: Read + Write>(
+    pub(super) fn incoming<S: Read + Write + Send + 'static>(
         &self,
         stream: S,
         addr: Option<SocketAddrV4>,
@@ -185,6 +188,14 @@ impl Engine {
             hello = resume;
         }
         let (id, remote, grant, direction, remote_features) = match hello {
+            Hello::Lane { ticket } => {
+                return self.accept_lane(
+                    session,
+                    addr.context("USB では追加接続できない")?,
+                    control,
+                    &ticket,
+                );
+            }
             Hello::Pair { handle } => {
                 ensure!(selected_usb.is_none(), "登録済みの USB 端末を選択する");
                 return self.host_pair(&mut session, &handle, addr, control);
@@ -360,6 +371,9 @@ impl Engine {
         profile.address = addr.map(|a| a.ip().to_string()).unwrap_or_default();
         control.check()?;
         control.timeout(1800)?;
+        if device.link == Link::Usb {
+            session.enable_usb_batching();
+        }
         let started = Instant::now();
         let full;
         let recent = {
@@ -460,15 +474,39 @@ impl Engine {
                 let ticket = self
                     .index
                     .begin(&target, &device, gitignore, policy, full || cold)?;
-                let (summary, detail) = n2k_sync::sync_delta(
-                    &mut session,
-                    &options,
-                    index::tree(&profile)?,
-                    selected,
-                    &ticket.delta,
-                    report,
-                    &control.stop,
-                )?;
+                let tree = index::tree(&profile)?;
+                let (summary, detail) = if remote_features.is_some_and(|f| f.fast_sync == 1) {
+                    #[cfg(target_os = "android")]
+                    if device.link == Link::Usb {
+                        control.usb_read_ahead.store(true, Ordering::Release);
+                    }
+                    let mut setup = lanes::Setup {
+                        engine: self,
+                        control,
+                        device: &device,
+                        addr,
+                    };
+                    n2k_sync::sync_fast(
+                        &mut session,
+                        &options,
+                        tree,
+                        selected,
+                        &ticket.delta,
+                        report,
+                        &control.stop,
+                        &mut setup,
+                    )?
+                } else {
+                    n2k_sync::sync_delta(
+                        &mut session,
+                        &options,
+                        tree,
+                        selected,
+                        &ticket.delta,
+                        report,
+                        &control.stop,
+                    )?
+                };
                 session.finish().context("相手の転送完了を確認できない")?;
                 refresh_rules = gitignore && summary.received_rules;
                 if self.index.finish(ticket, &target, &detail, refresh_rules)? {

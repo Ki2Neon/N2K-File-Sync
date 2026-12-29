@@ -1,5 +1,20 @@
 # N2K の検証記録
 
+## 0.4.0 の配布版
+
+Windows x64 と Android の配布物をローカルでビルド。下記の過去の記録にある local APK は開発用署名で、今回の配布版とは署名が異なる。
+
+| 対象 | 確認結果 |
+| --- | --- |
+| Windows | NSIS インストーラーから取り出した `n2k.exe` と単体版の SHA-256 が一致。いずれも 0.4.0。Windows のコード署名は未実施 |
+| Android | `io.n2k.sync`、versionCode 5、arm64-v8a と x86_64。配布用 APK の署名を apksigner で検証。zipalign の 16 KiB 配置検査に合格。Android 15 x86_64 エミュレーターで新規インストール、起動、アイコン、画面操作を確認 |
+| テスト | Rust のワークスペーステストは最終実行で 290 件成功、4 件は既定で対象外。途中の実行で直接同期の経路切替試験が 1 回タイムアウト。単独 4 回と全体再実行では再現せず。Android lintRelease はエラー 0 件、警告 14 件 |
+| 紹介ページ | Chromium・Firefox・WebKit で幅 320〜1920 px の 15 通りを確認。PC・スマホ幅で 4 画面の切り替え、拡大、日数・容量の個別指定と併用、上限超過、初期化を確認 |
+
+Android の配布前試験で、初期画面の読み込みと更新キューの競合、破棄されたウィンドウ宛ての遅い初期化通知で異常終了を確認した。[Android 向けビルド処理](../scripts/android-renderer.ps1)で接続先の参照を更新キューから分離し、破棄済みウィンドウの通知を無視するよう修正した。Android 15 エミュレーターでコールド起動直後にジェスチャーと 3 ボタンのナビゲーションを切り替えたところ、修正前は 4 回中 3 回異常終了した。最終 APK では 4 回ともプロセスを維持した。ランチャー・アプリ・通知で新アイコンを確認した。
+
+紹介画像はサンプル用に用意した端末名・ファイル・履歴をアプリで表示したもの。Windows の転送画面は同一 PC 内でのループバック通信で、表示速度は実機間の転送性能を示さない。
+
 ## 手動同期の差分確認と Android の巡回
 
 2026 年 12 月 29 日。Windows 11 x64 と Android 15 x86_64 エミュレーターで確認した。下の旧版の「今すぐ同期」は全件確認だった。現在は「全件確認して同期」で同じ操作ができる。
@@ -102,7 +117,7 @@ cargo test --release -p n2k-sync --target-dir target/bench --test incremental_be
 
 Android 17 のエミュレーターでは最終 APK の起動、2 種類の同期対象と保存先の表示、Documents の許可、N2K フォルダーの作成、QR 画面への復帰まで確認した。カメラ許可画面の表示後、OS の `system_server` が画面の保存処理 `TaskSnapshotPersister` で停止した。N2K のプロセスに例外は記録されていない。OS の再起動後は作成したフォルダーが残り、アクセス許可は再要求された。Android 17 での許可の保持、QR 認証完了、実ファイル転送は未検証。Android 15 のエミュレーターでは登録と転送まで確認した。
 
-[機器一覧](../dist/devices.png) ・ [Android で同名フォルダーを確認](../dist/android-existing-folder.png) ・ [履歴 320 px](../dist/history-320.png) ・ [履歴 880 px](../dist/history-880.png)
+現行版の画面例　[機器一覧](assets/windows-devices.png) ・ [Android の履歴](assets/android-history.png) ・ [Windows の履歴](assets/windows-history.png)
 
 暗号化したループバックで 128 MiB のファイルを送った。初回の本体転送は 128 MiB、変更なしでは 0 B、1 バイトの変更では 1 MiB。残りの 127 MiB は受信側で再利用した。各 1 回の計測値は順に 457、61、200 ms。物理 LAN や実機の USB の速度を示す値ではない。
 
@@ -234,4 +249,4 @@ Windows x64 の release ビルドを使用。PC 内で TLS 接続を確立・承
 
 - Android ARM64 実機でのアプリ起動と端末固有のストレージ動作。実機の Wi-Fi で PC 検索と通信、切断時の復旧。
 - データ対応ケーブルで [WinUSB と AOA の切り替え](../crates/usb/README.md) を確認。初回認証、双方向のファイル照合、ケーブル切断と再接続、実効速度を確認する。
-- 配布用の署名と第三者によるセキュリティ監査は未実施。
+- Windows 版のコード署名と第三者によるセキュリティ監査は未実施。

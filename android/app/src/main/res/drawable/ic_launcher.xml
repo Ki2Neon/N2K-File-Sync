@@ -1,8 +1,10 @@
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="64dp" android:height="64dp" android:viewportWidth="64" android:viewportHeight="64">
-    <path android:fillColor="#4D50E6" android:pathData="M16,0H48Q64,0 64,16V48Q64,64 48,64H16Q0,64 0,48V16Q0,0 16,0"/>
-    <path android:strokeColor="#FFFFFF" android:strokeLineCap="round" android:strokeLineJoin="round"
-        android:strokeWidth="6" android:pathData="M13,38L13,29Q13,21 21,21H43L36,14M43,21L36,28"/>
-    <path android:strokeColor="#90F6DA" android:strokeLineCap="round" android:strokeLineJoin="round"
-        android:strokeWidth="6" android:pathData="M51,26V35Q51,43 43,43H21L28,50M21,43L28,36"/>
-</vector>
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/launcher_background" />
+    <foreground>
+        <inset android:drawable="@drawable/n2k" android:inset="18%" />
+    </foreground>
+    <monochrome>
+        <inset android:drawable="@drawable/ic_sync_notification" android:inset="18%" />
+    </monochrome>
+</adaptive-icon>

@@ -46,7 +46,7 @@ input,select{border:1px solid var(--edge);background:var(--surface);border-radiu
 select{cursor:pointer;text-overflow:ellipsis}
 input::placeholder{color:var(--dim)}
 .icon,.logo{display:inline-block;flex:none;vertical-align:middle}
-.logo>svg{width:100%;height:100%}
+.logo>svg{width:100%;height:100%;border-radius:25%}
 .primary,.destructive{background:var(--accent);color:white;box-shadow:var(--shadow)}
 .destructive{background:#bf392e}
 .outline{background:var(--surface);border:1px solid var(--edge)}

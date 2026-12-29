@@ -83,6 +83,10 @@ function Edit-N2kRendererSource([string]$Path, [string]$Source) {
             return $Source
         }
         'src\app.rs' {
+            # The old Activity can post "initialize" after window_destroyed.
+            # Only mount a WebView that still belongs to a live window.
+            $Source = $Source.Replace('        let view = self.webviews.get_mut(&id).unwrap();',
+                '        let Some(view) = self.webviews.get_mut(&id) else { return };')
             $window = '    pub fn window_destroyed(&mut self, id: WindowId) {'
             return $Source.Replace($window + [char]10 + '        self.webviews.remove(&id);', @'
     pub fn window_destroyed(&mut self, id: WindowId) {
@@ -92,6 +96,24 @@ function Edit-N2kRendererSource([string]$Path, [string]$Source) {
 '@)
         }
         'src\edits.rs' {
+            # Android may serve the WebView's initial document while Dioxus is
+            # mutating the edit queue. Reading the endpoint through that same
+            # RefCell panics. Keep the shared server (Arc<Mutex<_>>) outside it.
+            $Source = $Source.Replace('pub(crate) struct WryQueue {', @'
+pub(crate) struct WryQueue {
+    location: WebviewWebsocketLocation,
+'@)
+            $Source = $Source.Replace('    location: WebviewWebsocketLocation,' + [char]10 + '    websocket: EditWebsocket,', @'
+    webview_id: u32,
+    websocket: EditWebsocket,
+'@)
+            $Source = $Source.Replace('            inner: Rc::new(RefCell::new(WryQueueInner {', @'
+            location: WebviewWebsocketLocation { webview_id, server },
+            inner: Rc::new(RefCell::new(WryQueueInner {
+'@)
+            $Source = $Source.Replace('                location: WebviewWebsocketLocation { webview_id, server },', '                webview_id,')
+            $Source = $Source.Replace('myself.location.webview_id', 'myself.webview_id')
+            $Source = $Source.Replace('&self.inner.borrow().location', '&self.location')
             # The GUI may retain queue references past window destruction.
             # Dropping the sender wakes recv(); shutdown also wakes a worker
             # awaiting an acknowledgement on the old WebView's socket.
@@ -104,7 +126,7 @@ impl Drop for WryQueueInner {
 
 impl WryQueueInner {
     fn close(&self) {
-        let old = self.websocket.connections.write().unwrap().remove(&self.location.webview_id);
+        let old = self.websocket.connections.write().unwrap().remove(&self.webview_id);
         if let Some(WebviewConnectionState::Connected { socket, .. }) = old {
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }

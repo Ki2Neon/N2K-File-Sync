@@ -3,6 +3,7 @@ mod small;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
@@ -26,6 +27,12 @@ pub struct Published {
     pub version: Option<Digest>,
 }
 
+#[derive(Default)]
+pub struct PublicationLog {
+    pub files: Vec<Published>,
+    pub created_dirs: HashMap<String, Digest>,
+}
+
 pub fn execute<S: Read + Write>(
     stream: &mut BufReader<&mut S>,
     host: bool,
@@ -33,7 +40,7 @@ pub fn execute<S: Read + Write>(
     plan: &Plan<'_>,
     monitor: &mut Monitor<'_>,
     peer_root: Digest,
-    published: Option<&mut Vec<Published>>,
+    mut published: Option<&mut PublicationLog>,
 ) -> Result<Summary> {
     let (send, receive) = if host {
         (&plan.to_guest, &plan.to_host)
@@ -47,7 +54,14 @@ pub fn execute<S: Read + Write>(
         let (dir, name) = root.parent(path)?;
         dir.create_dir(name)
             .with_context(|| format!("フォルダーを作成できない {path}"))?;
+        // Missing identity disables later cleanup, not the transfer.
+        if let Some(log) = &mut published
+            && let Ok(Some(id)) = dir.directory_identity(name)
+        {
+            log.created_dirs.insert((*path).to_owned(), id);
+        }
     }
+    let published = published.map(|log| &mut log.files);
     let mut buffers = pipeline::Buffers::default();
     // A conflict copy must reach the preferred peer before the other
     // endpoint receives a replacement for its original.

@@ -44,6 +44,7 @@ pub(crate) struct Window {
     pub files: Vec<SourceFile>,
     pub absent: Vec<String>,
     pub receiver_existing: Vec<String>,
+    pub out_of_range_dirs: Vec<String>,
     pub reserved: HashSet<String>,
     missing: BTreeMap<String, HashSet<String>>,
 }
@@ -237,7 +238,16 @@ impl OneWay {
             .cloned()
             .collect();
         from.retain(|path, dir| selected.contains(path.as_str()) || (mirror_only && *dir));
-        to.retain(|path, _| from.contains_key(path));
+        // Capture only Git-approved receiver directories. An omitted name
+        // in the final manifest alone cannot distinguish an ignore rule.
+        let mut out_of_range_dirs = Vec::new();
+        to.retain(|path, dir| {
+            let keep = from.contains_key(path);
+            if !mirror_only && *dir && !keep {
+                out_of_range_dirs.push(path.clone());
+            }
+            keep
+        });
         // Names outside this comparison still occupy their locations. In
         // particular they must never be picked as generated backup names.
         for path in from.keys() {
@@ -248,6 +258,7 @@ impl OneWay {
             files,
             absent,
             receiver_existing,
+            out_of_range_dirs,
             reserved: names_seen,
             missing,
         })

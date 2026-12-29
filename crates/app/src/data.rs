@@ -268,12 +268,30 @@ impl SendRules {
     }
 }
 
+/// Per-setting counters for this grant. A change of capacity at one end
+/// must not overwrite a simultaneous retention choice at the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RangeRevision {
+    days: u64,
+    max_bytes: u64,
+    mirror_deletes: u64,
+    keep_expired: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedRange {
+    revision: RangeRevision,
+    keep_expired: bool,
+}
+
 /// Last preferences received over the authenticated channel. None on 0.2 peers.
 /// Hints used by the scheduler and UI, never a substitute for negotiation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Features {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub one_way: Option<SendRules>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_range: Option<SharedRange>,
     #[serde(default)]
     pub delta: bool,
     #[serde(default)]
@@ -328,6 +346,8 @@ pub struct Binding {
     pub rules: SendRules,
     #[serde(default)]
     pub keep_expired: bool,
+    #[serde(default)]
+    pub range_revision: RangeRevision,
     pub peer: String,
     pub name: String,
     pub mobile: bool,
@@ -367,12 +387,79 @@ impl Binding {
         self.enabled && !self.via.as_ref().is_some_and(|v| v.restricted)
     }
 
-    pub fn advertised(&self) -> SendRules {
-        if self.sends() {
-            self.rules
-        } else {
-            SendRules::default()
+    pub fn set_range(&mut self, rules: SendRules, keep: bool) -> Result<()> {
+        rules.validate()?;
+        let mut revision = self.range_revision;
+        for (counter, changed) in [
+            (&mut revision.days, rules.days != self.rules.days),
+            (
+                &mut revision.max_bytes,
+                rules.max_bytes != self.rules.max_bytes,
+            ),
+            (
+                &mut revision.mirror_deletes,
+                rules.mirror_deletes != self.rules.mirror_deletes,
+            ),
+            (&mut revision.keep_expired, keep != self.keep_expired),
+        ] {
+            if changed {
+                *counter = counter
+                    .checked_add(1)
+                    .context("同期範囲の更新回数が上限に達した")?;
+            }
         }
+        self.range_revision = revision;
+        self.rules = rules;
+        self.keep_expired = keep;
+        Ok(())
+    }
+
+    /// Both endpoints resolve from the two authenticated snapshots before
+    /// scanning. At revision zero the original owners supply migration values.
+    pub fn reconcile_range(&mut self, peer: Option<Features>) -> Result<()> {
+        let remote = peer.and_then(|f| f.one_way);
+        let Some(shared) = peer.and_then(|f| f.shared_range) else {
+            // A legacy sender cannot honor a receiver's changes, and an old
+            // receiver cannot apply a sender's retention choice.
+            let r = self.range_revision;
+            ensure!(
+                if self.sends() {
+                    r.keep_expired == 0
+                } else {
+                    r.days == 0 && r.max_bytes == 0 && r.mirror_deletes == 0
+                },
+                "同期範囲を両端で変更するには相手の N2K も更新する"
+            );
+            if !self.sends() {
+                self.rules = remote.unwrap_or_default();
+            }
+            return self.rules.validate();
+        };
+        let rules = remote.context("相手の同期範囲が不正")?;
+        rules.validate()?;
+        let sender = self.sends();
+        let rev = &mut self.range_revision;
+        let other = shared.revision;
+        // Equal counters can reflect offline edits. Keep the sender's
+        // selection and the receiver's retention choice in that case.
+        fn adopt(local: &mut u64, peer: u64, prefer_peer: bool) -> bool {
+            let take = peer > *local || (peer == *local && prefer_peer);
+            *local = (*local).max(peer);
+            take
+        }
+        if adopt(&mut rev.days, other.days, !sender) {
+            self.rules.days = rules.days;
+        }
+        if adopt(&mut rev.max_bytes, other.max_bytes, !sender) {
+            self.rules.max_bytes = rules.max_bytes;
+        }
+        if adopt(&mut rev.mirror_deletes, other.mirror_deletes, !sender) {
+            self.rules.mirror_deletes = rules.mirror_deletes;
+        }
+        if adopt(&mut rev.keep_expired, other.keep_expired, sender) {
+            self.keep_expired = shared.keep_expired;
+        }
+        Ok(())
     }
     pub fn sends(&self) -> bool {
         match self.direction {
@@ -451,12 +538,25 @@ impl Target {
     pub fn features(&self, instant: bool) -> Features {
         Features {
             one_way: Some(SendRules::default()),
+            shared_range: None,
             delta: true,
             fast_sync: 1,
             gitignore: self.gitignore,
             instant,
             policy: Some(self.policy()),
         }
+    }
+
+    pub fn resume_features(&self, instant: bool, binding: &Binding) -> Features {
+        let mut features = self.features(instant);
+        if self.directory() && binding.direction != Direction::Both && binding.via.is_none() {
+            features.one_way = Some(binding.rules);
+            features.shared_range = Some(SharedRange {
+                revision: binding.range_revision,
+                keep_expired: binding.keep_expired,
+            });
+        }
+        features
     }
 
     pub fn policy(&self) -> SyncPolicy {

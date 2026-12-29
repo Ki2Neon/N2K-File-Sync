@@ -1,33 +1,58 @@
 use super::*;
 use crate::data::{Binding, SendRules};
 
-const GB: u64 = 1_000_000_000;
-
-fn gigabytes(bytes: u64) -> String {
-    if bytes.is_multiple_of(GB) {
-        return (bytes / GB).to_string();
-    }
-    format!("{}.{:09}", bytes / GB, bytes % GB)
-        .trim_end_matches('0')
-        .into()
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CapacityUnit {
+    label: &'static str,
+    bytes: u64,
 }
 
-// Parse decimal GB without rounding up a user's limit.
-fn parse_gb(input: &str) -> Option<u64> {
-    let (n, fraction) = input.split_once('.').unwrap_or((input, ""));
-    if fraction.len() > 9 || !input.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return None;
+const MB: CapacityUnit = CapacityUnit {
+    label: "MB",
+    bytes: 1_000_000,
+};
+const GB: CapacityUnit = CapacityUnit {
+    label: "GB",
+    bytes: 1_000 * MB.bytes,
+};
+
+impl CapacityUnit {
+    fn for_bytes(bytes: u64) -> Self {
+        if bytes < GB.bytes { MB } else { GB }
     }
-    let integral = if n.is_empty() {
-        0
-    } else {
-        n.parse::<u64>().ok()?
-    };
-    let tail = format!("{fraction:0<9}").parse::<u64>().ok()?;
-    integral
-        .checked_mul(GB)?
-        .checked_add(tail)
-        .filter(|v| *v != 0)
+
+    fn digits(self) -> usize {
+        self.bytes.ilog10() as usize
+    }
+
+    fn format(self, bytes: u64) -> String {
+        let whole = bytes / self.bytes;
+        let remainder = bytes % self.bytes;
+        if remainder == 0 {
+            return whole.to_string();
+        }
+        format!("{whole}.{remainder:0width$}", width = self.digits())
+            .trim_end_matches('0')
+            .into()
+    }
+
+    // Concatenate the decimal digits, padding the fraction down to one byte.
+    fn parse(self, input: &str) -> Option<u64> {
+        let (whole, fraction) = input.split_once('.').unwrap_or((input, ""));
+        let width = self.digits();
+        if fraction.len() > width
+            || !whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        format!("{whole}{fraction:0<width$}")
+            .parse()
+            .ok()
+            .filter(|n| *n != 0)
+    }
 }
 
 fn summary(rules: SendRules) -> String {
@@ -36,7 +61,8 @@ fn summary(rules: SendRules) -> String {
         values.push(format!("直近{n}日"));
     }
     if let Some(n) = rules.max_bytes {
-        values.push(format!("最大{} GB", gigabytes(n)));
+        let unit = CapacityUnit::for_bytes(n);
+        values.push(format!("最大{} {}", unit.format(n), unit.label));
     }
     if rules.mirror_deletes {
         values.push("削除も同期".into());
@@ -64,10 +90,13 @@ pub(super) fn SendOptions(mut rules: Signal<SendRules>, mut valid: Signal<bool>)
     let days_on = use_signal(|| rules.peek().days.is_some());
     let cap_on = use_signal(|| rules.peek().max_bytes.is_some());
     let mut days = use_signal(|| rules.peek().days.unwrap_or(30).to_string());
-    let mut cap = use_signal(|| gigabytes(rules.peek().max_bytes.unwrap_or(10 * GB)));
+    let initial = rules.peek().max_bytes.unwrap_or(10 * GB.bytes);
+    let mut unit = use_signal(|| CapacityUnit::for_bytes(initial));
+    let mut cap = use_signal(|| unit.peek().format(initial));
+    let current = unit();
     use_effect(move || {
         let d = days_on().then(|| days().parse::<u32>().unwrap_or_default());
-        let size = cap_on().then(|| parse_gb(&cap()).unwrap_or_default());
+        let size = cap_on().then(|| unit().parse(&cap()).unwrap_or_default());
         let next = SendRules {
             days: d,
             max_bytes: size,
@@ -80,7 +109,7 @@ pub(super) fn SendOptions(mut rules: Signal<SendRules>, mut valid: Signal<bool>)
         div { class:"one-way",
             h3 { "同期する項目" }
             Switch { label:"削除", on: mirror }
-            p { class:"hint", "この端末で削除したファイルを相手側でも削除する。" }
+            p { class:"hint", "送信元で削除したファイルを受信側でも削除する。対象はこの同期で作成した未編集のファイルだけ。" }
             h3 { "最新のファイルのみ同期" }
             Switch { label:"直近の日数", on:days_on }
             if days_on() {
@@ -92,83 +121,125 @@ pub(super) fn SendOptions(mut rules: Signal<SendRules>, mut valid: Signal<bool>)
             }
             Switch { label:"直近の容量", on:cap_on }
             if cap_on() {
-                label { class:"line limit-input",
-                    input { aria_label:"直近の容量（GB）", inputmode:"decimal", value:"{cap}",
+                div { class:"line limit-input capacity",
+                    input { aria_label:"直近の容量（{current.label}）", inputmode:"decimal", value:"{cap}",
                         oninput:move |e| cap.set(e.value()) }
-                    "GBまで"
+                    select { aria_label:"容量の単位", value:current.label, onchange:move |e| {
+                        let next = if e.value() == "MB" { MB } else { GB };
+                        if let Some(bytes) = current.parse(&cap()) {
+                            cap.set(next.format(bytes));
+                        }
+                        unit.set(next);
+                    },
+                        for choice in [GB, MB] {
+                            option { value:choice.label, selected:choice == current, "{choice.label}" }
+                        }
+                    }
+                    "まで"
                 }
             }
             if days_on() || cap_on() {
-                p { class:"hint", "更新日時が新しい順に、指定した範囲まで送信する。範囲外のコピーを残すかは受信側で設定できる。" }
+                p { class:"hint", "送信元の更新日時が新しい順に、指定した範囲まで送信する。" }
             }
             if !valid() {
-                p { class:"warn", "日数は1以上の整数、容量は0より大きい数値で指定する（小数点以下9桁まで）。" }
+                p { class:"warn", "日数は1以上の整数、容量は0より大きい数値で指定する（GBは小数点以下9桁、MBは6桁まで）。" }
             }
         }
     }
 }
 
 #[component]
-pub(super) fn ReceiveOptions(rules: SendRules, mut keep: Signal<bool>) -> Element {
+pub(super) fn ReceiveOptions(rules: SendRules, keep: Signal<bool>) -> Element {
     rsx! {
         div { class:"one-way",
             h3 { "同期範囲" }
             p { "{summary(rules)}" }
-            if rules.mirror_deletes { p { class:"hint", "送信元で削除すると、この端末の受信ファイルも削除する。" } }
-            if rules.limited() {
-                h3 { "範囲外になったファイル" }
-                div { class:"segmented", role:"group", aria_label:"範囲外になったファイル",
-                    for (value, text) in [(false,"削除する"),(true,"残す")] {
-                        button { class:if keep() == value { "selected" } else { "" },
-                            aria_pressed:"{keep() == value}", onclick:move |_| keep.set(value), "{text}" }
-                    }
-                }
+            if rules.mirror_deletes {
+                p { class:"hint", "送信元で削除したファイルをこの端末でも削除する。対象はこの同期で作成した未編集のファイルだけ。" }
             }
-            if (rules.limited() && !keep()) || rules.mirror_deletes {
-                p { class:"hint", "削除するのは、この同期で新規作成した未編集のファイルだけ。" }
+            if rules.limited() {
+                Retention { keep, receiver:true }
             }
         }
     }
+}
+
+#[component]
+fn Retention(mut keep: Signal<bool>, receiver: bool) -> Element {
+    rsx! {
+        h3 { "範囲外になったファイルとフォルダー" }
+        div { class:"segmented", role:"group", aria_label:"範囲外になったファイルとフォルダー",
+            for (value, text) in [(false,"削除する"),(true,"残す")] {
+                button { class:if keep() == value { "selected" } else { "" },
+                    aria_pressed:"{keep() == value}", onclick:move |_| keep.set(value), "{text}" }
+            }
+        }
+        if !keep() {
+            p { class:"hint", "受信側で、この同期が作成した未編集のファイルと空のフォルダーだけを削除する。" }
+            if receiver && MOBILE { FolderAccess {} }
+        }
+    }
+}
+
+#[component]
+fn FolderAccess() -> Element {
+    #[cfg(target_os = "android")]
+    {
+        let ui = use_context::<Ui>();
+        if !ui.platform.read().all_files {
+            return rsx! {
+                p { class:"hint", "空のフォルダーも削除するには、作成前に「すべてのファイルへのアクセス」を許可する。未許可のままでもファイルは整理できる。" }
+                button { class:"outline", onclick:move |_| {
+                    if let Err(e) = platform::storage_settings() { ui.error(e); }
+                }, {icon("lock")} "アクセス設定を開く" }
+            };
+        }
+    }
+    rsx! {}
 }
 
 #[component]
 pub(super) fn BindingOptions(id: String, device: Binding, busy: bool) -> Element {
     let ui = use_context::<Ui>();
-    let mut open = use_signal(|| false);
+    let mut editing = use_signal(|| None::<Binding>);
     let mut rules = use_signal(|| device.rules);
     let mut keep = use_signal(|| device.keep_expired);
     let mut valid = use_signal(|| true);
     let sender = device.sends();
-    if !sender && !device.rules.active() {
-        return rsx! {};
-    }
+    let access = MOBILE && !sender && device.rules.limited() && !device.keep_expired;
     rsx! {
         div { class:"one-way",
             div { class:"line",
                 span { class:"grow sub", "{summary(device.rules)}"
-                    if !sender && device.rules.limited() {
+                    if device.rules.limited() {
                         if device.keep_expired { "・範囲外は残す" } else { "・範囲外は削除" }
                     }
                 }
-                if !open() && (sender || device.rules.limited()) {
+                if editing.read().is_none() {
                     button { class:"plain text-link", disabled:busy, onclick:move |_| {
-                        rules.set(device.rules); keep.set(device.keep_expired); valid.set(true); open.set(true);
+                        rules.set(device.rules); keep.set(device.keep_expired); valid.set(true);
+                        editing.set(Some(device.clone()));
                     }, "同期範囲" }
                 }
             }
-            if open() {
-                if sender { SendOptions { rules, valid } }
-                else { ReceiveOptions { rules:device.rules, keep } }
+            if let Some(snapshot) = editing() {
+                p { class:"hint",
+                    if sender { "この端末から「{snapshot.name}」へ送信する。" }
+                    else { "この端末は「{snapshot.name}」から受信する。" }
+                    "両端で設定を変更でき、次回の同期で共有する。削除は受信側だけで行う。"
+                }
+                SendOptions { rules, valid }
+                if rules().limited() { Retention { keep, receiver:!sender } }
                 div { class:"actions end",
-                    button { class:"outline", onclick:move |_| open.set(false), "キャンセル" }
+                    button { class:"outline", onclick:move |_| editing.set(None), "キャンセル" }
                     button { class:"primary", disabled:busy || !valid(), onclick:move |_| {
-                        match ui.engine.set_send_rules(&id, &device.peer, &device.grant, rules(), keep()) {
-                            Ok(()) => { open.set(false); ui.refresh(); }
+                        match ui.engine.save_sync_range(&id, &snapshot, rules(), keep()) {
+                            Ok(()) => { editing.set(None); ui.refresh(); }
                             Err(e) => ui.error(e),
                         }
                     }, "保存" }
                 }
-            }
+            } else if access { FolderAccess {} }
         }
     }
 }
@@ -178,21 +249,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_decimal_gigabytes() {
-        for n in [1, 1024, GB, 15 * GB + 2, u64::MAX] {
-            assert_eq!(parse_gb(&gigabytes(n)), Some(n));
+    fn exact_decimal_limits_in_both_units() {
+        for n in [1, 1024, MB.bytes, GB.bytes, 15 * GB.bytes + 2, u64::MAX] {
+            for unit in [GB, MB] {
+                assert_eq!(unit.parse(&unit.format(n)), Some(n));
+            }
         }
-        assert_eq!(parse_gb("0.5"), Some(500_000_000));
+        assert_eq!(GB.parse("0.5"), Some(500_000_000));
+        assert_eq!(GB.format(MB.parse("1.000001").unwrap()), "0.001000001");
+        assert_eq!(MB.format(GB.parse("1.25").unwrap()), "1250");
         for s in [
             "",
             "0",
+            ".",
             "-1",
             "1e9",
             "1..0",
             "0.0000000005",
-            "18446744073.709551616",
+            "18446744073709.551616",
         ] {
-            assert_eq!(parse_gb(s), None);
+            assert_eq!(GB.parse(s), None);
+            assert_eq!(MB.parse(s), None);
         }
+        assert_eq!(GB.parse("18446744073.709551616"), None);
+        assert_eq!(MB.parse("0.0000005"), None);
+    }
+
+    #[test]
+    fn capacity_summary_uses_mb_below_one_gb() {
+        let limit = |n| {
+            summary(SendRules {
+                max_bytes: Some(n),
+                ..Default::default()
+            })
+        };
+        assert_eq!(limit(1), "最大0.000001 MB");
+        assert_eq!(limit(MB.bytes), "最大1 MB");
+        assert_eq!(limit(GB.bytes - 1), "最大999.999999 MB");
+        assert_eq!(limit(GB.bytes), "最大1 GB");
+        assert_eq!(limit(GB.bytes + 1), "最大1.000000001 GB");
     }
 }

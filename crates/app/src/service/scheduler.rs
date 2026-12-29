@@ -860,6 +860,7 @@ mod tests {
             mobile: host,
             rules: Default::default(),
             keep_expired: false,
+            range_revision: Default::default(),
             via: None,
             peer_root: None,
             source: None,

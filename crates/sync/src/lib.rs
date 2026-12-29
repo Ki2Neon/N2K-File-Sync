@@ -604,7 +604,7 @@ fn run<S: Read + Write>(
     }
     history.validate(&plan, scope.as_ref(), cancel)?;
     wire::agree(&mut stream, host, &plan.fingerprint())?;
-    let mut published = Vec::new();
+    let mut published = transfer::PublicationLog::default();
     let result = lanes::execute(
         &mut stream,
         lanes,
@@ -641,6 +641,7 @@ fn run<S: Read + Write>(
             details.source_files = Some(window.files);
             details.source_absent = window.absent;
             details.receiver_existing = Some(window.receiver_existing);
+            details.out_of_range_dirs = window.out_of_range_dirs;
             details.source_time = Some(window.time);
         }
         details

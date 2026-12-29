@@ -116,7 +116,7 @@ fn receiving_only_asks_for_a_folder_after_authentication_on_all_routes() {
             assert_eq!(sent.devices[0].rules, expected);
             assert_eq!(received.devices[0].rules, expected);
             assert_eq!(received.devices[0].keep_expired, expected.limited());
-            assert!(!sent.devices[0].keep_expired);
+            assert_eq!(sent.devices[0].keep_expired, expected.limited());
             assert_eq!(received.directory(), kind == Kind::Folder);
             assert_eq!(
                 fs::read(receiver.platform.inbox.join(name)).unwrap(),

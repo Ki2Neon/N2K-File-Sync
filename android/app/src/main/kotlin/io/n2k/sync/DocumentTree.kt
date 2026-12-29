@@ -3,6 +3,8 @@ package io.n2k.sync
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.os.Environment
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract as Docs
 import android.provider.DocumentsContract.Document as Doc
 import android.system.Os
@@ -22,6 +24,7 @@ import java.util.UUID
  */
 class DocumentTree(context: Context, private val tree: Uri, private val readOnly: Boolean = false) {
     private val resolver = context.contentResolver
+    private val storage = context.getSystemService(StorageManager::class.java)
     private val rootId = documentId(tree)
     private val dirs = mutableMapOf("" to rootId)
     private val files = mutableMapOf<String, String>()
@@ -128,7 +131,6 @@ class DocumentTree(context: Context, private val tree: Uri, private val readOnly
             check(root.dir && root.flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0) {
                 "書き込みが可能なフォルダーを選ぶ。"
             }
-            // Android's storage volume prefix is used only for the on-screen label.
             val volume = id.substringBefore(':').let { if (it == "primary") "内部ストレージ" else it }
             val path = id.substringAfter(':')
             check(path.substringAfterLast('/') == root.name) { "フォルダー名が変わった。選択し直す。" }
@@ -261,6 +263,39 @@ class DocumentTree(context: Context, private val tree: Uri, private val readOnly
         check(path !in files && path !in dirs) { "同名の項目がある。" }
         val item = create(parent, path.substringAfterLast('/'), true)
         dirs[path] = item.id
+    }
+
+    // The local provider's deleteDocument can delete a whole subtree. Authorize
+    // a native empty-directory operation only for this exact, live SAF child.
+    // null means we cannot verify access. An empty result invalidates the receipt.
+    fun directoryCleanupRoot(path: String): String? {
+        if (readOnly || !Environment.isExternalStorageManager()) return null
+        require(path.split('/').none { it.isEmpty() || it == "." || it == ".." })
+        try {
+            label(resolver, tree)
+            val key = rootId.substringBefore(':')
+            val volume = storage?.storageVolumes?.singleOrNull {
+                if (key == "primary") it.isPrimary else it.uuid.equals(key, true)
+            } ?: return null
+            val mount = volume.directory ?: return null
+            if (!mount.isAbsolute || volume.state != Environment.MEDIA_MOUNTED) return null
+
+            ensureListed(path.substringBeforeLast('/', ""))
+            val id = dirs[path] ?: return ""
+            if (id != "$rootId/$path") return ""
+            val item = inspect(resolver, uri(id))
+            if (!item.dir || item.name != path.substringAfterLast('/')) return ""
+            if (item.flags and Doc.FLAG_SUPPORTS_DELETE == 0) return null
+            return File(mount, rootId.substringAfter(':')).absolutePath
+        } catch (_: SecurityException) {
+            return null
+        } catch (_: FileNotFoundException) {
+            return null
+        } catch (_: IllegalStateException) {
+            // A revoked grant, partial listing or unavailable provider is not
+            // evidence of deletion. Retry on the next complete snapshot.
+            return null
+        }
     }
 
     private fun descriptor(id: String, mode: String) =

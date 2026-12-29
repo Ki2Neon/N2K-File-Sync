@@ -759,15 +759,13 @@ impl Engine {
         Ok(())
     }
 
-    pub fn set_send_rules(
+    pub fn save_sync_range(
         &self,
         id: &str,
-        peer: &str,
-        grant: &str,
+        before: &Binding,
         rules: crate::data::SendRules,
         keep: bool,
     ) -> Result<()> {
-        rules.validate()?;
         self.edit_checked(|prefs, active| {
             ensure!(
                 active.is_none_or(|(t, _)| t != id),
@@ -779,23 +777,34 @@ impl Engine {
                 .devices
                 .iter_mut()
                 .find(|b| {
-                    b.peer == peer
-                        && b.grant == grant
+                    b.peer == before.peer
+                        && b.grant == before.grant
                         && b.via.is_none()
                         && b.direction != Direction::Both
                 })
                 .context("片方向の登録が変更された。設定画面を開き直す")?;
-            if b.sends() {
-                b.rules = rules;
-                if b.mobile {
-                    target.restrict_routes(peer, rules.active());
-                }
+            ensure!(
+                b.rules == before.rules
+                    && b.keep_expired == before.keep_expired
+                    && b.range_revision == before.range_revision,
+                "同期範囲が変更された。設定画面を開き直す"
+            );
+            // Do not persist an edit a legacy peer could ignore. Its original
+            // sender controls selection and its receiver controls retention.
+            let needs_shared = if b.sends() {
+                keep != b.keep_expired
             } else {
-                ensure!(
-                    b.rules == rules,
-                    "送信側の設定が変更された。設定画面を開き直す"
-                );
-                b.keep_expired = keep;
+                rules != b.rules
+            };
+            ensure!(
+                !needs_shared || b.remote_features.is_some_and(|f| f.shared_range.is_some()),
+                "両端の N2K を更新して一度同期してから、同期範囲を変更する"
+            );
+            b.set_range(rules, keep)?;
+            if b.mobile && rules.active() {
+                // Only a successful negotiation can reopen a shortcut that
+                // would otherwise bypass the phone's last confirmed limits.
+                target.restrict_routes(&before.peer, true);
             }
             Ok(())
         })?;

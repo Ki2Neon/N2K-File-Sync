@@ -51,7 +51,7 @@ pub(crate) fn execute<S: Read + Write>(
     plan: &Plan<'_>,
     monitor: &mut Monitor<'_>,
     peer_root: Digest,
-    published: Option<&mut Vec<transfer::Published>>,
+    published: Option<&mut transfer::PublicationLog>,
 ) -> Result<Summary> {
     let lanes = match setup {
         None => vec![],

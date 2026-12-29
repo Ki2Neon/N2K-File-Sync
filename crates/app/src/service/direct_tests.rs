@@ -7,6 +7,7 @@ fn pc(c: &str, direction: Direction, phone_source: bool) -> Binding {
         mobile: false,
         rules: Default::default(),
         keep_expired: false,
+        range_revision: Default::default(),
         via: None,
         peer_root: None,
         remote: c.repeat(32),

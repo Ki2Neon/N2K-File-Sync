@@ -273,11 +273,7 @@ impl Engine {
             send(&mut session, &Reply::Unavailable)?;
             bail!("相手の N2K が同期設定に未対応");
         } else if remote_features.is_some() {
-            Reply::ReadyWith(
-                target
-                    .features(self.inner().prefs.instant)
-                    .with_rules(device.advertised()),
-            )
+            Reply::ReadyWith(target.resume_features(self.inner().prefs.instant, &device))
         } else if target.gitignore {
             self.incompatible(&key);
             send(&mut session, &Reply::Unavailable)?;
@@ -379,9 +375,7 @@ impl Engine {
             .transfer
             .try_lock()
             .map_err(|_| anyhow::anyhow!("ほかの対象を同期中"))?;
-        let local = target
-            .features(self.inner().prefs.instant)
-            .with_rules(binding.advertised());
+        let local = target.resume_features(self.inner().prefs.instant, &binding);
         send(
             &mut session,
             &Hello::Resume {
@@ -461,16 +455,12 @@ impl Engine {
         let mut refresh_rules = false;
         let mut exchange = direct::Exchange::default();
         let mut cleanup = (0, 0);
+        let mut effective = device.clone();
         let result = (|| -> Result<Totals> {
             target.validate(&self.live_platform()?)?;
             let peer_rules = remote_features.and_then(|f| f.one_way);
-            let rules = if device.sends() {
-                device.rules
-            } else {
-                peer_rules.unwrap_or_default()
-            };
-            rules.validate()?;
-            if device.rules.active() || rules.active() {
+            let shared = remote_features.is_some_and(|f| f.shared_range.is_some());
+            if shared || device.rules.active() || peer_rules.is_some_and(|r| r.active()) {
                 ensure!(
                     peer_rules.is_some()
                         && remote_features.is_some_and(|f| f.delta && f.policy.is_some()),
@@ -483,6 +473,10 @@ impl Engine {
                     "同期範囲を指定できない登録"
                 );
             }
+            if target.directory() && device.direction != Direction::Both && device.via.is_none() {
+                effective.reconcile_range(remote_features)?;
+            }
+            let rules = effective.rules;
             exchange = direct::Exchange::negotiate(
                 &mut session,
                 self,
@@ -532,8 +526,6 @@ impl Engine {
                 // read. In that case let the normal bilateral filter decide.
                 let cold = self.prepare_index(&target, Some(control)).is_err();
                 control.check()?;
-                let mut effective = device.clone();
-                effective.rules = rules;
                 let ticket =
                     self.index
                         .begin(&target, &effective, gitignore, policy, full || cold)?;
@@ -647,7 +639,7 @@ impl Engine {
         };
         self.complete(
             key,
-            &device,
+            &effective,
             entry,
             remote_features,
             refresh_rules,
@@ -718,13 +710,12 @@ impl Engine {
                 self.invalidate_watches();
             }
             b.remote_features = remote_features;
-            if !b.sends()
-                && b.via.is_none()
-                && let Some(rules) = remote_features.and_then(|f| f.one_way)
-            {
-                b.rules = rules;
+            if b.direction != Direction::Both && b.via.is_none() {
+                b.rules = device.rules;
+                b.keep_expired = device.keep_expired;
+                b.range_revision = device.range_revision;
                 if b.mobile {
-                    t.restrict_routes(&device.peer, rules.active());
+                    t.restrict_routes(&device.peer, device.rules.active());
                 }
             }
             let local_source = exchange

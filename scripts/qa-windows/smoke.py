@@ -390,7 +390,7 @@ def one_way(sender, receiver):
 
 
 def limits(sender, receiver):
-    """Pair through real numeric controls, then roll the size window twice."""
+    """Roll the size window, then edit shared rules from both endpoints."""
     for device in (sender, receiver):
         settings = json.loads(device.settings.read_text(encoding="utf-8"))
         settings.update(interval=900, instant=False)
@@ -399,7 +399,8 @@ def limits(sender, receiver):
     for path in sender.docs.rglob("*"):
         if path.is_file():
             os.utime(path, (old, old))
-    first, second, third = ["scope-" + n + ".bin" for n in ("first", "second", "third")]
+    first, second, third = "scope/old/first.bin", "scope-second.bin", "scope-third.bin"
+    (sender.docs / first).parent.mkdir(parents=True)
     (sender.docs / first).write_bytes(b"1" * 600000)
     port = test_port()
     sender.start(port)
@@ -411,9 +412,17 @@ def limits(sender, receiver):
     assert sender.ui("set-days", "0") == "0"
     assert sender.ui("limits")["blocked"]
     assert sender.ui("set-days", "2") == "2"
-    assert sender.ui("set-gb", "0.001") == "0.001"
     state = sender.ui("limits")
-    assert state["controls"] == 2 and not state["blocked"], state
+    assert state["unit"] == "GB" and state["capacity"] == "10", state
+    assert sender.ui("set-capacity", "0.001000001") == "0.001000001"
+    assert sender.ui("set-unit", "MB") == "1.000001"
+    assert sender.ui("set-unit", "GB") == "0.001000001"
+    assert sender.ui("set-unit", "MB") == "1.000001"
+    assert sender.ui("set-capacity", "0.0000001") == "0.0000001"
+    assert sender.ui("limits")["blocked"]
+    assert sender.ui("set-capacity", "1") == "1"
+    state = sender.ui("limits")
+    assert state["unit"] == "MB" and state["controls"] == 2 and not state["blocked"], state
     sender.ui("shot", "source-limits")
     sender.click("コードを表示")
     receiver.click("追加", "PC から受け取る")
@@ -424,7 +433,7 @@ def limits(sender, receiver):
             raise AssertionError("Missing retention choice")
         time.sleep(.1)
     assert state["keep"] == "削除する" and state["controls"] == 0, state
-    assert "直近2日" in state["summary"] and "0.001 GB" in state["summary"], state
+    assert "直近2日" in state["summary"] and "最大1 MB" in state["summary"], state
     receiver.ui("shot", "receiver-limits")
     receiver.click("保存先を指定")
     receiver.pick(receiver.docs)
@@ -444,17 +453,56 @@ def limits(sender, receiver):
         receiver.click("同期範囲")
 
     transfer(second, b"2")
-    assert not (receiver.docs / first).exists()
+    assert not (receiver.docs / "scope").exists()
     assert (sender.docs / first).read_bytes() == b"1" * 600000
-    assert receiver.ui("limits")["keep"] == "削除する"
-    receiver.click("残す", "保存")
-    assert receiver.bindings()[0]["keep_expired"]
+    state = receiver.ui("limits")
+    assert state["keep"] == "削除する" and state["mirror"] == "false", state
+    assert state["days"] == "2" and state["capacity"] == "1" and state["unit"] == "MB", state
+    assert receiver.ui("set-days", "1") == "1"
+    assert receiver.ui("set-capacity", "1.1") == "1.1"
+    receiver.click("削除", "残す", "保存")
+
+    def expect_shared(days, capacity, mirror, keep):
+        expected = dict(days=days, max_bytes=capacity, mirror_deletes=mirror)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            states = [(b["rules"], b["keep_expired"]) for b in (sender.bindings()[0], receiver.bindings()[0])]
+            if states == [(expected, keep)] * 2:
+                return
+            time.sleep(.1)
+        raise AssertionError(f"Shared limits did not converge: {states}")
+
     transfer(third, b"3")
+    expect_shared(1, 1_100_000, True, True)
     assert receiver.ui("limits")["keep"] == "残す"
     assert (receiver.docs / second).read_bytes() == b"2" * 600000
+    receiver.click("キャンセル")
+    sender.click("同期範囲")
+    state = sender.ui("limits")
+    assert state["keep"] == "残す" and state["mirror"] == "true", state
+    assert state["days"] == "1" and state["capacity"] == "1.1" and state["unit"] == "MB", state
+    sender.click("削除", "削除する")
+    sender.ui("toggle-limit", "直近の日数")
+    sender.ui("toggle-limit", "直近の容量")
+    sender.click("保存", "今すぐ同期")
+    expect_shared(None, None, False, False)
+    expect_copies(sender, receiver, [first, "a.bin"], timeout=15)
+    # The receiver must be able to start from an unrestricted registration.
+    receiver.click("同期範囲")
+    assert receiver.ui("limits")["controls"] == 0
+    receiver.click("直近の日数", "直近の容量")
+    assert receiver.ui("limits")["controls"] == 2
+    # A peer update while this form is open must invalidate the old draft.
+    sender.click("同期範囲", "直近の日数")
+    assert sender.ui("set-days", "7") == "7"
+    sender.click("保存", "今すぐ同期")
+    expect_shared(7, None, False, False)
+    receiver.click("保存")
+    assert "開き直す" in receiver.ui("detail")
+    expect_shared(7, None, False, False)
     assert (receiver.docs / "b.bin").exists() and not (sender.docs / "b.bin").exists()
     assert not sender.ui("errors") and not receiver.ui("errors")
-    print("One-way day and decimal GB limits, receiver cleanup and retention passed")
+    print("Shared one-way limits, GB/MB conversion, nested cleanup and stale edit protection passed")
 
 
 def bridge(a, b, c):

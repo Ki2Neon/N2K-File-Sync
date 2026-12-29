@@ -1,0 +1,827 @@
+//! A lightweight listener answers discovery even while a file is being sent.
+//! Work is serialized at the file boundary, including PC-to-phone-to-PC hops.
+use super::*;
+
+#[derive(Debug)]
+struct Disconnected(&'static str);
+impl std::fmt::Display for Disconnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Disconnected {}
+
+enum Action {
+    Connect(Key, Binding),
+    Probe(Key, Binding),
+}
+
+impl Engine {
+    pub(super) fn start(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        thread::spawn(move || {
+            let mut listener = None;
+            let mut retry = Instant::now();
+            while let Some(engine) = weak.upgrade() {
+                if engine.stopping() {
+                    break;
+                }
+                engine.workers[0].get_or_init(thread::current);
+                engine.expire();
+                let sleep = engine.listen(&mut listener, &mut retry);
+                drop(engine);
+                thread::park_timeout(sleep);
+            }
+        });
+        let weak = Arc::downgrade(self);
+        thread::spawn(move || {
+            while let Some(engine) = weak.upgrade() {
+                if engine.stopping() {
+                    break;
+                }
+                engine.workers[1].get_or_init(thread::current);
+                engine.usb_check();
+                let nap = match engine.next_action() {
+                    Some(Action::Connect(key, b)) => {
+                        let result = engine.sync_guest(&key, &b);
+                        if let Err(e) = result {
+                            engine.connection_error(key, e);
+                        }
+                        Duration::from_millis(100)
+                    }
+                    Some(Action::Probe(key, b)) => {
+                        engine.poll_request(&key, &b);
+                        Duration::from_millis(100)
+                    }
+                    None => {
+                        let data = engine.inner();
+                        if data
+                            .prefs
+                            .targets
+                            .iter()
+                            .any(|t| t.enabled && t.devices.iter().any(|b| b.enabled))
+                            || data.pair.is_some()
+                        {
+                            SECOND
+                        } else {
+                            SECOND * 60
+                        }
+                    }
+                };
+                drop(engine);
+                thread::park_timeout(nap);
+            }
+        });
+    }
+
+    fn stopping(&self) -> bool {
+        #[cfg(test)]
+        if self.stopped.load(Ordering::Acquire) {
+            return true;
+        }
+        false
+    }
+
+    fn listen(
+        self: &Arc<Self>,
+        listener: &mut Option<lan::Listener>,
+        retry: &mut Instant,
+    ) -> Duration {
+        let mut data = self.inner();
+        let now = Instant::now();
+        let n = data.schedule.requested.len();
+        data.schedule.requested.retain(|_, t| *t > now);
+        if n != data.schedule.requested.len() {
+            self.publish();
+        }
+        let offer = data
+            .pair
+            .as_ref()
+            .and_then(|p| p.offer.as_ref())
+            .filter(|t| t.link == Link::Lan);
+        let mut wanted = false;
+        let mut listen = offer.is_some();
+        for t in data.prefs.targets.iter().filter(|t| t.enabled) {
+            for b in t
+                .devices
+                .iter()
+                .filter(|b| b.host && b.enabled && b.link == Link::Lan)
+            {
+                wanted |= data
+                    .schedule
+                    .requested
+                    .contains_key(&(t.id.clone(), b.peer.clone()));
+                listen |= data.prefs.resident || wanted;
+            }
+        }
+        if !listen {
+            *listener = None;
+            if data.status.issue.starts_with("LAN 待受") {
+                data.status.issue.clear();
+                self.publish();
+            }
+            return if data.pair.is_some() || !data.schedule.requested.is_empty() {
+                SECOND
+            } else {
+                SECOND * 60
+            };
+        }
+        let handle = offer
+            .filter(|t| t.method == Method::Code)
+            .map(|t| t.handle.clone());
+        drop(data);
+        if listener.is_none() {
+            if now < *retry {
+                return Duration::from_millis(200);
+            }
+            match lan::Listener::bind(self.port) {
+                Ok(socket) => {
+                    *listener = Some(socket);
+                    let mut data = self.inner();
+                    if data.status.issue.starts_with("LAN 待受") {
+                        data.status.issue.clear();
+                        self.publish();
+                    }
+                }
+                Err(e) => {
+                    let mut data = self.inner();
+                    data.status.issue =
+                        format!("LAN 待受を開始できない。ポート {} を確認。{e:#}", self.port);
+                    if data
+                        .pair
+                        .as_ref()
+                        .is_some_and(|p| p.offer.as_ref().is_some_and(|o| o.link == Link::Lan))
+                    {
+                        data.pair = None;
+                        data.status.pair = PairView::Failed(data.status.issue.clone());
+                    }
+                    self.publish();
+                    *retry = now + SECOND * 3;
+                    return Duration::from_millis(200);
+                }
+            }
+        }
+        match listener
+            .as_ref()
+            .unwrap()
+            .poll(&self.id, handle.as_deref(), wanted)
+        {
+            Ok(Some((stream, addr))) if self.handshakes.load(Ordering::Acquire) < 6 => {
+                let engine = self.clone();
+                self.handshakes.fetch_add(1, Ordering::AcqRel);
+                thread::spawn(move || {
+                    let ctl = Control::default();
+                    if ctl.attach(&stream).is_ok() {
+                        let _ = engine.incoming(stream, Some(addr), &ctl, None);
+                    }
+                    engine.handshakes.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
+            Err(_) => {
+                *listener = None;
+                *retry = now + SECOND;
+            }
+            _ => (),
+        }
+        Duration::from_millis(35)
+    }
+
+    fn next_action(&self) -> Option<Action> {
+        let mut data = self.inner();
+        if data.task.is_some() || data.pair.is_some() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut due = Vec::new();
+        let mut probe = None;
+        for target in data.prefs.targets.iter().filter(|t| t.enabled) {
+            for b in target.devices.iter().filter(|b| b.enabled && !b.host) {
+                let key = (target.id.clone(), b.peer.clone());
+                let requested = data.schedule.requested.contains_key(&key);
+                if !data.prefs.resident && !requested {
+                    continue;
+                }
+                let when = data.schedule.next.get(&key).copied();
+                if when.is_none_or(|t| t <= now) {
+                    due.push((!requested, when, key, b));
+                } else if b.link == Link::Lan
+                    && data
+                        .schedule
+                        .probe
+                        .get(&(b.peer.clone(), b.port))
+                        .is_none_or(|t| *t <= now)
+                {
+                    probe = Some((key, b.clone()));
+                }
+            }
+        }
+        if let Some((_, _, key, device)) = due
+            .into_iter()
+            .min_by_key(|(auto, time, _, _)| (*auto, *time))
+        {
+            let b = device.clone();
+            data.schedule.next.insert(key.clone(), now + SECOND * 5);
+            data.schedule
+                .probe
+                .insert((b.peer.clone(), b.port), now + SECOND * 5);
+            return Some(Action::Connect(key, b));
+        }
+        if let Some((key, b)) = probe {
+            data.schedule
+                .probe
+                .insert((b.peer.clone(), b.port), now + SECOND * 5);
+            return Some(Action::Probe(key, b));
+        }
+        None
+    }
+
+    fn poll_request(&self, key: &Key, b: &Binding) {
+        let Ok(addr) = lan::parse(&b.address, b.port) else {
+            return;
+        };
+        let wifi = self.inner().prefs.wifi_only;
+        if let Ok(true) = lan::probe(addr, wifi, &b.peer) {
+            let mut data = self.inner();
+            if !data.prefs.resident {
+                return;
+            }
+            // A probe is an unauthenticated wake-up hint only. A fresh
+            // mutually authenticated session must still prove the exact grant.
+            let keys: Vec<Key> = data
+                .prefs
+                .targets
+                .iter()
+                .filter(|t| {
+                    t.enabled
+                        && t.binding(&key.1)
+                            .is_some_and(|x| x.enabled && !x.host && x.link == Link::Lan)
+                })
+                .map(|t| (t.id.clone(), key.1.clone()))
+                .collect();
+            for k in keys {
+                data.schedule.next.remove(&k);
+            }
+        }
+    }
+
+    pub(super) fn dial(
+        &self,
+        addresses: &[SocketAddrV4],
+        port: u16,
+        id: &str,
+        wifi: bool,
+        control: &Control,
+    ) -> Result<(n2k_secure::Session<TcpStream>, SocketAddrV4)> {
+        // A saved IP or a QR hint may now belong to another N2K device.
+        // Do not send a pairing handle or a resume request to a candidate.
+        let mut failure =
+            Disconnected("接続待ち。PC の起動と同じ LAN に接続していることを確認").into();
+        let mut attempt = |addr| -> Result<_> {
+            control.check()?;
+            let Ok(stream) = lan::connect(addr, wifi) else {
+                return Ok(None);
+            };
+            control.attach(&stream)?;
+            let result = self.connect_peer(stream, Link::Lan, id, control);
+            control.check()?;
+            match result {
+                Ok(session) => Ok(Some((session, addr))),
+                Err(e) => {
+                    failure = e;
+                    Ok(None)
+                }
+            }
+        };
+        for &addr in addresses {
+            if let Some(pair) = attempt(addr)? {
+                return Ok(pair);
+            }
+        }
+        control.check()?;
+        for found in lan::discover(port, wifi, Some(id))? {
+            if let Some(pair) = attempt(found.addr)? {
+                return Ok(pair);
+            }
+        }
+        control.check()?;
+        Err(failure)
+    }
+
+    pub(super) fn sync_guest(&self, key: &Key, b: &Binding) -> Result<()> {
+        let control = Control::default();
+        let platform = self.live_platform()?;
+        match b.link {
+            Link::Lan => {
+                ensure!(platform.lan, "ローカルネットワークを許可する");
+                let endpoints: Vec<_> = lan::parse(&b.address, b.port).into_iter().collect();
+                let wifi = self.inner().prefs.wifi_only;
+                let (session, addr) = self.dial(&endpoints, b.port, &b.peer, wifi, &control)?;
+                self.resume(session, Some(addr), key, &control)
+            }
+            Link::Usb => {
+                #[cfg(target_os = "android")]
+                {
+                    ensure!(platform.usb, Disconnected("USB ケーブルの接続待ち"));
+                    {
+                        let mut data = self.inner();
+                        ensure!(data.pair.is_none() && data.usb.is_none(), "USB を使用中");
+                        data.usb = Some(control.clone());
+                    }
+                    let result = platform::open_usb(control.stop.clone())
+                        .and_then(|s| self.outgoing_usb(s, key, &control));
+                    self.inner().usb = None;
+                    result
+                }
+                #[cfg(not(target_os = "android"))]
+                bail!("Android 端末を接続する")
+            }
+        }
+    }
+
+    pub(super) fn connection_error(&self, key: Key, error: anyhow::Error) {
+        let message = format!("{error:#}");
+        let mut data = self.inner();
+        if data.prefs.target(&key.0).is_err() || data.pair.is_some() {
+            return;
+        }
+        if data
+            .schedule
+            .next
+            .get(&key)
+            .is_some_and(|t| *t > Instant::now() + SECOND * 5)
+        {
+            return;
+        }
+        let failures = data.schedule.failures.entry(key.clone()).or_default();
+        *failures = failures.saturating_add(1).min(5);
+        let seconds = (1u64 << *failures).min(data.prefs.interval);
+        data.schedule
+            .next
+            .insert(key.clone(), Instant::now() + Duration::from_secs(seconds));
+        if error.is::<Disconnected>() {
+            data.status.errors.remove(&key);
+            if data.status.waiting.insert(key) {
+                self.publish();
+            }
+        } else if data.status.errors.get(&key) != Some(&message) {
+            data.status.waiting.remove(&key);
+            data.status.errors.insert(key, message);
+            self.publish();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn usb_check(&self) {}
+
+    #[cfg(not(target_os = "android"))]
+    pub fn select_usb(&self, id: &str, peer: &str, attachment: String) -> Result<()> {
+        let mut data = self.inner();
+        let key = (id.to_owned(), peer.to_owned());
+        ensure!(!attachment.is_empty(), "USB 端末を選択する");
+        ensure!(usb_binding(&data.prefs, &key), "有効な USB の登録がない");
+        ensure!(
+            data.pair.is_none() && data.task.is_none() && data.usb_host.selected.is_none(),
+            "同期または接続処理の完了後に選択する"
+        );
+        // Let the idle listener release its interface before reopening it.
+        if let Some(usb) = &data.usb {
+            usb.cancel();
+        }
+        data.schedule
+            .requested
+            .insert(key.clone(), Instant::now() + REQUEST_LIFETIME);
+        data.status.errors.remove(&key);
+        data.usb_host.selected = Some((key, attachment));
+        data.last_usb_check = None;
+        self.publish();
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn usb_check(self: &Arc<Self>) {
+        let mut data = self.inner();
+        if let Some(usb) = &data.usb {
+            if data.usb_host.deadline.is_some_and(|t| t <= Instant::now())
+                && data.task.as_ref().is_none_or(|(_, task)| !task.same(usb))
+            {
+                usb.cancel();
+            }
+            return;
+        }
+        if data.task.is_some()
+            || data
+                .last_usb_check
+                .is_some_and(|t| t.elapsed() < SECOND * 2)
+        {
+            return;
+        }
+        if let Some((key, _)) = &data.usb_host.selected
+            && (data.pair.is_some()
+                || !data.schedule.requested.contains_key(key)
+                || !usb_binding(&data.prefs, key))
+        {
+            data.usb_host.selected = None;
+        }
+        let selected = data.usb_host.selected.clone();
+        let pair = data.pair.as_ref();
+        let offer = pair.and_then(|p| {
+            p.offer
+                .as_ref()?
+                .usb_id
+                .clone()
+                .map(|id| (id, p.control.clone()))
+        });
+        if pair.is_some() && offer.is_none() {
+            return;
+        }
+        if offer.is_none() && usb_routes(&data).next().is_none() {
+            return;
+        }
+        let requested = selected
+            .as_ref()
+            .and_then(|(key, _)| data.schedule.requested.get(key))
+            .copied();
+        let control = offer.as_ref().map(|(_, c)| c.clone()).unwrap_or_default();
+        data.last_usb_check = Some(Instant::now());
+        data.usb = Some(control.clone());
+        drop(data);
+        let engine = self.clone();
+        thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                let mut stream = if let Some((id, _)) = &offer {
+                    n2k_usb::open(id, control.stop.clone())?
+                } else if let Some((_, id)) = &selected {
+                    n2k_usb::open(id, control.stop.clone())?
+                } else {
+                    let devices = n2k_usb::devices()?;
+                    let mut data = engine.inner();
+                    let auto: Vec<_> = usb_routes(&data).map(|b| b.usb_key.clone()).collect();
+                    let Some((device, key)) =
+                        usb_choice(&devices, &auto, data.usb_host.previous.as_deref())
+                    else {
+                        return Ok(());
+                    };
+                    data.usb_host.previous = Some(device.id.clone());
+                    drop(data);
+                    n2k_usb::open_auto(&device.id, key, control.stop.clone())?
+                };
+                if offer.is_none() {
+                    // Rotate even when an idle phone was connected first.
+                    // The registration wait has its own QR expiry.
+                    let wait = if selected.is_some() { 60 } else { 8 };
+                    engine.inner().usb_host.deadline = Some(Instant::now() + SECOND * wait);
+                }
+                stream.wait_for_peer();
+                engine.incoming(
+                    stream,
+                    None,
+                    &control,
+                    selected.as_ref().map(|(key, _)| key),
+                )
+            })();
+            if offer.is_some()
+                && let Err(e) = &result
+            {
+                engine.fail_pair(&control, format!("{e:#}"));
+            }
+            let mut data = engine.inner();
+            if let Some((key, _)) = &selected
+                && data.usb_host.selected == selected
+                && (control.check().is_ok()
+                    || data.schedule.requested.get(key).copied() == requested)
+            {
+                data.usb_host.selected = None;
+                if let Err(e) = result
+                    && data.schedule.requested.remove(key).is_some()
+                {
+                    let message = if control.check().is_err() {
+                        "USB の応答がない。スマホの接続と USB の許可を確認する".into()
+                    } else {
+                        format!("{e:#}")
+                    };
+                    data.status.errors.insert(key.clone(), message);
+                }
+                engine.publish();
+            }
+            data.usb_host.deadline = None;
+            data.usb = None;
+        });
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn usb_routes(data: &Inner) -> impl Iterator<Item = &Binding> {
+    data.prefs
+        .targets
+        .iter()
+        .filter(|t| t.enabled)
+        .flat_map(move |t| {
+            t.devices.iter().filter(move |d| {
+                d.enabled
+                    && d.host
+                    && d.link == Link::Usb
+                    && (data.prefs.resident
+                        || data
+                            .schedule
+                            .requested
+                            .contains_key(&(t.id.clone(), d.peer.clone())))
+            })
+        })
+}
+
+#[cfg(not(target_os = "android"))]
+fn usb_binding(prefs: &Settings, key: &Key) -> bool {
+    prefs.target(&key.0).is_ok_and(|target| {
+        target.enabled
+            && target
+                .binding(&key.1)
+                .is_some_and(|b| b.enabled && b.host && b.link == Link::Usb)
+    })
+}
+
+// A serial-less device is eligible only if it is already the sole AOA
+// accessory. Never use an attachment ID in place of a stored serial.
+#[cfg(not(target_os = "android"))]
+fn usb_choice<'a>(
+    devices: &'a [n2k_usb::DeviceInfo],
+    keys: &[Option<String>],
+    previous: Option<&str>,
+) -> Option<(&'a n2k_usb::DeviceInfo, Option<&'a str>)> {
+    if keys.is_empty() {
+        return None;
+    }
+    let start = devices
+        .iter()
+        .position(|d| Some(d.id.as_str()) == previous)
+        .map_or(0, |i| i + 1);
+    let single = devices.iter().filter(|d| d.accessory).count() == 1;
+    devices
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(devices.len())
+        .find_map(|d| {
+            if d.key.is_some()
+                && keys.contains(&d.key)
+                && (d.accessory || devices.iter().filter(|other| other.key == d.key).count() == 1)
+            {
+                Some((d, d.key.as_deref()))
+            } else if single && d.accessory {
+                Some((d, None))
+            } else {
+                None
+            }
+        })
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use tempfile::tempdir;
+
+    // Distinct loopback ports stand in for machines on distinct LAN addresses.
+    // Each accepts the TCP connection and presents its own device identity.
+    fn endpoint() -> (SocketAddrV4, String, thread::JoinHandle<Option<u8>>) {
+        let state = tempdir().unwrap();
+        let id = n2k_secure::local_id(state.path()).unwrap();
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, lan::test_port());
+        let listener = lan::Listener::bind(addr.port()).unwrap();
+        let host_id = id.clone();
+        let worker = thread::spawn(move || {
+            let start = Instant::now();
+            let stream = loop {
+                if let Some((stream, _)) = listener.poll(&host_id, None, false).unwrap() {
+                    break stream;
+                }
+                assert!(start.elapsed() < SECOND * 12, "candidate was never tried");
+                thread::sleep(Duration::from_millis(10));
+            };
+            let control = Control::default();
+            control.attach(&stream).unwrap();
+            let mut session =
+                n2k_secure::establish(stream, true, state.path(), "host", |_| true).ok()?;
+            let mut byte = [0];
+            session.read_exact(&mut byte).ok()?;
+            Some(byte[0])
+        });
+        (addr, id, worker)
+    }
+
+    fn test_engine(home: &std::path::Path) -> Arc<Engine> {
+        std::fs::create_dir(home.join("State")).unwrap();
+        std::fs::create_dir(home.join("Sync")).unwrap();
+        Engine::new(
+            Platform {
+                state: home.join("State"),
+                inbox: home.join("Sync"),
+                shared: home.to_owned(),
+                device: "guest".into(),
+                all_files: true,
+                lan: true,
+                usb: false,
+                dark: false,
+                resident: true,
+                resident_error: String::new(),
+            },
+            lan::test_port(),
+        )
+        .unwrap()
+    }
+
+    fn check_address_change(discover: bool) {
+        let home = tempdir().unwrap();
+        let guest = test_engine(home.path());
+        let (stale, _, wrong) = endpoint();
+        let (current, id, right) = endpoint();
+        let mut hints = vec![stale];
+        if !discover {
+            hints.push(current);
+        }
+        // Disable successful discovery in the explicit-candidate case.
+        let port = if discover {
+            current.port()
+        } else {
+            stale.port()
+        };
+        let control = Control::default();
+        let (mut session, addr) = guest.dial(&hints, port, &id, false, &control).unwrap();
+        assert_eq!(addr, current);
+        assert_eq!(session.peer.id, id);
+        session.write_all(&[42]).unwrap();
+        session.flush().unwrap();
+        assert_eq!(wrong.join().unwrap(), None);
+        assert_eq!(right.join().unwrap(), Some(42));
+    }
+
+    #[test]
+    fn dial_rejects_another_device_and_tries_the_next_qr_address() {
+        check_address_change(false);
+    }
+
+    #[test]
+    fn dial_rediscovers_the_paired_device_after_ip_reuse() {
+        check_address_change(true);
+    }
+
+    fn attachment(id: &str, key: Option<&str>, accessory: bool) -> n2k_usb::DeviceInfo {
+        n2k_usb::DeviceInfo {
+            id: id.into(),
+            label: id.into(),
+            key: key.map(String::from),
+            accessory,
+        }
+    }
+
+    #[test]
+    fn usb_rotates_registered_phones_without_switching_ambiguous_mtp() {
+        let keys = [Some("one".into()), None, Some("two".into())];
+        let mut devices = vec![
+            attachment("unknown", None, false),
+            attachment("a", Some("one"), false),
+            attachment("another", Some("other"), false),
+            attachment("b", Some("two"), true),
+        ];
+        assert_eq!(
+            usb_choice(&devices, &keys, None),
+            Some((&devices[1], Some("one")))
+        );
+        assert_eq!(
+            usb_choice(&devices, &keys, Some("a")),
+            Some((&devices[3], Some("two")))
+        );
+        assert_eq!(
+            usb_choice(&devices, &keys, Some("b")),
+            Some((&devices[1], Some("one")))
+        );
+        devices.push(attachment("duplicate", Some("one"), false));
+        assert!(usb_choice(&devices[..1], &keys, None).is_none());
+        devices.remove(3);
+        assert!(usb_choice(&devices, &keys, None).is_none());
+        devices[0].accessory = true;
+        assert_eq!(usb_choice(&devices, &keys, None), Some((&devices[0], None)));
+        assert!(usb_choice(&devices, &[], None).is_none());
+        devices.push(attachment("ambiguous", None, true));
+        assert!(usb_choice(&devices, &keys, None).is_none());
+    }
+
+    fn binding(peer: &str, host: bool) -> Binding {
+        Binding {
+            peer: peer.into(),
+            name: peer.into(),
+            mobile: host,
+            host,
+            remote: "remote".into(),
+            grant: "grant".into(),
+            direction: Direction::Both,
+            link: Link::Usb,
+            address: String::new(),
+            port: lan::DEFAULT_PORT,
+            usb_key: None,
+            enabled: true,
+            last: None,
+        }
+    }
+
+    #[test]
+    fn choosing_a_usb_phone_rejects_even_another_registered_phone() {
+        let home = tempdir().unwrap();
+        let host = test_engine(home.path());
+        let id = host.add(Profile::new(&host.platform)).unwrap();
+        let a = tempdir().unwrap();
+        let b = tempdir().unwrap();
+        let a_id = n2k_secure::local_id(a.path()).unwrap();
+        let b_id = n2k_secure::local_id(b.path()).unwrap();
+        host.inner().prefs.targets[0].devices = vec![binding(&a_id, true), binding(&b_id, true)];
+        let selected = (id, a_id);
+        // Substitute a local byte stream for the physical cable. A full
+        // mutual TLS handshake must succeed before the phone sends a Hello.
+        let admitted = |phone: &std::path::Path| {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let guest = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let ctl = Control::default();
+                    ctl.attach(&stream).unwrap();
+                    let _ = host.incoming(stream, None, &ctl, Some(&selected));
+                });
+                let ctl = Control::default();
+                ctl.attach(&guest).unwrap();
+                n2k_secure::establish(guest, false, phone, "phone", |p| p.id == host.id).is_ok()
+            })
+        };
+        assert!(admitted(a.path()));
+        assert!(!admitted(b.path()));
+    }
+
+    #[test]
+    fn usb_selection_requires_an_enabled_host_binding_and_cancels_only_the_wait() {
+        let home = tempdir().unwrap();
+        let engine = test_engine(home.path());
+        let id = engine.add(Profile::new(&engine.platform)).unwrap();
+        let key = (id.clone(), "phone".to_owned());
+        let select = || engine.select_usb(&id, "phone", "mtp".into());
+        assert!(select().is_err());
+        let mut b = binding("phone", true);
+        b.link = Link::Lan;
+        engine.inner().prefs.targets[0].devices.push(b);
+        assert!(select().is_err());
+        engine.inner().prefs.targets[0].devices[0].link = Link::Usb;
+        engine.inner().prefs.targets[0].devices[0].enabled = false;
+        assert!(select().is_err());
+        let active = Control::default();
+        {
+            let mut data = engine.inner();
+            data.prefs.targets[0].devices[0].enabled = true;
+            data.usb = Some(active.clone());
+            data.usb_host.deadline = Some(Instant::now());
+            data.task = Some((key.clone(), active.clone()));
+        }
+        assert!(select().is_err());
+        engine.usb_check();
+        assert!(active.check().is_ok());
+        engine.inner().task = None;
+        engine.usb_check();
+        assert!(active.check().is_err());
+        let idle = Control::default();
+        engine.inner().usb = Some(idle.clone());
+        select().unwrap();
+        assert!(idle.check().is_err());
+        assert_eq!(engine.inner().usb_host.selected, Some((key, "mtp".into())));
+        assert!(select().is_err());
+        engine.cancel_sync(&id);
+        assert!(engine.inner().usb_host.selected.is_none());
+        assert!(engine.inner().schedule.requested.is_empty());
+    }
+
+    #[test]
+    fn phone_defers_other_pcs_and_never_repeats_a_recent_usb_sync() {
+        let home = tempdir().unwrap();
+        let phone = test_engine(home.path());
+        let id = phone.add(Profile::new(&phone.platform)).unwrap();
+        let a = (id.clone(), "pc-a".into());
+        let b = (id.clone(), "pc-b".into());
+        let mut data = phone.inner();
+        data.prefs.targets[0].devices = vec![binding("pc-a", false), binding("pc-b", false)];
+        let now = Instant::now();
+        data.schedule.next.insert(a.clone(), now + SECOND * 5);
+        assert_eq!(
+            protocol::usb_route(&mut data, &a, "pc-b", now),
+            Some(b.clone())
+        );
+        assert_eq!(
+            data.schedule.next[&a],
+            now + Duration::from_secs(data.prefs.interval)
+        );
+        data.schedule.next.insert(b.clone(), now + SECOND * 20);
+        assert_eq!(protocol::usb_route(&mut data, &a, "pc-b", now), None);
+        data.prefs.resident = false;
+        data.schedule.next.remove(&b);
+        assert_eq!(protocol::usb_route(&mut data, &a, "pc-b", now), None);
+        data.schedule
+            .requested
+            .insert(b.clone(), now + REQUEST_LIFETIME);
+        assert_eq!(protocol::usb_route(&mut data, &a, "pc-b", now), Some(b));
+    }
+}

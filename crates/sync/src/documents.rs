@@ -1,0 +1,130 @@
+//! Access to a single user-granted document tree. The URI is an opaque
+//! identifier, never a filesystem path or a prefix for constructing child IDs.
+
+use std::{collections::HashSet, fs, io::Seek, sync::Arc};
+
+use anyhow::{Context, Result, ensure};
+use cap_fs_ext::MetadataExt;
+use cap_std::fs::File;
+
+use crate::{
+    Options,
+    disk::{Folder, Root},
+    manifest::{MAX_ENTRIES, MAX_NAMES},
+    names,
+};
+
+/// Operations scoped to one document tree. All paths are relative, with
+/// slash-separated components and "" for the root directory. Implementations
+/// must resolve exact names **inside this grant** and reject links, ambiguous
+/// document IDs, partial listings, and unavailable or revoked permissions.
+pub trait DocumentTree: Send + Sync {
+    /// Return direct children as (display name, is directory). Bound the
+    /// provider query itself before allocating very large listings.
+    fn entries(&self, parent: &str) -> Result<Vec<(String, bool)>>;
+    /// Create an exact directory. Refuse a collision or an auto-renamed result.
+    fn create_dir(&self, path: &str) -> Result<()>;
+    /// Open a regular, seekable file at offset zero, with accurate metadata.
+    fn open(&self, path: &str) -> Result<fs::File>;
+    /// Create a new empty temporary file in the given directory.
+    fn stage(&self, parent: &str) -> Result<Box<dyn DocumentStage>>;
+}
+
+/// A single unpublished file. Clean it up on drop, including cancellation or
+/// a failed publish, without removing a pre-existing destination.
+pub trait DocumentStage {
+    fn file(&mut self) -> &mut fs::File;
+    /// Publish under this single exact filename in the same directory. If
+    /// replace is false, return an io::Error of kind AlreadyExists on collision.
+    /// Otherwise, replace only the existing file checked by the sync engine.
+    fn persist(self: Box<Self>, name: &str, replace: bool) -> Result<()>;
+}
+
+impl Root {
+    pub fn documents(options: &Options, tree: Arc<dyn DocumentTree>) -> Result<Self> {
+        ensure!(!options.peer_id.is_empty(), "相手の識別子が必要");
+        let uri = options.root.to_str().context("フォルダーの URI が不正")?;
+        ensure!(
+            uri.strip_prefix("content://")
+                .and_then(|s| s.split_once('/'))
+                .is_some_and(|(authority, path)| !authority.is_empty() && !path.is_empty())
+                && !uri.chars().any(char::is_control),
+            "選択したフォルダーの URI を確認"
+        );
+        Ok(Self {
+            id: blake3::derive_key("io.n2k.sync document tree root v1", uri.as_bytes()),
+            selection: None,
+            base: Arc::new(Folder::Documents(DocumentFolder {
+                tree,
+                parent: String::new(),
+            })),
+        })
+    }
+}
+
+pub struct DocumentFolder {
+    tree: Arc<dyn DocumentTree>,
+    parent: String,
+}
+
+impl DocumentFolder {
+    pub fn child(&self, name: &str) -> Self {
+        Self {
+            tree: self.tree.clone(),
+            parent: names::join(&self.parent, name),
+        }
+    }
+
+    pub fn entries(&self) -> Result<Vec<(String, bool)>> {
+        let entries = self.tree.entries(&self.parent)?;
+        ensure!(entries.len() <= MAX_ENTRIES, "ファイル一覧の上限を超えた");
+        // Display names are provider data. Reject ambiguities and strings
+        // that would form multiple path components before resolving a child.
+        let mut names = HashSet::with_capacity(entries.len());
+        let mut bytes = 0;
+        for (name, _) in &entries {
+            bytes += name.len();
+            ensure!(bytes <= MAX_NAMES, "ファイル一覧の上限を超えた");
+            ensure!(!name.contains('/'), "フォルダー直下の名前が不正 {name:?}");
+            ensure!(names.insert(name), "同じ名前の項目が複数ある {name}");
+        }
+        Ok(entries)
+    }
+
+    pub fn selected(&self, name: &str) -> Result<bool> {
+        let key = names::key(name);
+        let mut found = false;
+        for (entry, dir) in self.entries()? {
+            if names::key(&entry) == key {
+                ensure!(
+                    !found && entry == name,
+                    "同じ名前と解釈される項目がある {name}"
+                );
+                ensure!(!dir, "同名のフォルダーがある {name}");
+                found = true;
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn create_dir(&self, name: &str) -> Result<()> {
+        self.tree.create_dir(&names::join(&self.parent, name))
+    }
+
+    pub fn read_file(&self, name: &str) -> Result<File> {
+        let mut file = self.tree.open(&names::join(&self.parent, name))?;
+        ensure!(file.stream_position()? == 0, "ファイルの先頭を開けない");
+        Ok(File::from_std(file))
+    }
+
+    pub fn stage(&self) -> Result<Box<dyn DocumentStage>> {
+        let mut stage = self.tree.stage(&self.parent)?;
+        let file = stage.file();
+        let md = cap_std::fs::Metadata::from_file(file)?;
+        ensure!(
+            md.is_file() && md.nlink() == 1 && md.len() == 0 && file.stream_position()? == 0,
+            "空の一時ファイルが必要"
+        );
+        Ok(stage)
+    }
+}

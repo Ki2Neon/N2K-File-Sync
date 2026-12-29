@@ -1,0 +1,417 @@
+//! Bounded messages inside the authenticated channel. A resume is valid
+//! only for an exact pair of reciprocal targets and the current grant.
+use super::*;
+use n2k_secure::Session;
+use serde::de::DeserializeOwned;
+
+const CONTROL_MAX: usize = 8192;
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum Hello {
+    Pair {
+        handle: String,
+    },
+    Resume {
+        host: String,
+        guest: String,
+        grant: String,
+        direction: Direction,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+enum Reply {
+    Ready,
+    Busy,
+    Unavailable,
+}
+
+pub(super) fn send<S: Write, T: Serialize>(stream: &mut S, value: &T) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    ensure!(bytes.len() <= CONTROL_MAX, "登録情報が大きすぎる");
+    stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    stream.write_all(&bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
+pub(super) fn read<S: Read, T: DeserializeOwned>(stream: &mut S) -> Result<T> {
+    let mut header = [0; 4];
+    stream.read_exact(&mut header)?;
+    let size = u32::from_be_bytes(header) as usize;
+    ensure!((1..=CONTROL_MAX).contains(&size), "接続情報の長さが不正");
+    let mut data = vec![0; size];
+    stream.read_exact(&mut data)?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
+fn link(addr: Option<SocketAddrV4>) -> Link {
+    if addr.is_some() { Link::Lan } else { Link::Usb }
+}
+
+// Only one PC can be attached to the phone. Postpone other USB routes
+// until the next interval (or a cable-change wake-up), including the route
+// that prompted this handshake. Otherwise it loops every five seconds.
+#[cfg(any(target_os = "android", test))]
+pub(super) fn usb_route(data: &mut Inner, expected: &Key, peer: &str, now: Instant) -> Option<Key> {
+    let retry = now + Duration::from_secs(data.prefs.interval);
+    let mut candidates = Vec::new();
+    for t in data.prefs.targets.iter().filter(|t| t.enabled) {
+        for b in t
+            .devices
+            .iter()
+            .filter(|b| b.enabled && !b.host && b.link == Link::Usb)
+        {
+            let key = (t.id.clone(), b.peer.clone());
+            if b.peer != peer {
+                data.schedule.next.insert(key, retry);
+                continue;
+            }
+            let requested = data.schedule.requested.contains_key(&key);
+            if !data.prefs.resident && !requested {
+                continue;
+            }
+            let next = data.schedule.next.get(&key).copied();
+            if &key == expected || next.is_none_or(|at| at <= now) {
+                candidates.push((&key != expected, !requested, next, key));
+            }
+        }
+    }
+    candidates.into_iter().min().map(|(_, _, _, key)| key)
+}
+
+impl Engine {
+    pub(super) fn incoming<S: Read + Write>(
+        &self,
+        stream: S,
+        addr: Option<SocketAddrV4>,
+        control: &Control,
+        selected_usb: Option<&Key>,
+    ) -> Result<()> {
+        let name = self.inner().prefs.name.clone();
+        let transport = link(addr);
+        let mut session = n2k_secure::establish(stream, true, &self.platform.state, &name, |p| {
+            if p.id == self.id || control.check().is_err() {
+                return false;
+            }
+            if let Some(key) = selected_usb {
+                return transport == Link::Usb
+                    && p.id == key.1
+                    && self.authorized(key, true, transport).is_some();
+            }
+            let data = self.inner();
+            let offer = data.pair.as_ref().is_some_and(|p| {
+                !p.busy
+                    && p.expires > Instant::now()
+                    && p.offer.as_ref().is_some_and(|t| t.link == transport)
+            });
+            offer
+                || data.prefs.targets.iter().any(|t| {
+                    t.enabled
+                        && t.binding(&p.id)
+                            .is_some_and(|b| b.enabled && b.host && b.link == transport)
+                })
+        })?;
+        control.check()?;
+        let hello: Hello = read(&mut session)?;
+        let (id, remote, grant, direction) = match hello {
+            Hello::Pair { handle } => {
+                ensure!(selected_usb.is_none(), "登録済みの USB 端末を選択する");
+                return self.host_pair(&mut session, &handle, addr, control);
+            }
+            Hello::Resume {
+                host,
+                guest,
+                grant,
+                direction,
+            } => (host, guest, grant, direction),
+        };
+        let key = (id, session.peer.id.clone());
+        let Some((target, device)) = self
+            .authorized(&key, true, transport)
+            .filter(|_| selected_usb.is_none_or(|selected| selected == &key))
+            .filter(|(_, b)| b.remote == remote && b.grant == grant && b.direction == direction)
+        else {
+            send(&mut session, &Reply::Unavailable)?;
+            bail!("この機器と同期対象の組み合わせは許可されていない");
+        };
+        let Ok(_gate) = self.transfer.try_lock() else {
+            send(&mut session, &Reply::Busy)?;
+            bail!("ほかの対象を同期中");
+        };
+        send(&mut session, &Reply::Ready)?;
+        self.run_sync(session, control, target, device, addr)
+    }
+
+    /// A TLS peer may have access to two different targets. Never accept a
+    /// peer ID alone, a guessed path, or state that predates the current grant.
+    fn authorized(&self, key: &Key, host: bool, link: Link) -> Option<(Target, Binding)> {
+        let data = self.inner();
+        if !data.prefs.resident && !data.schedule.requested.contains_key(key) {
+            return None;
+        }
+        let t = data.prefs.target(&key.0).ok()?;
+        let b = t.binding(&key.1)?;
+        (t.enabled && b.enabled && b.host == host && b.link == link).then(|| (t.clone(), b.clone()))
+    }
+
+    pub(super) fn connect_peer<S: Read + Write>(
+        &self,
+        stream: S,
+        transport: Link,
+        expected_id: &str,
+        control: &Control,
+    ) -> Result<Session<S>> {
+        let name = self.inner().prefs.name.clone();
+        n2k_secure::establish(stream, false, &self.platform.state, &name, |p| {
+            if control.check().is_err() || p.id == self.id {
+                return false;
+            }
+            if transport == Link::Usb {
+                let data = self.inner();
+                data.prefs.targets.iter().any(|t| {
+                    t.enabled
+                        && t.binding(&p.id)
+                            .is_some_and(|b| b.enabled && !b.host && b.link == Link::Usb)
+                })
+            } else {
+                p.id == expected_id
+            }
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn outgoing_usb<S: Read + Write>(
+        &self,
+        stream: S,
+        expected: &Key,
+        control: &Control,
+    ) -> Result<()> {
+        let session = self.connect_peer(stream, Link::Usb, &expected.1, control)?;
+        let Some(key) = usb_route(
+            &mut self.inner(),
+            expected,
+            &session.peer.id,
+            Instant::now(),
+        ) else {
+            return Ok(());
+        };
+        if let Err(e) = self.resume(session, None, &key, control) {
+            self.connection_error(key, e);
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume<S: Read + Write>(
+        &self,
+        mut session: Session<S>,
+        addr: Option<SocketAddrV4>,
+        key: &Key,
+        control: &Control,
+    ) -> Result<()> {
+        control.check()?;
+        let transport = link(addr);
+        ensure!(session.peer.id == key.1, "接続先の端末が異なる");
+        let (target, binding) = self
+            .authorized(key, false, transport)
+            .context("同期設定が変更された")?;
+        let _gate = self
+            .transfer
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("ほかの対象を同期中"))?;
+        send(
+            &mut session,
+            &Hello::Resume {
+                host: binding.remote.clone(),
+                guest: target.id.clone(),
+                grant: binding.grant.clone(),
+                direction: binding.direction,
+            },
+        )?;
+        match read::<_, Reply>(&mut session)? {
+            Reply::Ready => self.run_sync(session, control, target, binding, addr),
+            Reply::Busy => bail!("相手の PC が同期中。接続待ち"),
+            Reply::Unavailable => bail!("相手側の同期が停止中、または機器の登録が解除された"),
+        }
+    }
+
+    fn run_sync<S: Read + Write>(
+        &self,
+        mut session: Session<S>,
+        control: &Control,
+        target: Target,
+        device: Binding,
+        addr: Option<SocketAddrV4>,
+    ) -> Result<()> {
+        let key = (target.id.clone(), device.peer.clone());
+        let mut profile = target.profile.clone();
+        profile.direction = device.direction;
+        profile.link = device.link;
+        profile.port = device.port;
+        profile.address = addr.map(|a| a.ip().to_string()).unwrap_or_default();
+        control.check()?;
+        control.timeout(1800)?;
+        let started = Instant::now();
+        {
+            let mut data = self.inner();
+            control.check()?;
+            #[cfg(not(target_os = "android"))]
+            if device.link == Link::Usb {
+                data.usb_host.deadline = None;
+            }
+            let current = data.prefs.target(&key.0)?;
+            ensure!(
+                (data.prefs.resident || data.schedule.requested.contains_key(&key))
+                    && data
+                        .pair
+                        .as_ref()
+                        .is_none_or(|p| p.staging.as_deref() != Some(key.0.as_str()))
+                    && current.enabled
+                    && current.scope == target.scope
+                    && current.binding(&key.1) == Some(&device),
+                "同期設定が変わった"
+            );
+            data.task = Some((key.clone(), control.clone()));
+            data.status.active = Some(Active {
+                target: key.0.clone(),
+                label: format!("{} と照合中", session.peer.name),
+                progress: None,
+            });
+            self.publish();
+        }
+        let result = (|| -> Result<Totals> {
+            target.validate(&self.live_platform()?)?;
+            let options = n2k_sync::Options {
+                root: profile
+                    .tree_uri
+                    .as_deref()
+                    .map(Into::into)
+                    .unwrap_or_else(|| profile.root.clone()),
+                state_dir: self.platform.state.clone(),
+                peer_id: format!("{}:{}", device.peer, device.grant),
+                is_host: device.host,
+                mode: device.direction.mode(),
+            };
+            let report = |progress: n2k_sync::Progress| {
+                use n2k_sync::Phase::*;
+                let phase = match progress.phase {
+                    Scanning => "確認中",
+                    Comparing => "比較中",
+                    Sending => "送信中",
+                    Receiving => "受信中",
+                    Finishing => "完了処理中",
+                };
+                if let Some(active) = &mut self.inner().status.active {
+                    active.label = format!("{} · {phase}", device.name);
+                    active.progress = Some(progress);
+                    self.changes.send_replace(());
+                }
+            };
+            control.check()?;
+            let summary = match profile.tree_uri.as_deref() {
+                #[cfg(target_os = "android")]
+                Some(uri) => n2k_sync::sync_documents_selected(
+                    &mut session,
+                    &options,
+                    platform::open_tree(uri)?,
+                    profile.selected.as_deref(),
+                    report,
+                    &control.stop,
+                )?,
+                #[cfg(not(target_os = "android"))]
+                Some(_) => bail!("Android の保存先は PC では開けない"),
+                None => n2k_sync::sync_selected(
+                    &mut session,
+                    &options,
+                    profile.selected.as_deref(),
+                    report,
+                    &control.stop,
+                )?,
+            };
+            session.finish().context("相手の転送完了を確認できない")?;
+            Ok(summary.into())
+        })();
+        let error = if control.check().is_err() {
+            Some("同期を中止した".to_owned())
+        } else {
+            result.as_ref().err().map(|e| format!("{e:#}"))
+        };
+        let entry = Entry {
+            at: Entry::time(),
+            profile,
+            peer: session.peer.name.clone(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            totals: result.as_ref().ok().cloned().unwrap_or_default(),
+            error,
+        };
+        self.complete(key, &device, entry);
+        result.map(|_| ())
+    }
+
+    fn complete(&self, key: Key, device: &Binding, entry: Entry) {
+        let now = Instant::now();
+        let mut data = self.inner();
+        data.status.active = None;
+        data.status.waiting.remove(&key);
+        data.task = None;
+        self.publish();
+        let manual = data.schedule.requested.remove(&key).is_some();
+        let mut prefs = data.prefs.clone();
+        let resident = prefs.resident;
+        let Ok(t) = prefs.target_mut(&key.0) else {
+            return;
+        };
+        let Some(b) = t
+            .devices
+            .iter_mut()
+            .find(|b| b.peer == key.1 && b.grant == device.grant)
+        else {
+            return;
+        };
+        let previous = b.last.clone();
+        let changed = entry.totals.sent > 0
+            || entry.totals.received > 0
+            || entry.totals.folders > 0
+            || entry.totals.conflicts > 0;
+        let muted = entry
+            .error
+            .as_ref()
+            .is_some_and(|e| data.status.errors.get(&key) == Some(e));
+        if let Some(error) = &entry.error {
+            data.status.errors.insert(key.clone(), error.clone());
+        } else {
+            data.status.errors.remove(&key);
+            data.schedule.failures.remove(&key);
+            b.last = Some(entry.at.clone());
+            b.name = entry.peer.clone();
+            b.address = entry.profile.address.clone();
+            // A phone acts as a store-and-forward bridge. After a receive,
+            // notify all of this target's other links without trusting them
+            // to initiate sessions against one another.
+            if resident && (entry.totals.received > 0 || entry.totals.folders > 0) {
+                for other in t.devices.iter().filter(|x| x.enabled && x.peer != key.1) {
+                    let next = (key.0.clone(), other.peer.clone());
+                    data.schedule.next.remove(&next);
+                    if other.host {
+                        data.schedule.requested.insert(next, now + REQUEST_LIFETIME);
+                    }
+                }
+            }
+        }
+        let interval = Duration::from_secs(prefs.interval);
+        data.schedule.next.insert(key, now + interval);
+        if manual
+            || changed
+            || (previous.is_none() && entry.error.is_none())
+            || (entry.error.is_some() && !muted)
+        {
+            prefs.record(entry);
+        }
+        if prefs != data.prefs {
+            match prefs.save(&self.platform.state) {
+                Ok(()) => data.prefs = prefs,
+                Err(e) => data.status.issue = format!("同期の記録を保存できない。{e:#}"),
+            }
+        }
+    }
+}

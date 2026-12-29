@@ -1,0 +1,302 @@
+package io.n2k.sync
+
+import android.content.ContentResolver
+import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract as Docs
+import android.provider.DocumentsContract.Document as Doc
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructStat
+import android.util.AtomicFile
+import org.json.JSONObject
+import java.io.File
+import java.io.FileNotFoundException
+import java.security.MessageDigest
+import java.util.UUID
+
+/**
+ * One local Storage Access Framework grant for one sync session. Rust owns the
+ * file descriptors. Data never goes through a JSON string or the WebView.
+ * Use IDs returned by the provider, never a path supplied by the network.
+ */
+class DocumentTree(context: Context, private val tree: Uri) {
+    private val resolver = context.contentResolver
+    private val rootId = Docs.getTreeDocumentId(tree)
+    private val dirs = mutableMapOf("" to rootId)
+    private val files = mutableMapOf<String, String>()
+    private val ids = mutableSetOf(rootId)
+    private val pending = mutableMapOf<String, Pending>()
+    private var lastRead: Pair<String, StructStat>? = null
+    private val journal = AtomicFile(File(context.noBackupFilesDir, "replace-" +
+        MessageDigest.getInstance("SHA-256").digest(tree.toString().toByteArray())
+            .joinToString("") { "%02x".format(it) } + ".json"))
+
+    private data class Node(val id: String, val name: String, val dir: Boolean, val flags: Int)
+    private data class Pending(val parent: String, val node: Node, val stat: StructStat)
+
+    companion object {
+        const val STORAGE = "com.android.externalstorage.documents"
+        private const val MAX_ITEMS = 150_000
+        private const val MAX_NAMES = 24 * 1024 * 1024
+        private val projection = arrayOf(
+            Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE, Doc.COLUMN_FLAGS
+        )
+
+        // The Android local provider returns seekable files, unique names and
+        // collision-safe renames. Cloud providers may return pipes or duplicate names.
+        fun checkUri(tree: Uri) {
+            require(tree.scheme == ContentResolver.SCHEME_CONTENT && tree.authority == STORAGE &&
+                Docs.isTreeUri(tree) && tree.pathSegments.size == 2) {
+                "端末の内部ストレージまたは SD カードからフォルダーを選ぶ。"
+            }
+            val id = Docs.getTreeDocumentId(tree)
+            val location = id.substringAfter(':', "")
+            val parts = location.split('/')
+            val protectedAndroid = parts.first().equals("Android", true) &&
+                !parts.getOrNull(1).equals("media", true)
+            require(!location.equals("Download", true) && !protectedAndroid &&
+                parts.none { it.isEmpty() || it == "." || it == ".." || it.any(Char::isISOControl) }) {
+                "Documents や Download の中に同期用フォルダーを作成して選ぶ。"
+            }
+        }
+
+        private fun node(cursor: android.database.Cursor): Node {
+            val flags = cursor.getInt(3)
+            check(flags and (Doc.FLAG_VIRTUAL_DOCUMENT or Doc.FLAG_PARTIAL) == 0) {
+                "仮想ファイルやダウンロード中の項目は同期できない。"
+            }
+            val name = checkNotNull(cursor.getString(1))
+            check(name.isNotEmpty() && '/' !in name && name != "." && name != ".." &&
+                name.none { it.isISOControl() }) { "項目名を確認できない。" }
+            return Node(checkNotNull(cursor.getString(0)), name,
+                checkNotNull(cursor.getString(2)) == Doc.MIME_TYPE_DIR, flags)
+        }
+
+        private fun inspect(resolver: ContentResolver, uri: Uri): Node {
+            val cursor = resolver.query(uri, projection, null, null, null)
+                ?: throw FileNotFoundException("選択した場所を開けない。")
+            return cursor.use {
+                check(it.moveToFirst()) { "項目が見つからない。" }
+                val item = node(it)
+                check(!it.moveToNext() && item.id == Docs.getDocumentId(uri)) { "項目を特定できない。" }
+                item
+            }
+        }
+
+        fun label(resolver: ContentResolver, tree: Uri): String {
+            checkUri(tree)
+            check(resolver.persistedUriPermissions.any {
+                it.uri == tree && it.isReadPermission && it.isWritePermission
+            }) { "アクセスの許可がない。「フォルダーを選択」で許可し直す。" }
+            val id = Docs.getTreeDocumentId(tree)
+            val root = inspect(resolver, Docs.buildDocumentUriUsingTree(tree, id))
+            check(root.dir && root.flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0) {
+                "書き込みが可能なフォルダーを選ぶ。"
+            }
+            // Android's storage volume prefix is used only for the on-screen label.
+            val volume = id.substringBefore(':').let { if (it == "primary") "内部ストレージ" else it }
+            val path = id.substringAfter(':')
+            check(path.substringAfterLast('/') == root.name) { "フォルダー名が変わった。選択し直す。" }
+            return "$volume/$path"
+        }
+    }
+
+    init {
+        label(resolver, tree)
+        recover()
+    }
+
+    private fun uri(id: String): Uri = Docs.buildDocumentUriUsingTree(tree, id)
+    private fun directory(parent: String): String =
+        checkNotNull(dirs[parent]) { "指定されたフォルダーを開けない。" }
+    private fun child(parent: String, name: String) = if (parent.isEmpty()) name else "$parent/$name"
+
+    private fun children(parentId: String, each: (Node) -> Unit) {
+        val children = Docs.buildChildDocumentsUriUsingTree(tree, parentId)
+        val cursor = resolver.query(children, projection, null, null, null)
+            ?: throw FileNotFoundException("フォルダー内を確認できない。")
+        cursor.use {
+            check(it.count <= MAX_ITEMS && !it.extras.getBoolean(Docs.EXTRA_LOADING) &&
+                it.extras.getString(Docs.EXTRA_ERROR) == null) { "フォルダー内の全項目を取得できない。" }
+            var count = 0
+            while (it.moveToNext()) {
+                each(node(it))
+                count++
+            }
+            check(count == it.count) { "フォルダー内の一覧が途中で変わった。" }
+        }
+    }
+
+    // Called once per directory during the scan. No query per sibling on subsequent opens.
+    fun entries(parent: String): String {
+        val result = StringBuilder("[")
+        var bytes = 0
+        children(directory(parent)) { entry ->
+            val path = child(parent, entry.name)
+            bytes += path.toByteArray().size
+            check(bytes <= MAX_NAMES && ids.size <= MAX_ITEMS) { "ファイル一覧の上限を超えた。" }
+            check(entry.id.isNotEmpty() && ids.add(entry.id) && path !in dirs && path !in files) {
+                "重複する項目が見つかった。"
+            }
+            (if (entry.dir) dirs else files)[path] = entry.id
+            if (result.length > 1) result.append(',')
+            result.append('[').append(JSONObject.quote(entry.name)).append(',').append(entry.dir).append(']')
+        }
+        return result.append(']').toString()
+    }
+
+    private fun create(parent: String, name: String, directory: Boolean): Node {
+        val mime = if (directory) Doc.MIME_TYPE_DIR else "application/octet-stream"
+        val created = Docs.createDocument(resolver, uri(directory(parent)), mime, name)
+            ?: throw FileNotFoundException("項目を作成できない。")
+        val item = inspect(resolver, created)
+        check(item.dir == directory && item.name == name && ids.add(item.id)) {
+            "同じ名前の項目があるか、Android が名前を変更した。"
+        }
+        return item
+    }
+
+    fun createDirectory(path: String) {
+        check(path !in files && path !in dirs) { "同名の項目がある。" }
+        val item = create(path.substringBeforeLast('/', ""), path.substringAfterLast('/'), true)
+        dirs[path] = item.id
+    }
+
+    private fun descriptor(id: String, mode: String) =
+        resolver.openFileDescriptor(uri(id), mode) ?: throw FileNotFoundException("項目を開けない。")
+
+    fun openRead(path: String): Int {
+        val id = checkNotNull(files[path]) { "ファイルが見つからない。" }
+        return descriptor(id, "r").use {
+            val stat = Os.fstat(it.fileDescriptor)
+            check(OsConstants.S_ISREG(stat.st_mode) && stat.st_nlink == 1L) {
+                "通常のファイルだけを同期できる。"
+            }
+            lastRead = path to stat
+            it.detachFd()
+        }
+    }
+
+    fun beginWrite(parent: String, token: String): Int {
+        val temp = create(parent, ".n2k-stage-$token.part", false)
+        val required = Doc.FLAG_SUPPORTS_RENAME or Doc.FLAG_SUPPORTS_DELETE
+        check(temp.flags and required == required) { "この場所では安全にファイルを置き換えられない。" }
+        return descriptor(temp.id, "rw").use {
+            val stat = Os.fstat(it.fileDescriptor)
+            check(OsConstants.S_ISREG(stat.st_mode) && stat.st_size == 0L && stat.st_nlink == 1L)
+            pending[token] = Pending(parent, temp, stat)
+            it.detachFd()
+        }
+    }
+
+    // Android may expose different devices for "r" and "rw" on the same
+    // volume. Compare a descriptor using the same mode as its original.
+    private fun current(id: String, mode: String = "r") =
+        descriptor(id, mode).use { Os.fstat(it.fileDescriptor) }
+
+    private fun sameFile(a: StructStat, b: StructStat) =
+        a.st_dev == b.st_dev && a.st_ino == b.st_ino && OsConstants.S_ISREG(b.st_mode) && b.st_nlink == 1L
+
+    private fun sameVersion(a: StructStat, b: StructStat) =
+        sameFile(a, b) && a.st_size == b.st_size && a.st_mtim == b.st_mtim
+
+    private fun removeOwned(node: Node, stat: StructStat, mode: String = "rw") {
+        val actual = inspect(resolver, uri(node.id))
+        check(!actual.dir && actual.name == node.name && sameFile(stat, current(node.id, mode))) {
+            "保存中のファイルが変更された。"
+        }
+        check(Docs.deleteDocument(resolver, uri(node.id))) { "一時ファイルを削除できない。" }
+    }
+
+    fun discard(token: String) {
+        val temp = pending.remove(token) ?: return
+        removeOwned(temp.node, temp.stat)
+    }
+
+    private fun rename(id: String, name: String): Node {
+        val updated = Docs.renameDocument(resolver, uri(id), name)
+            ?: throw FileNotFoundException("ファイル名を変更できない。")
+        return inspect(resolver, updated).also { check(!it.dir) }
+    }
+
+    // The local provider auto-numbers collisions. Report them to the sync engine
+    // without replacing the other file, and clean up only our own staged inode.
+    fun publish(token: String, name: String, replace: Boolean): Boolean {
+        val temp = checkNotNull(pending[token])
+        val path = child(temp.parent, name)
+        val oldId = files[path]
+        if (!replace && (oldId != null || path in dirs)) return false
+        val complete = current(temp.node.id, "rw")
+        check(sameFile(temp.stat, complete)) { "一時ファイルが変更された。" }
+        val checked = lastRead
+        try {
+            val original = if (replace) {
+                check(oldId != null && checked != null && checked.first == path &&
+                    sameVersion(checked.second, current(oldId))) { "受信先が同期中に変更された。" }
+                val backup = "n2k-recovery-${UUID.randomUUID()}.bak"
+                recordReplacement(directory(temp.parent), name, backup)
+                rename(oldId, backup).also {
+                    check(it.name == backup && sameVersion(checked.second, current(it.id))) {
+                        "旧ファイルを保護できなかった。"
+                    }
+                }
+            } else null
+            val result = rename(temp.node.id, name)
+            pending.remove(token)
+            if (result.name != name) {
+                removeOwned(result, complete)
+                return false
+            }
+            check(sameVersion(complete, current(result.id, "rw"))) { "保存したファイルを確認できない。" }
+            files[path] = result.id
+            if (original != null) {
+                check(sameVersion(checked!!.second, current(original.id))) {
+                    "退避した旧ファイルが変更された。"
+                }
+                removeOwned(original, checked.second, "r")
+                journal.delete()
+            }
+            return true
+        } finally {
+            if (replace && journal.baseFile.exists()) recover()
+        }
+    }
+
+    // SAF has no atomic replace. Keep the original on the same volume, and
+    // durably record how to restore its name before moving it out of the way.
+    private fun recordReplacement(parentId: String, name: String, backup: String) {
+        val data = JSONObject().put("tree", tree.toString()).put("parent", parentId)
+            .put("name", name).put("backup", backup).toString().toByteArray()
+        val output = journal.startWrite()
+        try {
+            output.write(data)
+            journal.finishWrite(output)
+        } catch (e: Exception) {
+            journal.failWrite(output)
+            throw e
+        }
+        check(journal.readFully().contentEquals(data)) { "旧ファイルの復元情報を保存できない。" }
+    }
+
+    private fun recover() {
+        if (!journal.baseFile.exists()) return
+        val saved = JSONObject(String(journal.readFully()))
+        check(saved.getString("tree") == tree.toString()) { "復元対象のフォルダーが異なる。" }
+        val name = saved.getString("name")
+        val backup = saved.getString("backup")
+        var previous: Node? = null
+        var exists = false
+        children(saved.getString("parent")) {
+            if (it.name == name) exists = true
+            if (it.name == backup) previous = it
+        }
+        previous?.let {
+            check(!it.dir && !exists) {
+                "中断された更新を検出。$name と $backup の両方がある。内容を確認して $backup を別の場所に移す。"
+            }
+            check(rename(it.id, name).name == name) { "旧ファイルを復元できない。$backup を確認。" }
+        }
+        journal.delete()
+    }
+}

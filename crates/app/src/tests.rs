@@ -1,0 +1,493 @@
+//! Integration tests use separate identities, state roots, actual TLS sockets
+//! and the production worker. QR frames enter at the camera callback boundary.
+use super::*;
+use std::{
+    fs,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+};
+use tempfile::tempdir;
+
+use crate::lan::test_port as port;
+
+fn device(dir: &Path, name: &str, port: u16) -> Arc<Engine> {
+    let home = dir.join(name);
+    let platform = Platform {
+        state: home.join("state"),
+        inbox: home.join("Sync"),
+        shared: home.clone(),
+        device: name.into(),
+        all_files: true,
+        lan: true,
+        usb: false,
+        dark: false,
+        resident: true,
+        resident_error: String::new(),
+    };
+    fs::create_dir_all(&platform.inbox).unwrap();
+    fs::create_dir_all(&platform.state).unwrap();
+    let e = Engine::new(platform, port).unwrap();
+    e.start();
+    e
+}
+
+fn item(e: &Engine, root: impl Into<PathBuf>) -> String {
+    let mut profile = Profile::new(&e.platform);
+    profile.root = root.into();
+    e.add(profile).unwrap()
+}
+fn add(e: &Engine) -> String {
+    item(e, &e.platform.inbox)
+}
+fn wait(hint: &str, check: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !check() {
+        assert!(start.elapsed() < Duration::from_secs(18), "timeout: {hint}");
+        thread::sleep(Duration::from_millis(35));
+    }
+}
+
+fn stop(e: Arc<Engine>) {
+    e.stopped.store(true, Ordering::Release);
+    e.cancel_pair();
+    let weak = Arc::downgrade(&e);
+    drop(e);
+    wait("engine shut down", || weak.strong_count() == 0);
+}
+
+fn code(e: &Engine) -> String {
+    match e.snapshot().1.pair {
+        PairView::Show { value, .. } => value,
+        _ => panic!("no active invitation"),
+    }
+}
+
+fn qr(
+    host: &Arc<Engine>,
+    id: &str,
+    guest: &Arc<Engine>,
+    destination: Option<&str>,
+    mode: Direction,
+) -> String {
+    let old_binding = |settings: &Settings| {
+        settings.targets.iter().find_map(|t| {
+            t.binding(&host.id)
+                .filter(|b| b.remote == id)
+                .map(|b| b.grant.clone())
+        })
+    };
+    let previous = old_binding(&guest.settings());
+    host.offer(id, Method::Qr, mode, None).unwrap();
+    let text = code(host);
+    let mut invite = pairing::Invite::parse(&text).unwrap();
+    assert_eq!(invite.id, host.id);
+    invite.endpoints = vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port)];
+    wait("waiting for QR", || {
+        lan::probe(invite.endpoints[0], false, &host.id).is_ok()
+    });
+    guest.scan(destination.map(String::from)).unwrap();
+    guest.scanned(format!("{}:127.0.0.1", text.rsplit_once(':').unwrap().0));
+    wait("second image", || {
+        matches!(host.snapshot().1.pair, PairView::Show { second: true, .. })
+    });
+    assert_eq!(old_binding(&guest.settings()), previous);
+    let second = code(host);
+    assert!(second.starts_with("N2K2:"));
+    guest.scanned(second);
+    wait("registration", || {
+        matches!(guest.snapshot().1.pair, PairView::Done(..))
+    });
+    let PairView::Done(local, _) = guest.snapshot().1.pair else {
+        unreachable!()
+    };
+    wait("initial sync", || {
+        guest
+            .settings()
+            .target(&local)
+            .unwrap()
+            .binding(&host.id)
+            .unwrap()
+            .last
+            .is_some()
+    });
+    wait("both acknowledged", || {
+        host.settings()
+            .target(id)
+            .unwrap()
+            .binding(&guest.id)
+            .unwrap()
+            .last
+            .is_some()
+    });
+    local
+}
+
+#[test]
+fn qr_bridge_forwards_changes_after_restart_without_simultaneous_pcs() {
+    let root = tempdir().unwrap();
+    let pa = port();
+    let a = device(root.path(), "alpha", pa);
+    let p = device(root.path(), "phone", port());
+    let target = add(&a);
+    fs::write(a.platform.inbox.join("写真.jpg"), b"1").unwrap();
+    let shared = qr(&a, &target, &p, None, Direction::Both);
+    let local = p.settings().target(&shared).unwrap().profile.root.clone();
+    assert_eq!(fs::read(local.join("写真.jpg")).unwrap(), b"1");
+    stop(a);
+    let b = device(root.path(), "beta", port());
+    let target_b = add(&b);
+    fs::write(b.platform.inbox.join("文書.txt"), b"2").unwrap();
+    qr(&b, &target_b, &p, Some(&shared), Direction::Both);
+    assert_eq!(p.settings().target(&shared).unwrap().devices.len(), 2);
+    assert_eq!(fs::read(b.platform.inbox.join("写真.jpg")).unwrap(), b"1");
+    assert_eq!(fs::read(local.join("文書.txt")).unwrap(), b"2");
+    stop(b);
+    stop(p);
+    let a = device(root.path(), "alpha", pa);
+    let p = device(root.path(), "phone", port());
+    wait("received from offline PC", || {
+        a.platform.inbox.join("文書.txt").exists()
+    });
+    assert_eq!(fs::read(a.platform.inbox.join("文書.txt")).unwrap(), b"2");
+    assert_eq!(a.settings().target(&target).unwrap().devices.len(), 1);
+    assert!(matches!(p.snapshot().1.pair, PairView::None));
+    stop(a);
+    stop(p);
+}
+
+#[test]
+fn single_file_stays_limited_on_both_links_and_does_not_export_siblings() {
+    let root = tempdir().unwrap();
+    let a = device(root.path(), "alpha", port());
+    let b = device(root.path(), "beta", port());
+    let p = device(root.path(), "phone", port());
+    let file = a.platform.inbox.join("研究.md");
+    fs::write(&file, b"note").unwrap();
+    fs::write(a.platform.inbox.join("out-of-scope"), b"ignore").unwrap();
+    let first = item(&a, &file);
+    let middle = qr(&a, &first, &p, None, Direction::Both);
+    let phone = p.settings().target(&middle).unwrap().clone();
+    assert!(!phone.directory());
+    assert_eq!(phone.label(), "研究.md");
+    assert!(!phone.profile.root.join("out-of-scope").exists());
+    fs::write(phone.profile.root.join("private.txt"), b"not for beta").unwrap();
+    fs::write(b.platform.inbox.join("unrelated"), b"not for phone").unwrap();
+    let last = add(&b);
+    qr(&b, &last, &p, Some(&middle), Direction::Both);
+    assert_eq!(fs::read(b.platform.inbox.join("研究.md")).unwrap(), b"note");
+    assert!(!b.platform.inbox.join("private.txt").exists());
+    assert!(!phone.profile.root.join("unrelated").exists());
+    assert!(!b.settings().target(&last).unwrap().directory());
+    stop(a);
+    stop(b);
+    stop(p);
+}
+
+#[test]
+fn code_roles_pause_exact_grants_and_automatic_local_discovery() {
+    let root = tempdir().unwrap();
+    let port = port();
+    let host = device(root.path(), "pc1", port);
+    let guest = device(root.path(), "pc2", port);
+    let id = add(&host);
+    let local = add(&guest);
+    assert_eq!(add(&guest), local);
+    host.offer(&id, Method::Code, Direction::Phone, None)
+        .unwrap();
+    let password = code(&host);
+    assert_eq!(password.len(), 4);
+    assert!(password.bytes().all(|b| b.is_ascii_alphanumeric()));
+    fs::write(host.platform.inbox.join("sent"), "ok").unwrap();
+    fs::write(guest.platform.inbox.join("private"), "local").unwrap();
+    guest.join(&local, password.to_lowercase()).unwrap();
+    wait("pc enrollment", || {
+        guest
+            .settings()
+            .history
+            .first()
+            .is_some_and(|e| e.error.is_none())
+    });
+    assert!(guest.platform.inbox.join("sent").exists());
+    assert!(!host.platform.inbox.join("private").exists());
+    let device = guest
+        .settings()
+        .target(&local)
+        .unwrap()
+        .binding(&host.id)
+        .unwrap()
+        .clone();
+    assert_eq!(device.remote, id);
+    host.toggle(&id, Some(&guest.id), false).unwrap();
+    fs::write(host.platform.inbox.join("later"), "paused").unwrap();
+    assert!(
+        guest
+            .sync_guest(&(local.clone(), host.id.clone()), &device)
+            .is_err()
+    );
+    assert!(!guest.platform.inbox.join("later").exists());
+    host.toggle(&id, Some(&guest.id), true).unwrap();
+    guest
+        .edit(|s| {
+            let b = &mut s.target_mut(&local)?.devices[0];
+            b.address = "127.0.0.77".into();
+            Ok(())
+        })
+        .unwrap();
+    guest.request(&local).unwrap();
+    wait("discovery after address change", || {
+        guest.platform.inbox.join("later").exists()
+    });
+    wait("success recorded", || {
+        guest.settings().target(&local).unwrap().devices[0].address == "127.0.0.1"
+    });
+    // Replace only the local grant. Correct peer and paths cannot authorize a stale grant.
+    guest
+        .edit(|s| {
+            s.target_mut(&local)?.devices[0].grant = random_hex(16)?;
+            Ok(())
+        })
+        .unwrap();
+    fs::write(host.platform.inbox.join("blocked"), "private").unwrap();
+    assert!(
+        guest
+            .sync_guest(&(local.clone(), host.id.clone()), &device)
+            .is_err()
+    );
+    assert!(!guest.platform.inbox.join("blocked").exists());
+    host.remove(&id, None).unwrap();
+    assert!(host.platform.inbox.join("sent").exists());
+    assert!(host.settings().targets.is_empty());
+    stop(guest);
+    stop(host);
+}
+
+#[test]
+fn bad_code_expires_after_three_tries_without_persisting_a_peer() {
+    let root = tempdir().unwrap();
+    let p = port();
+    let a = device(root.path(), "pc", p);
+    let b = device(root.path(), "guest", p);
+    let id = add(&a);
+    let local = add(&b);
+    fs::write(a.platform.inbox.join("private"), "only me").unwrap();
+    a.offer(&id, Method::Code, Direction::Both, None).unwrap();
+    let wrong = if code(&a) == "2345" { "A123" } else { "2345" };
+    for _ in 0..3 {
+        b.join(&local, wrong.to_owned()).unwrap();
+        wait("wrong code rejected", || {
+            matches!(b.snapshot().1.pair, PairView::Failed(_))
+        });
+    }
+    wait("attempt limit", || {
+        matches!(a.snapshot().1.pair, PairView::Failed(_))
+    });
+    assert!(a.settings().targets[0].devices.is_empty());
+    assert!(b.settings().targets[0].devices.is_empty());
+    assert!(!b.platform.inbox.join("private").exists());
+    stop(a);
+    stop(b);
+}
+
+#[test]
+fn no_pairing_with_one_qr_cancelled_or_expired_invitations() {
+    let root = tempdir().unwrap();
+    let a = device(root.path(), "alpha", port());
+    let b = device(root.path(), "phone", port());
+    let target = add(&a);
+    a.offer(&target, Method::Qr, Direction::Both, None).unwrap();
+    let first = code(&a);
+    let prefix = first.rsplit_once(':').unwrap().0;
+    assert!(pairing::Invite::parse(&format!("{prefix}:8.8.8.8")).is_err());
+    let first = format!("{prefix}:127.0.0.1");
+    wait("qr listener", || {
+        lan::probe(SocketAddrV4::new(Ipv4Addr::LOCALHOST, a.port), false, &a.id).is_ok()
+    });
+    b.scan(None).unwrap();
+    b.scanned(first);
+    wait("waiting for second QR", || {
+        matches!(a.snapshot().1.pair, PairView::Show { second: true, .. })
+    });
+    b.cancel_pair();
+    wait("aborted on both", || a.inner().pair.is_none());
+    assert!(b.settings().targets.is_empty() && a.settings().targets[0].devices.is_empty());
+    a.offer(&target, Method::Code, Direction::Both, None)
+        .unwrap();
+    a.inner().pair.as_mut().unwrap().expires = Instant::now();
+    a.expire();
+    assert!(a.inner().pair.is_none());
+    stop(a);
+    stop(b);
+}
+
+#[test]
+fn failed_staging_preserves_grants_and_retry_reuses_the_same_inbox() {
+    let root = tempdir().unwrap();
+    let host = device(root.path(), "host", port());
+    let phone = device(root.path(), "phone", port());
+    let id = add(&host);
+    let failed_attempt = || {
+        host.offer(&id, Method::Qr, Direction::Phone, None).unwrap();
+        let first = code(&host);
+        wait("qr listener", || {
+            lan::probe(
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port),
+                false,
+                &host.id,
+            )
+            .is_ok()
+        });
+        phone.scan(None).unwrap();
+        phone.scanned(format!("{}:127.0.0.1", first.rsplit_once(':').unwrap().0));
+        wait("QR2", || {
+            matches!(host.snapshot().1.pair, PairView::Show { second: true, .. })
+        });
+        // Fail the host's configuration validation after the receiving phone
+        // has prepared its candidate. Neither file may become authoritative.
+        let original = std::mem::take(&mut host.inner().prefs.name);
+        phone.scanned(code(&host));
+        wait("failure on both", || {
+            matches!(host.snapshot().1.pair, PairView::Failed(_))
+                && matches!(phone.snapshot().1.pair, PairView::Failed(_))
+        });
+        host.inner().prefs.name = original;
+    };
+    failed_attempt();
+    assert!(host.settings().target(&id).unwrap().devices.is_empty());
+    assert!(phone.settings().targets.is_empty());
+    assert_eq!(fs::read_dir(&phone.platform.inbox).unwrap().count(), 0);
+    let local = qr(&host, &id, &phone, None, Direction::Both);
+    let previous = phone.settings().target(&local).unwrap().devices[0]
+        .grant
+        .clone();
+    failed_attempt();
+    for (e, name) in [(&host, &id), (&phone, &local)] {
+        let prefs = Settings::load(&e.platform).unwrap();
+        let device = &prefs.target(name).unwrap().devices[0];
+        assert_eq!(device.grant, previous);
+        assert_eq!(device.direction, Direction::Both);
+    }
+    assert_eq!(qr(&host, &id, &phone, None, Direction::Phone), local);
+    assert_eq!(phone.settings().targets.len(), 1);
+    assert_eq!(fs::read_dir(&phone.platform.inbox).unwrap().count(), 1);
+    stop(phone);
+    stop(host);
+}
+
+#[test]
+fn cannot_revoke_a_target_while_its_provider_is_writing() {
+    let root = tempdir().unwrap();
+    let e = device(root.path(), "test", port());
+    let id = add(&e);
+    e.inner().task = Some(((id.clone(), "other".into()), Control::default()));
+    assert!(e.remove(&id, None).is_err());
+    assert!(e.remove(&id, Some("other")).is_err());
+    assert!(Settings::load(&e.platform).unwrap().target(&id).is_ok());
+    e.inner().task = None;
+    e.remove(&id, None).unwrap();
+    assert!(Settings::load(&e.platform).unwrap().targets.is_empty());
+    stop(e);
+}
+
+#[test]
+fn legacy_selections_and_folder_grants_have_distinct_scopes() {
+    let root = tempdir().unwrap();
+    let d = device(root.path(), "host", port());
+    let path = d.platform.state.join("settings.json");
+    let profile = Profile::new(&d.platform);
+    let old = serde_json::json!({
+        "name":"legacy", "wifi_only":false,"last":profile,
+        "trusted":[{"id":"old","name":"guest","root":d.platform.inbox,"direction":"Both","scope":profile.scope().unwrap()}],
+        "history":[]
+    });
+    fs::write(path, old.to_string()).unwrap();
+    let settings = Settings::load(&d.platform).unwrap();
+    assert!(settings.migrated && settings.resident);
+    assert_eq!(settings.theme, crate::data::Theme::Auto);
+    assert_eq!(settings.targets.len(), 1);
+    assert!(settings.targets[0].devices.is_empty());
+    let mut first = profile.clone();
+    first.tree_uri = Some("content://io.scope/tree/first".into());
+    let mut second = first.clone();
+    second.tree_uri = Some("content://io.scope/tree/other".into());
+    assert_ne!(first.scope().unwrap(), second.scope().unwrap());
+    assert_ne!(first.scope().unwrap(), profile.scope().unwrap());
+    stop(d);
+}
+
+#[test]
+fn no_state_directory_in_sync_and_corrupt_preferences_are_not_reset() {
+    let root = tempdir().unwrap();
+    let d = device(root.path(), "pc", port());
+    let mut profile = Profile::new(&d.platform);
+    profile.root = root.path().to_owned();
+    assert!(d.add(profile).is_err());
+    assert!(Engine::new(d.platform.clone(), d.port).is_err());
+    assert!(
+        d.edit(|s| {
+            s.name = String::new();
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(d.settings().name, "pc");
+    let config = d.platform.state.join("settings.json");
+    fs::write(&config, b"corrupt").unwrap();
+    assert!(Settings::load(&d.platform).is_err());
+    assert_eq!(fs::read(config).unwrap(), b"corrupt");
+    stop(d);
+}
+
+#[test]
+#[ignore = "local throughput measurement"]
+fn benchmark_encrypted_loopback() {
+    use std::io::{Seek, SeekFrom};
+    let root = tempdir().unwrap();
+    let host = device(root.path(), "host", port());
+    let phone = device(root.path(), "phone", port());
+    let id = add(&host);
+    let file = host.platform.inbox.join("large.bin");
+    let mut output = fs::File::create(&file).unwrap();
+    const MIB: u64 = 1024 * 1024;
+    for i in 0..128u8 {
+        output.write_all(&vec![i; MIB as usize]).unwrap();
+    }
+    drop(output);
+    let local = qr(&host, &id, &phone, None, Direction::Both);
+    let measure = |label: &str| {
+        let entry = phone.settings().history[0].clone();
+        assert!(entry.error.is_none());
+        let t = entry.totals;
+        println!(
+            "{label}: {} transferred, {} reused, {} ms, {}",
+            t.bytes(),
+            t.reused,
+            entry.duration_ms,
+            crate::data::speed(t.bytes(), entry.duration_ms)
+        );
+        t.bytes()
+    };
+    let run = || {
+        let before = phone.settings().history.len();
+        phone.request(&local).unwrap();
+        wait("transfer", || phone.settings().history.len() > before);
+    };
+    assert_eq!(measure("encrypted full"), 128 * MIB);
+    run();
+    assert_eq!(measure("unchanged"), 0);
+    let mut changed = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    changed.seek(SeekFrom::Start(65 * MIB + 2)).unwrap();
+    changed.write_all(b"!").unwrap();
+    drop(changed);
+    run();
+    assert_eq!(measure("one byte changed"), MIB);
+    let received = phone
+        .settings()
+        .target(&local)
+        .unwrap()
+        .profile
+        .root
+        .join("large.bin");
+    assert_eq!(fs::read(file).unwrap(), fs::read(received).unwrap());
+    stop(host);
+    stop(phone);
+}

@@ -1,0 +1,8 @@
+<resources>
+    <style name="N2kScannerTheme" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#0B1220</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:colorAccent">#719AFF</item>
+    </style>
+</resources>

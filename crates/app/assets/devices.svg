@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 332 116" fill="none">
+<defs>
+ <linearGradient id="frame" x1=".18" x2=".95" y2="1"><stop stop-color="#444664"/><stop offset="1" stop-color="#222543"/></linearGradient>
+ <linearGradient id="screen" x1="0" x2="1" y2="1"><stop stop-color="#d8e4ff"/><stop offset=".55" stop-color="#aaa8ff"/><stop offset="1" stop-color="#8179ef"/></linearGradient>
+ <linearGradient id="wave" x1=".1" x2=".8" y2=".6"><stop stop-color="#8a96fa"/><stop offset="1" stop-color="#554ae2"/></linearGradient>
+ <linearGradient id="phone" x1="1" x2=".18" y2="1"><stop stop-color="#9cf1ec"/><stop offset=".6" stop-color="#69cacc"/><stop offset="1" stop-color="#38abad"/></linearGradient>
+ <linearGradient id="base" x1="0" x2=".1" y2="1"><stop stop-color="#aaaec9"/><stop offset="1" stop-color="#e0e4f1"/></linearGradient>
+ <radialGradient id="sh"><stop stop-color="#48438d" stop-opacity=".2"/><stop offset="1" stop-color="#48438d" stop-opacity="0"/></radialGradient>
+ <clipPath id="ms"><rect x="22" y="21" width="106" height="63" rx="3.4"/></clipPath>
+ <clipPath id="ps"><rect x="259" y="15" width="40" height="82" rx="6.5"/></clipPath>
+</defs>
+<ellipse cx="76" cy="101" rx="70" ry="8" fill="url(#sh)"/>
+<ellipse cx="279" cy="102" rx="43" ry="6" fill="url(#sh)"/>
+<path d="M63 81h24l3 16H60Z" fill="url(#base)"/>
+<rect x="51" y="96" width="48" height="4" rx="2" fill="#b6bbd4"/>
+<rect x="18" y="17" width="114" height="71" rx="6.5" fill="url(#frame)"/>
+<g clip-path="url(#ms)">
+ <rect x="22" y="21" width="106" height="64" fill="url(#screen)"/>
+ <path d="M14 79C39 22 84 91 132 17L139 89H16Z" fill="#e1e5ff" opacity=".68"/>
+ <path d="M8 51C43 25 61 89 96 57S135 52 140 51V91H8Z" fill="url(#wave)"/>
+ <path d="M9 62C56 25 69 98 137 61V94H8Z" fill="#7578fb" opacity=".94"/>
+ <path d="M15 73C64 57 65 93 142 61L144 90H14Z" fill="#4650df"/>
+</g>
+<path d="M303 32v12M303 48v7" stroke="#555676" stroke-width="1.8" stroke-linecap="round"/>
+<rect x="255" y="11" width="48" height="90" rx="10" fill="url(#frame)"/>
+<g clip-path="url(#ps)">
+ <rect x="259" y="15" width="40" height="82" fill="url(#phone)"/>
+ <path d="M246 60C267 55 281 47 307 25V107H247Z" fill="#dbfaff" opacity=".73"/>
+ <path d="M252 95C280 85 261 48 313 43V106H252Z" fill="#3bb8c7"/>
+ <path d="M251 67C279 51 292 87 313 55V110H251Z" fill="#278fa9"/>
+ <path d="M250 75C270 69 280 98 307 59V104H250Z" fill="#75e4da"/>
+ <path d="M273 93h12" stroke="white" stroke-width="1.6" stroke-linecap="round"/>
+ <circle cx="279" cy="19" r="1.6" fill="#30334b"/>
+</g>
+<g class="bridge">
+ <path d="M144 55h101" stroke="#9d9fe7" stroke-width="2.6" stroke-dasharray="1 7" stroke-linecap="round"/>
+ <circle cx="194" cy="55" r="19" fill="#eeefff"/>
+ <circle cx="194" cy="55" r="15.5" fill="white" stroke="#d9dbfa"/>
+ <path d="M186 52h16l-3.8-3.8M202 58h-16l3.8 3.8" stroke="#5555e6" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg>

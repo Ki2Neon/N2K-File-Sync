@@ -1,0 +1,522 @@
+//! One engine per state directory. There is no WebView or foreground-Activity
+//! lifetime dependency in the scheduler, transport or sync worker.
+mod pairing;
+mod protocol;
+mod scheduler;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "tests.rs"]
+mod tests;
+
+use crate::{
+    data::{Binding, Direction, Entry, Link, Profile, Settings, Target, Totals, random_hex},
+    lan,
+    platform::{self, Platform},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{Read, Write},
+    net::{Shutdown, SocketAddrV4, TcpStream},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const SECOND: Duration = Duration::from_secs(1);
+const INVITE_LIFETIME: Duration = Duration::from_secs(180);
+const REQUEST_LIFETIME: Duration = Duration::from_secs(120);
+type Key = (String, String); // Local target and peer fingerprint.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Method {
+    Code,
+    Qr,
+}
+
+#[derive(Clone, Default)]
+pub enum PairView {
+    #[default]
+    None,
+    Show {
+        method: Method,
+        value: String,
+        second: bool,
+        expires: Instant,
+        tries: u8,
+    },
+    Joining(String),
+    Done(String, String),
+    Failed(String),
+}
+
+#[derive(Clone)]
+pub struct Active {
+    pub target: String,
+    pub label: String,
+    pub progress: Option<n2k_sync::Progress>,
+}
+
+#[derive(Clone, Default)]
+pub struct Status {
+    pub active: Option<Active>,
+    pub pair: PairView,
+    pub requests: HashSet<String>,
+    pub issue: String,
+    errors: HashMap<Key, String>,
+    waiting: HashSet<Key>,
+}
+impl Status {
+    pub fn waiting(&self, id: &str, peer: &str) -> bool {
+        self.waiting.contains(&(id.into(), peer.into()))
+    }
+    pub fn error(&self, id: &str, peer: &str) -> Option<&str> {
+        self.errors
+            .get(&(id.to_owned(), peer.to_owned()))
+            .map(String::as_str)
+    }
+}
+
+#[derive(Clone, Default)]
+struct Control {
+    stop: Arc<AtomicBool>,
+    socket: Arc<Mutex<Option<TcpStream>>>,
+}
+impl Control {
+    fn attach(&self, stream: &TcpStream) -> Result<()> {
+        stream.set_nodelay(true)?;
+        *self.socket.lock().unwrap() = Some(stream.try_clone()?);
+        self.timeout(10)?;
+        self.check()
+    }
+    fn timeout(&self, secs: u64) -> Result<()> {
+        if let Some(socket) = self.socket.lock().unwrap().as_ref() {
+            socket.set_read_timeout(Some(Duration::from_secs(secs)))?;
+            socket.set_write_timeout(Some(Duration::from_secs(secs)))?;
+        }
+        Ok(())
+    }
+    fn cancel(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(socket) = self.socket.lock().unwrap().take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(!self.stop.load(Ordering::Acquire), "接続を中止した");
+        Ok(())
+    }
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.stop, &other.stop)
+    }
+}
+
+#[derive(Clone)]
+struct Ticket {
+    id: String,
+    handle: String,
+    secret: String,
+    direction: Direction,
+    method: Method,
+    link: Link,
+    display: String,
+    #[cfg(not(target_os = "android"))]
+    usb_id: Option<String>,
+    usb_key: Option<String>,
+    tries: u8,
+}
+
+struct Pairing {
+    offer: Option<Ticket>,
+    expires: Instant,
+    control: Control,
+    busy: bool,
+    staging: Option<String>,
+    #[cfg(any(target_os = "android", test))]
+    scans: Option<std::sync::mpsc::SyncSender<String>>,
+}
+
+#[derive(Default)]
+struct Schedule {
+    next: HashMap<Key, Instant>,
+    requested: HashMap<Key, Instant>,
+    probe: HashMap<(String, u16), Instant>,
+    failures: HashMap<Key, u32>,
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Default)]
+struct UsbHost {
+    // The attachment ID is valid for one explicit attempt only.
+    selected: Option<(Key, String)>,
+    previous: Option<String>,
+    deadline: Option<Instant>,
+}
+
+struct Inner {
+    prefs: Settings,
+    status: Status,
+    schedule: Schedule,
+    pair: Option<Pairing>,
+    task: Option<(Key, Control)>,
+    usb: Option<Control>,
+    #[cfg(not(target_os = "android"))]
+    usb_host: UsbHost,
+    last_usb_check: Option<Instant>,
+}
+
+pub struct Engine {
+    pub platform: Platform,
+    pub id: String,
+    _lock: File,
+    port: u16,
+    inner: Mutex<Inner>,
+    transfer: Mutex<()>,
+    changes: tokio::sync::watch::Sender<()>,
+    workers: [OnceLock<thread::Thread>; 2],
+    handshakes: AtomicUsize,
+    #[cfg(test)]
+    stopped: AtomicBool,
+}
+
+static ENGINE: OnceLock<Result<Arc<Engine>, String>> = OnceLock::new();
+pub fn engine() -> Result<&'static Arc<Engine>> {
+    let result = ENGINE.get_or_init(|| {
+        let init = || -> Result<_> {
+            let info = platform::init()?;
+            let port = lan::DEFAULT_PORT;
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            let port = if std::env::var_os("N2K_TEST_DIR").is_some() {
+                std::env::var("N2K_TEST_PORT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(port)
+            } else {
+                port
+            };
+            let engine = Engine::new(info, port)?;
+            engine.start();
+            Ok(engine)
+        };
+        init().map_err(|e| format!("{e:#}"))
+    });
+    result.as_ref().map_err(|text| anyhow::anyhow!("{text}"))
+}
+
+#[cfg(windows)]
+pub fn already_running() -> bool {
+    engine().is_err_and(|e| e.to_string().contains("既に起動中"))
+        && platform::info().is_ok_and(|info| crate::tray::restore_existing(&info.state))
+}
+
+impl Engine {
+    fn new(platform: Platform, port: u16) -> Result<Arc<Self>> {
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(platform.state.join("instance.lock"))?;
+        #[cfg(not(target_os = "android"))]
+        lock.try_lock()
+            .context("同じ保存場所を使う N2K が既に起動中")?;
+        #[cfg(target_os = "android")]
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .context("同じ保存場所を使う N2K が既に起動中")?;
+        let prefs = Settings::load(&platform)?;
+        let id = n2k_secure::local_id(&platform.state)?;
+        Ok(Arc::new(Self {
+            platform,
+            id,
+            port,
+            _lock: lock,
+            changes: tokio::sync::watch::channel(()).0,
+            workers: Default::default(),
+            transfer: Mutex::new(()),
+            handshakes: AtomicUsize::new(0),
+            inner: Mutex::new(Inner {
+                prefs,
+                status: Status::default(),
+                schedule: Schedule::default(),
+                pair: None,
+                task: None,
+                usb: None,
+                #[cfg(not(target_os = "android"))]
+                usb_host: UsbHost::default(),
+                last_usb_check: None,
+            }),
+            #[cfg(test)]
+            stopped: AtomicBool::new(false),
+        }))
+    }
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap()
+    }
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+    fn publish(&self) {
+        self.changes.send_replace(());
+        for worker in &self.workers {
+            if let Some(worker) = worker.get() {
+                worker.unpark();
+            }
+        }
+    }
+    pub fn snapshot(&self) -> (Settings, Status) {
+        let data = self.inner();
+        let mut status = data.status.clone();
+        status.requests = data
+            .schedule
+            .requested
+            .keys()
+            .map(|(id, _)| id.clone())
+            .collect();
+        (data.prefs.clone(), status)
+    }
+    pub fn settings(&self) -> Settings {
+        self.inner().prefs.clone()
+    }
+    fn live_platform(&self) -> Result<Platform> {
+        #[cfg(target_os = "android")]
+        {
+            platform::info()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Ok(self.platform.clone())
+        }
+    }
+
+    /// Serialize writes, commit to disk before publishing, never overwrite a
+    /// background completion with an old settings snapshot from the UI.
+    pub fn edit(&self, update: impl FnOnce(&mut Settings) -> Result<()>) -> Result<()> {
+        self.edit_checked(|prefs, _| update(prefs))
+    }
+
+    fn edit_checked(
+        &self,
+        update: impl FnOnce(&mut Settings, Option<&Key>) -> Result<()>,
+    ) -> Result<()> {
+        let mut state = self.inner();
+        let mut next = state.prefs.clone();
+        update(&mut next, state.task.as_ref().map(|(key, _)| key))?;
+        if let Some(id) = state.pair.as_ref().and_then(|p| p.staging.as_deref()) {
+            ensure!(
+                state.prefs.target(id).ok() == next.target(id).ok(),
+                "この同期対象の機器を登録中。完了後に変更する"
+            );
+        }
+        if state.prefs == next {
+            return Ok(());
+        }
+        next.save(&self.platform.state)?;
+        let previous = std::mem::replace(&mut state.prefs, next);
+        if previous.resident != state.prefs.resident
+            || previous.wifi_only != state.prefs.wifi_only
+            || previous.interval != state.prefs.interval
+        {
+            state.schedule.next.clear();
+            state.schedule.probe.clear();
+            if !state.prefs.resident {
+                state.schedule.requested.clear();
+                if let Some((_, ctl)) = &state.task {
+                    ctl.cancel();
+                }
+                if let Some(ctl) = &state.usb {
+                    ctl.cancel();
+                }
+            }
+        }
+        self.publish();
+        #[cfg(target_os = "android")]
+        {
+            let theme = (previous.theme != state.prefs.theme).then_some(state.prefs.theme);
+            let resident =
+                (previous.resident != state.prefs.resident).then_some(state.prefs.resident);
+            drop(state);
+            if let Some(theme) = theme {
+                platform::set_theme(theme.key())?;
+            }
+            if let Some(on) = resident {
+                platform::set_resident(on)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn stop_from_notification(&self) {
+        let mut state = self.inner();
+        state.prefs.resident = false;
+        if let Err(e) = state.prefs.save(&self.platform.state) {
+            state.status.issue = e.to_string();
+        }
+        state.schedule.requested.clear();
+        if let Some((_, ctl)) = &state.task {
+            ctl.cancel();
+        }
+        if let Some(ctl) = &state.usb {
+            ctl.cancel();
+        }
+        self.publish();
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn wake(&self) {
+        let mut state = self.inner();
+        state.last_usb_check = None;
+        state.schedule.probe.clear();
+        for t in state.schedule.next.values_mut() {
+            *t = (*t).min(Instant::now() + SECOND * 2);
+        }
+        self.publish();
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn retain_folders(&self) -> Result<()> {
+        let state = self.inner();
+        let uris: Vec<_> = state
+            .prefs
+            .targets
+            .iter()
+            .filter_map(|t| t.profile.tree_uri.as_deref())
+            .collect();
+        platform::retain_folders(&uris)
+    }
+
+    pub fn add(&self, profile: Profile) -> Result<String> {
+        let target = Target::create(&self.live_platform()?, profile)?;
+        let mut id = target.id.clone();
+        self.edit(|prefs| {
+            if let Some(old) = prefs.targets.iter_mut().find(|t| t.scope == target.scope) {
+                id = old.id.clone();
+                old.profile.root = target.profile.root;
+                old.profile.tree_uri = target.profile.tree_uri;
+            } else {
+                prefs.targets.push(target);
+            }
+            Ok(())
+        })?;
+        #[cfg(target_os = "android")]
+        self.retain_folders()?;
+        Ok(id)
+    }
+
+    pub fn request(&self, id: &str) -> Result<()> {
+        let mut data = self.inner();
+        let target = data.prefs.target(id)?.clone();
+        ensure!(
+            target.enabled && target.devices.iter().any(|d| d.enabled),
+            "同期が一時停止中"
+        );
+        for b in target.devices.into_iter().filter(|b| b.enabled) {
+            let key = (id.to_owned(), b.peer);
+            data.schedule.next.remove(&key);
+            data.schedule
+                .requested
+                .insert(key, Instant::now() + REQUEST_LIFETIME);
+        }
+        self.publish();
+        Ok(())
+    }
+
+    pub fn cancel_sync(&self, id: &str) {
+        self.stop_matching(id, None);
+        let mut state = self.inner();
+        if let Ok(target) = state.prefs.target(id).cloned() {
+            let until = Instant::now() + Duration::from_secs(state.prefs.interval);
+            for b in target.devices {
+                state
+                    .schedule
+                    .next
+                    .insert((target.id.clone(), b.peer), until);
+            }
+        }
+    }
+    fn stop_matching(&self, id: &str, peer: Option<&str>) {
+        let mut state = self.inner();
+        let matches = |(t, p): &Key| t == id && peer.is_none_or(|b| b == p);
+        if let Some((key, control)) = &state.task
+            && matches(key)
+        {
+            control.cancel();
+        }
+        #[cfg(not(target_os = "android"))]
+        if state
+            .usb_host
+            .selected
+            .as_ref()
+            .is_some_and(|(k, _)| matches(k))
+        {
+            state.usb_host.selected = None;
+            if state.pair.is_none()
+                && let Some(usb) = &state.usb
+                && state.task.as_ref().is_none_or(|(_, task)| !task.same(usb))
+            {
+                usb.cancel();
+            }
+        }
+        if state.task.is_none()
+            && state.pair.is_none()
+            && !state
+                .prefs
+                .targets
+                .iter()
+                .any(|t| t.enabled && t.devices.iter().any(|b| b.enabled && b.link == Link::Usb))
+            && let Some(usb) = &state.usb
+        {
+            usb.cancel();
+        }
+        state.schedule.requested.retain(|k, _| !matches(k));
+        state.schedule.failures.retain(|k, _| !matches(k));
+        state.status.waiting.retain(|k| !matches(k));
+        state.status.errors.retain(|k, _| !matches(k));
+        state.schedule.next.retain(|k, _| !matches(k));
+        self.publish();
+    }
+
+    pub fn toggle(&self, id: &str, peer: Option<&str>, enabled: bool) -> Result<()> {
+        self.edit(|settings| {
+            let target = settings.target_mut(id)?;
+            if let Some(peer) = peer {
+                target
+                    .devices
+                    .iter_mut()
+                    .find(|d| d.peer == peer)
+                    .context("登録済みの機器がない")?
+                    .enabled = enabled;
+            } else {
+                target.enabled = enabled;
+            }
+            Ok(())
+        })?;
+        self.stop_matching(id, peer);
+        Ok(())
+    }
+    pub fn remove(&self, id: &str, peer: Option<&str>) -> Result<()> {
+        self.edit_checked(|settings, active| {
+            // The document provider can be between backing up an existing file
+            // and publishing its replacement. Never revoke its URI mid-commit.
+            ensure!(
+                !active.is_some_and(|(t, p)| t == id && peer.is_none_or(|b| b == p)),
+                "同期中の登録は解除できない。同期を中止するか、完了後に解除する"
+            );
+            if let Some(peer) = peer {
+                settings.target_mut(id)?.devices.retain(|d| d.peer != peer);
+            } else {
+                settings.targets.retain(|t| t.id != id);
+            }
+            Ok(())
+        })?;
+        self.stop_matching(id, peer);
+
+        #[cfg(target_os = "android")]
+        self.retain_folders()?;
+        Ok(())
+    }
+}

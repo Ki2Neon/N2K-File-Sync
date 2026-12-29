@@ -334,7 +334,16 @@ enum ManualPhase {
     Running,
 }
 
+/// Negotiated for this session only, never cached with a binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+enum ScanRequest {
+    Auto,
+    Changes,
+    Full,
+}
+
 struct Manual {
+    scan: ScanRequest,
     phase: ManualPhase,
     batch: bool,
     connecting: Option<Control>,
@@ -357,9 +366,8 @@ struct Schedule {
     next: HashMap<Key, Instant>,
     priority: direct::Priority,
     requested: HashMap<Key, Instant>,
-    // Registration and relay wake-ups also use requested. Only explicit
-    // user actions require a full reconciliation.
-    full: HashMap<Key, Manual>,
+    // Registration and relay wake-ups also use requested.
+    manual: HashMap<Key, Manual>,
     batch_size: usize,
     // Distinct from a manual request: never overrides pause or background settings.
     dirty: HashSet<Key>,
@@ -404,6 +412,9 @@ pub struct Engine {
     changes: tokio::sync::watch::Sender<()>,
     workers: [OnceLock<thread::Thread>; 4],
     watch_revision: AtomicUsize,
+    watch_flush: watch::Flush,
+    patrol: OnceLock<std::sync::mpsc::SyncSender<()>>,
+    power_revision: AtomicUsize,
     handshakes: AtomicUsize,
     #[cfg(test)]
     stopped: AtomicBool,
@@ -472,6 +483,9 @@ impl Engine {
             changes: tokio::sync::watch::channel(()).0,
             workers: Default::default(),
             watch_revision: AtomicUsize::new(1),
+            watch_flush: Default::default(),
+            patrol: Default::default(),
+            power_revision: AtomicUsize::new(0),
             transfer: Mutex::new(()),
             lanes: Mutex::new(None),
             #[cfg(all(test, not(target_os = "android")))]
@@ -500,6 +514,7 @@ impl Engine {
     }
     fn publish(&self) {
         self.changes.send_replace(());
+        self.wake_patrol();
         for worker in &self.workers {
             if let Some(worker) = worker.get() {
                 worker.unpark();
@@ -527,7 +542,7 @@ impl Engine {
             .map(|(id, _)| id.clone())
             .collect();
         let mut remaining = 0;
-        for ((id, _), request) in &data.schedule.full {
+        for ((id, _), request) in &data.schedule.manual {
             status.manual.insert(id.clone());
             if request.phase == ManualPhase::Queued {
                 status.queued.insert(id.clone());
@@ -590,7 +605,7 @@ impl Engine {
             state.schedule.probe.clear();
             if !state.prefs.resident {
                 state.schedule.requested.clear();
-                state.schedule.full.clear();
+                state.schedule.manual.clear();
                 state.schedule.dirty.clear();
                 if let Some((_, ctl)) = &state.task {
                     ctl.cancel();
@@ -628,7 +643,7 @@ impl Engine {
             state.status.issue = e.to_string();
         }
         state.schedule.requested.clear();
-        state.schedule.full.clear();
+        state.schedule.manual.clear();
         state.schedule.dirty.clear();
         self.invalidate_watches();
         if let Some((_, ctl)) = &state.task {
@@ -879,14 +894,18 @@ impl Engine {
     }
 
     pub fn request(&self, id: &str) -> Result<()> {
-        self.request_targets(Some(id))
+        self.request_targets(Some(id), ScanRequest::Changes)
+    }
+
+    pub fn request_full(&self, id: &str) -> Result<()> {
+        self.request_targets(Some(id), ScanRequest::Full)
     }
 
     pub fn request_all(&self) -> Result<()> {
-        self.request_targets(None)
+        self.request_targets(None, ScanRequest::Changes)
     }
 
-    fn request_targets(&self, id: Option<&str>) -> Result<()> {
+    fn request_targets(&self, id: Option<&str>, scan: ScanRequest) -> Result<()> {
         let mut data = self.inner();
         let Inner {
             prefs, schedule, ..
@@ -894,7 +913,7 @@ impl Engine {
         let batch = id.is_none();
         if let Some(id) = id {
             prefs.target(id)?;
-        } else if schedule.full.values().any(|r| r.batch) {
+        } else if schedule.manual.values().any(|r| r.batch) {
             // Do not re-enqueue the first half of a batch on another pull.
             return Ok(());
         }
@@ -909,7 +928,7 @@ impl Engine {
             for b in t.devices.iter().filter(|b| b.available()) {
                 eligible = true;
                 let key = (t.id.clone(), b.peer.clone());
-                if schedule.queue_manual(key, b.host, batch, now) {
+                if schedule.queue_manual(key, b.host, batch, scan, now) {
                     added += 1;
                 }
             }
@@ -931,7 +950,7 @@ impl Engine {
             task,
             ..
         } = &mut *data;
-        schedule.full.retain(|key, request| {
+        schedule.manual.retain(|key, request| {
             if !request.batch {
                 return true;
             }
@@ -1005,7 +1024,7 @@ impl Engine {
         }
         state.schedule.requested.retain(|k, _| !matches(k));
         let Inner { schedule, task, .. } = &mut *state;
-        schedule.full.retain(|key, request| {
+        schedule.manual.retain(|key, request| {
             if matches(key) {
                 request.cancel_connection(task.as_ref());
                 return false;

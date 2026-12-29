@@ -123,6 +123,7 @@ impl<'a> Plan<'a> {
         host: &'a Manifest,
         guest: &'a Manifest,
         mut names: HashSet<String>,
+        mut budget: Budget,
         cancel: &AtomicBool,
     ) -> Result<Self> {
         let mode = resolution.mode;
@@ -131,7 +132,6 @@ impl<'a> Plan<'a> {
             .chain(guest.keys())
             .map(String::as_str)
             .collect();
-        let mut budget = Budget::default();
         for path in &paths {
             check(cancel)?;
             budget.name(path)?;

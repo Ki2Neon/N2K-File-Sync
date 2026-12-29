@@ -215,6 +215,30 @@ impl DocumentStage for Stage {
 }
 
 #[test]
+fn inventory_uses_one_provider_listing_per_directory_even_with_rules() -> Result<()> {
+    let mut pair = Pair::new()?;
+    let tree = Tree::new(&pair)?;
+    fs::create_dir(tree.root.join("sub"))?;
+    fs::write(tree.root.join(".gitignore"), "*.tmp\n")?;
+    fs::write(tree.root.join("sub/hide.tmp"), "ignored")?;
+    fs::write(tree.root.join("sub/keep"), "keep")?;
+    pair.guest.gitignore = true;
+    pair.guest.root = URI.into();
+    let mut inventory =
+        n2k_sync::inventory::Inventory::open(&pair.guest, Some(Arc::new(tree.clone())), None)?;
+    let mut got = Vec::new();
+    inventory.walk(|rows| {
+        got.extend(rows.iter().map(|row| row.path.clone()));
+        Ok(())
+    })?;
+    assert!(got.iter().any(|p| p == "sub/keep"));
+    assert!(!got.iter().any(|p| p == "sub/hide.tmp"));
+    assert_eq!(*tree.visited.lock().unwrap(), ["", "sub"]);
+    assert_eq!(*tree.opened.lock().unwrap(), [".gitignore"]);
+    Ok(())
+}
+
+#[test]
 fn one_way_provider_receipt_uses_a_read_handle_after_publish() -> Result<()> {
     use n2k_sync::{Delta, sync_delta};
     let mut pair = Pair::new()?;
@@ -252,6 +276,80 @@ fn one_way_provider_receipt_uses_a_read_handle_after_publish() -> Result<()> {
     );
     assert_eq!(a?.sent_files, 2);
     assert_eq!(b?.received_files, 2);
+    Ok(())
+}
+
+#[test]
+fn sparse_window_enumerates_the_receiver_without_opening_unchanged_documents() -> Result<()> {
+    use n2k_sync::{Delta, OneWay, WindowBaseline, inventory, sync_windowed};
+    let mut pair = Pair::new()?;
+    let tree = Tree::new(&pair)?;
+    pair.mode(Mode::HostToGuest);
+    pair.policy(
+        Policy {
+            source_is_host: true,
+            exclude_git: false,
+            prefer_source: true,
+        },
+        false,
+    );
+    for endpoint in [&mut pair.host, &mut pair.guest] {
+        endpoint.one_way = Some(OneWay {
+            mirror_deletes: true,
+            ..OneWay::default()
+        });
+    }
+    let mut old = WindowBaseline::default();
+    for name in ["quiet", "hinted"] {
+        let path = pair.host.root.join(name);
+        fs::write(&path, b"photo")?;
+        let md = fs::metadata(path)?;
+        old.selected.insert(
+            name.into(),
+            (md.len(), inventory::nanos(md.modified()?).unwrap()),
+        );
+    }
+    tree.run(&pair)?;
+    for hints in [Vec::<String>::new(), vec!["hinted".into()]] {
+        tree.opened.lock().unwrap().clear();
+        tree.visited.lock().unwrap().clear();
+        let compare = |mut stream: TcpStream, opts: &Options| {
+            let mut opts = opts.clone();
+            let documents = (!opts.is_host).then(|| {
+                opts.root = URI.into();
+                Arc::new(tree.clone()) as Arc<dyn DocumentTree>
+            });
+            let request = Delta {
+                full: false,
+                paths: if opts.is_host {
+                    hints.clone()
+                } else {
+                    Vec::new()
+                },
+            };
+            let (summary, report) = sync_windowed(
+                &mut stream,
+                &opts,
+                documents,
+                None,
+                &request,
+                |_| {},
+                &AtomicBool::new(false),
+                None,
+                opts.is_host,
+                &|| Ok(Some(old.clone())),
+            )?;
+            assert!(!report.full && report.complete_window());
+            assert_eq!(report.checked, hints);
+            assert_eq!(report.receiver_existing.unwrap(), ["hinted", "quiet"]);
+            Ok(summary)
+        };
+        let (a, b) = pair.run(compare, compare);
+        assert_eq!(a?.sent_files, 0);
+        assert_eq!(b?.received_files, 0);
+        assert!(!tree.visited.lock().unwrap().is_empty());
+        assert_eq!(*tree.opened.lock().unwrap(), hints);
+    }
     Ok(())
 }
 

@@ -124,9 +124,26 @@ impl Inventory {
         let mut rows = Vec::with_capacity(512);
         while let Some(parent) = self.queue.pop_front() {
             let folder = self.root.directory(&parent)?;
-            if let Some(rules) = &mut self.rules {
-                rules.load(&folder, &folder.listing()?, Some(&parent))?;
-            }
+            // SAF metadata includes the same validated name/type columns.
+            // Resolve rules and enumerate children from a single provider query.
+            let documents = match &*folder {
+                Folder::Documents(d) => {
+                    let rows = d.metadata_entries()?;
+                    if let Some(rules) = &mut self.rules {
+                        let present = rows
+                            .iter()
+                            .any(|(name, dir, _)| name == ".gitignore" && !dir);
+                        rules.load_if_present(&folder, present, Some(&parent))?;
+                    }
+                    Some(rows)
+                }
+                Folder::Native(_) => {
+                    if let Some(rules) = &mut self.rules {
+                        rules.load(&folder, &folder.listing()?, Some(&parent))?;
+                    }
+                    None
+                }
+            };
             let mut add = |name: String,
                            directory: Option<bool>,
                            metadata: Option<(u64, i64, String)>|
@@ -170,8 +187,8 @@ impl Inventory {
                 Ok(())
             };
             match &*folder {
-                Folder::Documents(d) => {
-                    for (name, dir, md) in d.metadata_entries()? {
+                Folder::Documents(_) => {
+                    for (name, dir, md) in documents.unwrap() {
                         add(name, Some(dir), md)?;
                     }
                 }

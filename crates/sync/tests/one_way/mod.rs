@@ -1,3 +1,5 @@
+mod sparse;
+
 use super::{HalfDuplex, Pair, plain, selected};
 use anyhow::Result;
 use n2k_sync::{

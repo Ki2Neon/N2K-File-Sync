@@ -302,6 +302,7 @@ pub(super) fn Detail(target: Target) -> Element {
     let toggle_id = target.id.clone();
     let remove_id = target.id.clone();
     let sync_id = target.id.clone();
+    let full_id = target.id.clone();
     let action_id = target.id.clone();
     let on = target.enabled;
     let detail_id = target.id.clone();
@@ -349,6 +350,11 @@ pub(super) fn Detail(target: Target) -> Element {
                 button { class:"outline", onclick:move |_| {
                     if let Err(e) = ui.engine.toggle(&toggle_id,None,!on) { ui.error(e); }
                 }, {icon(if on {"pause"} else {"play"})} if on { "一時停止" } else { "再開" } }
+            }
+            if active.is_none() && !waiting {
+                button { class:"plain text-link", disabled:!can_sync, title:"全ファイルの内容を読み直して同期する", onclick: move |_| {
+                    if let Err(e)=ui.engine.request_full(&full_id) { ui.error(e); }
+                }, "全件確認して同期" }
             }
             if let Some(job)=active {
                 div { class:"notice",

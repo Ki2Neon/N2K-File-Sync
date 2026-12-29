@@ -34,6 +34,8 @@ internal class DocumentMonitor(context: Context) : Closeable {
     private var open = 0
     private var rows = 0
 
+    private external fun nativeChanged()
+
     private class Changes {
         val paths = linkedSetOf<String?>()
         var bytes = 0
@@ -91,16 +93,23 @@ internal class DocumentMonitor(context: Context) : Closeable {
         failure?.let { throw it }
     }
 
-    fun changed(): String? {
+    // Return [milliseconds until more work, changes]. Null delay means that
+    // only an observer callback or a configuration change needs to wake us.
+    fun changed(flush: Boolean): String? {
         val start = SystemClock.elapsedRealtime()
         // The SQLite inventory patrol covers directories without a retained
         // cursor. Only retry subscriptions here when there is room for one.
+        // A manual sync drains the current FIFO prefix regardless of the normal
+        // time slice. New callbacks stay queued without starving the transfer.
+        val queued = if (flush) synchronized(pending) { pending.size } else 0
         var count = 0
         var fallback = 0
-        while (count++ < 32 && SystemClock.elapsedRealtime() - start < 35) {
+        while (count < queued || !flush && count < 32 && SystemClock.elapsedRealtime() - start < 35) {
+            count++
             val dirty = synchronized(pending) {
                 pending.firstOrNull()?.also { pending.remove(it) }
             }
+            if (flush && dirty == null) break
             val next = dirty ?: discover.removeFirstOrNull() ?: run {
                 if (fallback >= 2 || open >= MAX_CURSORS || rows >= MAX_ROWS ||
                     (overflow.peek()?.pollAt ?: Long.MAX_VALUE) > start) null
@@ -127,12 +136,17 @@ internal class DocumentMonitor(context: Context) : Closeable {
                 throw e
             }
         }
-        if (changed.isEmpty()) return null
+        val delay = when {
+            synchronized(pending) { pending.isNotEmpty() } || discover.isNotEmpty() -> 0L
+            open >= MAX_CURSORS || rows >= MAX_ROWS -> null
+            else -> overflow.peek()?.let { (it.pollAt - SystemClock.elapsedRealtime()).coerceAtLeast(0) }
+        }
+        if (delay == null && changed.isEmpty()) return null
         val result = JSONArray()
         for ((target, changes) in changed) {
             for (path in changes.paths) result.put(JSONArray().put(target).put(path ?: JSONObject.NULL))
         }
-        return result.toString().also { changed.clear() }
+        return JSONArray().put(delay ?: JSONObject.NULL).put(result).toString().also { changed.clear() }
     }
 
     override fun close() {
@@ -166,7 +180,10 @@ internal class DocumentMonitor(context: Context) : Closeable {
         fun missing() = mark(target, path.takeIf { !rules && it.isNotEmpty() })
 
         override fun onChange(selfChange: Boolean) {
-            synchronized(pending) { if (!closed && pollAt == 0L) pending.add(this) }
+            val wake = synchronized(pending) {
+                !closed && pollAt == 0L && pending.add(this) && pending.size == 1
+            }
+            if (wake) nativeChanged()
         }
 
         override fun close() {

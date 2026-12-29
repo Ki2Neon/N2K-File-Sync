@@ -6,6 +6,8 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+pub const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(180);
+
 /// An incoming-only folder only needs to wake a transfer if its exclusion
 /// rules changed. A direct file watch never widens to its siblings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +85,10 @@ impl PendingPaths {
 
 #[cfg(test)]
 impl FolderMonitor {
+    fn changes(&mut self) -> Result<Vec<(String, Option<String>)>> {
+        self.poll_changes(false)
+    }
+
     fn changed(&mut self) -> Result<Vec<String>> {
         let mut seen = BTreeSet::new();
         Ok(self
@@ -157,6 +163,11 @@ pub fn open_folder(path: &std::path::Path, tree_uri: Option<&str>) -> Result<()>
 }
 
 pub const MOBILE: bool = cfg!(target_os = "android");
+
+#[cfg(not(target_os = "android"))]
+pub fn charging() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Platform {

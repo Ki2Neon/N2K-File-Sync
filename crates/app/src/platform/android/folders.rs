@@ -8,6 +8,12 @@ use std::{
         unix::{ffi::OsStrExt, fs::DirEntryExt},
     },
     path::{Path, PathBuf},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -15,7 +21,7 @@ use jni::objects::{GlobalRef, JString, JValue};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 
 use super::{activity, call, device};
-use crate::platform::{PendingPaths, WatchScope};
+use crate::platform::{PendingPaths, WATCH_INTERVAL, WatchScope};
 
 pub fn open_folder(path: &Path, tree_uri: Option<&str>) -> Result<()> {
     activity(|env, app| {
@@ -33,10 +39,46 @@ pub fn open_folder(path: &Path, tree_uri: Option<&str>) -> Result<()> {
 
 // Target ID, native parent directory, optional SAF grant, watch scope.
 type Item = (String, PathBuf, Option<String>, WatchScope);
+type Changes = Vec<(String, Option<String>)>;
+
+// Android owns one Engine and one document monitor for the process lifetime.
+// Binder callbacks must never lock the engine or wait for its initialization.
+static WORKER: OnceLock<thread::Thread> = OnceLock::new();
+static NOTIFIED: AtomicBool = AtomicBool::new(false);
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_n2k_sync_DocumentMonitor_nativeChanged(
+    _: jni::JNIEnv,
+    _: jni::objects::JObject,
+) {
+    NOTIFIED.store(true, Ordering::Release);
+    if let Some(worker) = WORKER.get() {
+        worker.unpark();
+    }
+}
+
+#[derive(Default)]
+struct DocumentSchedule(Option<Instant>);
+
+impl DocumentSchedule {
+    fn due(&mut self, now: Instant, notified: bool, flush: bool) -> bool {
+        if notified {
+            // Coalesce provider callbacks without postponing discovery.
+            let wake = now + WATCH_INTERVAL;
+            self.0 = Some(self.0.map_or(wake, |next| next.min(wake)));
+        }
+        flush || self.0.is_some_and(|next| now >= next)
+    }
+
+    fn schedule(&mut self, now: Instant, delay: Option<u64>) {
+        self.0 = delay.map(|ms| now + Duration::from_millis(ms).max(WATCH_INTERVAL));
+    }
+}
 
 pub struct FolderMonitor {
     native: Native,
     documents: Option<GlobalRef>,
+    schedule: DocumentSchedule,
 }
 
 impl FolderMonitor {
@@ -44,6 +86,7 @@ impl FolderMonitor {
         Ok(Self {
             native: Native::default(),
             documents: None,
+            schedule: DocumentSchedule::default(),
         })
     }
 
@@ -67,6 +110,7 @@ impl FolderMonitor {
             self.close_documents()?;
         } else {
             if self.documents.is_none() {
+                WORKER.get_or_init(thread::current);
                 self.documents = Some(device(|env, app| {
                     let value = env
                         .call_method(app, "folderMonitor", "()Lio/n2k/sync/DocumentMonitor;", &[])?
@@ -74,6 +118,7 @@ impl FolderMonitor {
                     Ok(env.new_global_ref(value)?)
                 })?);
             }
+            self.schedule.0 = Some(Instant::now());
             let json = serde_json::to_string(&trees)?;
             call(self.documents.as_ref().unwrap(), |env, watcher| {
                 let items = env.new_string(json)?;
@@ -89,24 +134,51 @@ impl FolderMonitor {
         local
     }
 
-    pub fn changes(&mut self) -> Result<Vec<(String, Option<String>)>> {
+    pub fn poll_interval(&self) -> Option<Duration> {
+        let next = self
+            .schedule
+            .0
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        if self.native.items.is_empty() {
+            next
+        } else {
+            Some(next.unwrap_or(WATCH_INTERVAL).min(WATCH_INTERVAL))
+        }
+    }
+
+    pub fn poll_changes(&mut self, flush: bool) -> Result<Changes> {
         // Only drain the pending paths once both sources have succeeded.
         // During retries a temporarily unavailable tree must not consume
         // notifications for the healthy local directories.
         if self.native.collect()? {
             self.native.watch()?;
         }
-        let mut changed = if let Some(monitor) = &self.documents {
-            call(monitor, |env, watcher| {
+        let mut changed = if let Some(monitor) = &self.documents
+            && self.schedule.due(
+                Instant::now(),
+                NOTIFIED.swap(false, Ordering::AcqRel),
+                flush,
+            ) {
+            // On error, keep collecting other healthy watches while the
+            // service schedules a repair, without hot-looping on this timer.
+            self.schedule.schedule(Instant::now(), Some(0));
+            let (delay, changes): (Option<u64>, Changes) = call(monitor, |env, watcher| {
                 let value = env
-                    .call_method(watcher, "changed", "()Ljava/lang/String;", &[])?
+                    .call_method(
+                        watcher,
+                        "changed",
+                        "(Z)Ljava/lang/String;",
+                        &[JValue::Bool(flush.into())],
+                    )?
                     .l()?;
                 if value.is_null() {
-                    return Ok(Vec::new());
+                    return Ok((None, Vec::new()));
                 }
                 let json: String = env.get_string(&JString::from(value))?.into();
                 Ok(serde_json::from_str(&json)?)
-            })?
+            })?;
+            self.schedule.schedule(Instant::now(), delay);
+            changes
         } else {
             Vec::new()
         };
@@ -117,6 +189,7 @@ impl FolderMonitor {
     }
 
     fn close_documents(&mut self) -> Result<()> {
+        self.schedule = DocumentSchedule::default();
         if let Some(monitor) = self.documents.take() {
             call(&monitor, |env, watcher| {
                 env.call_method(watcher, "close", "()V", &[])?;
@@ -333,6 +406,26 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn idle_documents_wait_for_notifications_but_discovery_and_overflow_have_deadlines() {
+        let mut schedule = DocumentSchedule::default();
+        let now = Instant::now();
+        assert!(!schedule.due(now, false, false));
+        assert!(!schedule.due(now, true, false));
+        assert!(!schedule.due(now + WATCH_INTERVAL / 2, true, false));
+        assert!(schedule.due(now + WATCH_INTERVAL, false, false));
+        schedule.schedule(now, Some(0));
+        assert!(schedule.due(now + WATCH_INTERVAL, false, false));
+        schedule.schedule(now, Some(900_000));
+        assert!(!schedule.due(now + Duration::from_secs(899), false, false));
+        assert!(schedule.due(now + Duration::from_secs(900), false, false));
+        assert!(!schedule.due(now, true, false));
+        assert!(schedule.due(now + WATCH_INTERVAL, false, false));
+        schedule.schedule(now, None);
+        assert!(!schedule.due(now + Duration::from_secs(900), false, false));
+        assert!(schedule.due(now, false, true));
+    }
+
+    #[test]
     fn native_paths_survive_reconfiguration_and_renames() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -340,6 +433,7 @@ mod tests {
         let item = ("folder".into(), root.into(), None, WatchScope::Tree);
         let mut monitor = FolderMonitor::new()?;
         monitor.configure(std::slice::from_ref(&item))?;
+        assert_eq!(monitor.poll_interval(), Some(WATCH_INTERVAL));
         fs::write(root.join("nested/原稿.md"), b"v1")?;
         monitor.configure(&[
             (
@@ -351,7 +445,7 @@ mod tests {
             item,
         ])?;
         assert_eq!(
-            monitor.changes()?,
+            monitor.poll_changes(true)?,
             [("folder".into(), Some("nested/原稿.md".into()))]
         );
         fs::rename(root.join("nested/原稿.md"), root.join("draft.md"))?;

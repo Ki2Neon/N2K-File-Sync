@@ -1,13 +1,34 @@
 //! Native notifications are hints to reconcile an existing, approved target.
 //! No path from an OS event or network packet ever becomes a sync root.
 use super::*;
-use crate::platform::WatchScope;
-use std::path::PathBuf;
+use crate::platform::{WATCH_INTERVAL as TICK, WatchScope};
+use std::{path::PathBuf, sync::mpsc};
 
 type Location = (String, PathBuf, Option<String>, WatchScope);
-const TICK: Duration = Duration::from_millis(180);
 const QUIET: Duration = Duration::from_millis(280);
 const MAX_DELAY: Duration = Duration::from_secs(2);
+
+// Transfers are serialized. A later request can replace a timed-out waiter,
+// but cannot be acknowledged by a poll that began before it was issued.
+#[derive(Default)]
+pub(super) struct Flush(Mutex<Option<mpsc::Sender<bool>>>);
+
+impl Flush {
+    fn wait(&self, worker: &thread::Thread, control: &Control) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.0.lock().unwrap().replace(tx);
+        worker.unpark();
+        let deadline = Instant::now() + SECOND * 3;
+        loop {
+            control.check()?;
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(true) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                _ => bail!("監視中の変更を取得できない"),
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct Pending(HashMap<String, (Instant, Instant)>);
@@ -113,6 +134,24 @@ impl Inner {
 }
 
 impl Engine {
+    /// Commit already queued hints before a manual sync reads the index.
+    /// The quiet period applies only to scheduling automatic connections.
+    pub(super) fn flush_watches(&self, control: &Control) -> Result<()> {
+        control.check()?;
+        if !self.inner().prefs.resident {
+            return Ok(());
+        }
+        let Some(worker) = self.workers[2].get() else {
+            // A standalone engine has no native notifications to drain.
+            ensure!(
+                self.index.monitor_revision.load(Ordering::Acquire) == usize::MAX,
+                "変更監視の開始を待機中"
+            );
+            return Ok(());
+        };
+        self.watch_flush.wait(worker, control)
+    }
+
     pub(super) fn invalidate_watches(&self) {
         self.watch_revision.fetch_add(1, Ordering::Release);
         // A completion notification can wake this worker before the first
@@ -152,6 +191,7 @@ impl Engine {
                     break;
                 }
                 engine.workers[2].get_or_init(thread::current);
+                let flush = engine.watch_flush.0.lock().unwrap().take();
                 let stamp = engine.watch_revision.load(Ordering::Acquire);
                 let repair = retry.is_some_and(|t| t <= Instant::now());
                 if revision != stamp || repair {
@@ -231,6 +271,7 @@ impl Engine {
                         .index
                         .monitor_revision
                         .store(revision, Ordering::Release);
+                    engine.wake_patrol();
                     retry = error.as_ref().map(|_| Instant::now() + SECOND * 10);
                     engine.watch_issue(
                         error
@@ -239,13 +280,18 @@ impl Engine {
                     );
                 }
 
+                let mut recorded = true;
+                let mut next_poll = None;
                 if let Some(watcher) = &mut monitor {
-                    match watcher.changes() {
+                    next_poll = Some(TICK);
+                    match watcher.poll_changes(flush.is_some()) {
                         Ok(mut events) => {
+                            next_poll = watcher.poll_interval();
                             events.retain(|(_, p)| {
                                 !p.as_deref().is_some_and(n2k_sync::inventory::temporary)
                             });
                             if let Err(e) = engine.index.record(&events) {
+                                recorded = false;
                                 engine.watch_issue(format!("変更記録を再確認中。{e:#}"));
                                 for (id, _) in &events {
                                     engine.index.invalidate(id);
@@ -274,6 +320,13 @@ impl Engine {
                         }
                         Err(_) => {}
                     }
+                }
+                if let Some(reply) = flush {
+                    let _ = reply.send(
+                        recorded
+                            && retry.is_none()
+                            && engine.watch_revision.load(Ordering::Acquire) == revision,
+                    );
                 }
                 let changed = pending.due(Instant::now());
                 let grants = match signals.poll(&routes, wifi) {
@@ -313,7 +366,7 @@ impl Engine {
                     }
                     engine.publish();
                 }
-                let nap = if monitor.is_some() || !pending.0.is_empty() {
+                let nap = if !pending.0.is_empty() || (!routes.is_empty() && monitor.is_some()) {
                     TICK
                 } else if !routes.is_empty() {
                     Duration::from_millis(450)
@@ -323,7 +376,7 @@ impl Engine {
                     SECOND * 60
                 };
                 drop(engine);
-                thread::park_timeout(nap);
+                thread::park_timeout(next_poll.map_or(nap, |delay| nap.min(delay)));
             }
         });
     }
@@ -332,6 +385,30 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_drain_requires_a_fresh_successful_poll_and_supports_cancellation() {
+        let flush = Flush::default();
+        let worker = thread::current();
+        thread::scope(|scope| {
+            for success in [true, false] {
+                let waiting = scope.spawn(|| flush.wait(&worker, &Control::default()));
+                let reply = loop {
+                    if let Some(reply) = flush.0.lock().unwrap().take() {
+                        break reply;
+                    }
+                    thread::park_timeout(TICK);
+                    assert!(!waiting.is_finished());
+                };
+                assert!(!waiting.is_finished());
+                reply.send(success).unwrap();
+                assert_eq!(waiting.join().unwrap().is_ok(), success);
+            }
+        });
+        let cancelled = Control::default();
+        cancelled.cancel();
+        assert!(flush.wait(&worker, &cancelled).is_err());
+    }
+
     #[test]
     fn quiet_period_coalesces_writes_without_starving_a_busy_directory() {
         let mut pending = Pending::default();

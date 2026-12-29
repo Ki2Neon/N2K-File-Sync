@@ -278,7 +278,11 @@ impl FolderMonitor {
         Ok(())
     }
 
-    pub fn changes(&mut self) -> Result<Vec<(String, Option<String>)>> {
+    pub fn poll_interval(&self) -> Option<std::time::Duration> {
+        Some(super::WATCH_INTERVAL)
+    }
+
+    pub fn poll_changes(&mut self, _flush: bool) -> Result<Vec<(String, Option<String>)>> {
         // The caller retries configure on error. Healthy watches remain
         // active and their events stay queued until the next poll.
         ensure!(

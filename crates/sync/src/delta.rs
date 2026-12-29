@@ -40,6 +40,8 @@ pub struct IndexedFile {
 
 #[derive(Clone, Debug, Default)]
 pub struct DeltaReport {
+    /// Every in-scope file was inspected. A sparse one-way comparison can
+    /// still report a complete selection via [`Self::complete_window`].
     pub full: bool,
     /// Approved names on either side, including parent directories.
     pub checked: Vec<String>,
@@ -67,6 +69,14 @@ pub struct DeltaReport {
 }
 
 impl DeltaReport {
+    /// The complete approved selection and cleanup evidence are returned
+    /// together, only after the sender's final checks and history commit.
+    pub fn complete_window(&self) -> bool {
+        self.source_files.is_some()
+            && self.receiver_existing.is_some()
+            && self.source_time.is_some()
+    }
+
     pub fn new(
         full: bool,
         host: bool,
@@ -160,6 +170,7 @@ pub(crate) enum Scan {
     Idle,
     Full,
     Partial(Scope),
+    Window(crate::WindowBaseline),
 }
 
 pub(crate) struct Scope {

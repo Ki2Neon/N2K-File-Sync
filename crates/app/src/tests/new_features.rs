@@ -462,7 +462,7 @@ fn pre_delta_040_resume_uses_original_wire_then_modern_peers_reconcile_in_full()
 }
 
 #[test]
-fn periodic_monitor_collects_one_file_and_manual_sync_rechecks_both_sides() -> Result<()> {
+fn periodic_monitor_collects_one_file_and_explicit_full_sync_rechecks_both_sides() -> Result<()> {
     let dir = tempdir()?;
     let host = device(dir.path(), "host", port());
     let guest = device(dir.path(), "guest", port());
@@ -496,10 +496,162 @@ fn periodic_monitor_collects_one_file_and_manual_sync_rechecks_both_sides() -> R
         "a periodic sync must not rescan siblings"
     );
     // The host should force both endpoints to read all three files.
-    host.request(&h)?;
+    host.request_full(&h)?;
     wait("full manual run", || {
         host.settings().history[0].totals.skipped == 3 && settled(&host, &h)
     });
+    stop(host);
+    stop(guest);
+    Ok(())
+}
+
+fn manual_pair(host: &Engine, h: &str, guest: &Engine, g: &str, full: bool) -> Result<Entry> {
+    let before = guest.settings().history.len();
+    if full {
+        host.request_full(h)?;
+    } else {
+        host.request(h)?;
+    }
+    guest.request(g)?;
+    wait("manual requests completed", || {
+        guest.settings().history.len() > before && settled(host, h) && settled(guest, g)
+    });
+    for engine in [host, guest] {
+        if let Some(error) = &engine.settings().history[0].error {
+            bail!("{error}");
+        }
+    }
+    Ok(guest.settings().history[0].clone())
+}
+
+fn replace_without_attribute_change(path: &Path, bytes: &[u8]) -> Result<()> {
+    let before = path.metadata()?;
+    assert_eq!(before.len(), bytes.len() as u64);
+    fs::write(path, bytes)?;
+    fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(before.modified()?)?;
+    assert_eq!(path.metadata()?.modified()?, before.modified()?);
+    Ok(())
+}
+
+#[test]
+fn manual_checks_both_unwatched_roots_and_full_recovers_an_invisible_edit() -> Result<()> {
+    let dir = tempdir()?;
+    let host = device(dir.path(), "host", port());
+    let guest = device(dir.path(), "guest", port());
+    for e in [&host, &guest] {
+        e.edit(|s| {
+            s.resident = false;
+            Ok(())
+        })?;
+        for name in ["left", "right", "stable"] {
+            fs::write(e.platform.inbox.join(name), "same")?;
+        }
+    }
+    let h = add(&host);
+    let g = add(&guest);
+    qr(&host, &h, &guest, Some(&g), Direction::Both);
+    let run = |full| manual_pair(&host, &h, &guest, &g, full);
+    let idle = run(false)?.totals;
+    assert_eq!((idle.sent, idle.received, idle.skipped), (0, 0, 0));
+    let a = &host.platform.inbox;
+    let b = &guest.platform.inbox;
+    fs::write(a.join("left"), "host edit")?;
+    fs::write(b.join("right"), "guest edit")?;
+    let changed = run(false)?.totals;
+    assert_eq!((changed.sent, changed.received, changed.skipped), (1, 1, 0));
+    assert_eq!(fs::read(b.join("left"))?, b"host edit");
+    assert_eq!(fs::read(a.join("right"))?, b"guest edit");
+    replace_without_attribute_change(&b.join("stable"), b"edit")?;
+    let idle = run(false)?.totals;
+    assert_eq!((idle.sent, idle.received, idle.skipped), (0, 0, 0));
+    assert_eq!(fs::read(a.join("stable"))?, b"same");
+    let recovered = run(true)?.totals;
+    assert_eq!(
+        (recovered.sent, recovered.received, recovered.skipped),
+        (1, 0, 2)
+    );
+    assert_eq!(fs::read(a.join("stable"))?, b"edit");
+    stop(host);
+    stop(guest);
+    Ok(())
+}
+
+#[test]
+fn guest_manual_request_drains_host_watch_without_waiting_for_a_periodic_sync() -> Result<()> {
+    let dir = tempdir()?;
+    let host = device(dir.path(), "host", port());
+    let guest = device(dir.path(), "guest", port());
+    for e in [&host, &guest] {
+        instant(e, false);
+        fs::write(e.platform.inbox.join("changed"), b"same")?;
+        fs::write(e.platform.inbox.join("stable"), b"same")?;
+    }
+    let h = add(&host);
+    let g = add(&guest);
+    qr(&host, &h, &guest, Some(&g), Direction::Both);
+    wait("both idle", || settled(&host, &h) && settled(&guest, &g));
+    let before = guest.settings().history.len();
+    replace_without_attribute_change(&host.platform.inbox.join("changed"), b"edit")?;
+    guest.request(&g)?;
+    wait("first manual run", || {
+        guest.settings().history.len() > before && settled(&host, &h) && settled(&guest, &g)
+    });
+    let entry = &guest.settings().history[0];
+    assert!(entry.error.is_none(), "{:?}", entry.error);
+    assert_eq!((entry.totals.received, entry.totals.skipped), (1, 0));
+    assert_eq!(fs::read(guest.platform.inbox.join("changed"))?, b"edit");
+    stop(host);
+    stop(guest);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "manual sync benchmark with real files and two local TLS engines"]
+fn benchmark_manual_sync() -> Result<()> {
+    let dir = tempdir()?;
+    let host = device(dir.path(), "host", port());
+    let guest = device(dir.path(), "guest", port());
+    for e in [&host, &guest] {
+        e.edit(|s| {
+            s.resident = false;
+            Ok(())
+        })?;
+        for sub in 0..20 {
+            let folder = e.platform.inbox.join(sub.to_string());
+            fs::create_dir(&folder)?;
+            for file in 0..50 {
+                fs::write(folder.join(file.to_string()), [0u8; 4096])?;
+            }
+        }
+    }
+    let h = add(&host);
+    let g = add(&guest);
+    qr(&host, &h, &guest, Some(&g), Direction::Both);
+    let mut revision = 0u8;
+    for edit in [false, true] {
+        for full in [false, true, true, false, false, true] {
+            if edit {
+                revision += 1;
+                fs::write(host.platform.inbox.join("8/25"), [revision; 4096])?;
+            }
+            let entry = manual_pair(&host, &h, &guest, &g, full)?;
+            let t = entry.totals;
+            assert_eq!((t.sent, t.received), (0, u64::from(edit)));
+            assert_eq!(t.skipped, if full { 1000 - t.received } else { 0 });
+            assert_eq!(
+                fs::read(guest.platform.inbox.join("8/25"))?,
+                [revision; 4096]
+            );
+            println!(
+                "manual files=1000 size=4096 edit={edit} full={full} received={} skipped={} elapsed_ms={}",
+                t.received, t.skipped, entry.duration_ms
+            );
+        }
+    }
     stop(host);
     stop(guest);
     Ok(())

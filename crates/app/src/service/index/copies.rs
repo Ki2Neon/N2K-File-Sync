@@ -3,6 +3,9 @@
 use super::*;
 use std::collections::BTreeMap;
 
+mod window;
+pub(super) use window::{SCHEMA, baseline, finish_window, window_due};
+
 pub(in crate::service) struct Reconcile<'a> {
     pub target: &'a Target,
     pub device: &'a Binding,
@@ -65,7 +68,7 @@ fn load(
     // A one-file incremental edit must not load an entire photo library.
     // Active limits always use a full snapshot before authorizing cleanup.
     let query = "SELECT path,size,source_ns,version,digest FROM copies WHERE id=? AND grant_id=? AND peer_root=?";
-    if !report.full {
+    if !report.full && !report.complete_window() {
         let mut stmt = db.prepare_cached(&format!("{query} AND path=?"))?;
         let mut result = BTreeMap::new();
         for f in &report.files {
@@ -122,7 +125,7 @@ fn cleanup_plan<'a>(
     let Some(files) = &report.source_files else {
         return Ok(Decision { remove, next });
     };
-    ensure!(report.full, "全件の確認が終わっていない");
+    ensure!(report.complete_window(), "同期範囲の選定が終わっていない");
     let clock = report
         .source_time
         .and_then(inventory::nanos)
@@ -199,6 +202,16 @@ impl Index {
             control,
             counts,
         } = pass;
+        if report.source_files.is_some()
+            || report.source_time.is_some()
+            || report.receiver_existing.is_some()
+            || !report.source_absent.is_empty()
+        {
+            ensure!(
+                b.rules.active() && b.direction != Direction::Both && report.complete_window(),
+                "同期範囲を確認できない"
+            );
+        }
         if (b.direction == Direction::Both && t.devices.len() == 1)
             || (report.source_files.is_none() && !report.full && report.checked.is_empty())
         {
@@ -216,8 +229,25 @@ impl Index {
                 for f in &report.files {
                     revoke.execute(params![t.id, f.path, b.grant])?;
                 }
+                if !report.full
+                    && let Some(files) = &report.source_files
+                {
+                    // A shared file may be selected without opening its body.
+                    // Avoid one DELETE per skipped file in a large library.
+                    let mut stmt =
+                        tx.prepare_cached("SELECT path FROM copies WHERE id=? AND grant_id<>?")?;
+                    let other = stmt
+                        .query_map(params![t.id, b.grant], |row| row.get(0))?
+                        .collect::<rusqlite::Result<HashSet<String>>>()?;
+                    for f in files
+                        .iter()
+                        .filter(|f| f.selected && other.contains(&f.path))
+                    {
+                        revoke.execute(params![t.id, f.path, b.grant])?;
+                    }
+                }
             }
-            if report.full || b.peer_root != Some(peer_root) {
+            if report.full || report.complete_window() || b.peer_root != Some(peer_root) {
                 tx.execute(
                     "DELETE FROM copies WHERE id=? AND grant_id=? AND peer_root<>?",
                     params![t.id, b.grant, peer_root],
@@ -237,6 +267,7 @@ impl Index {
         let source = report
             .source_files
             .as_ref()
+            .filter(|_| receiver)
             .map(|files| {
                 files
                     .iter()
@@ -352,11 +383,21 @@ impl Index {
                 note(&tx, &t.id, path)?;
             }
         }
-        if report.source_files.is_some() {
-            tx.execute(
-                "INSERT OR REPLACE INTO windows(id,grant_id,config,due) VALUES(?,?,?,?)",
-                params![t.id, b.grant, config(b)?, decision.next],
-            )?;
+        if report.complete_window() {
+            // Keep the previous selection until finish() commits the new one
+            // with its change watermark. Replacing a configuration (including
+            // in older builds) invalidates the old selection by cascade.
+            let rules = config(b)?;
+            if tx.execute(
+                "UPDATE windows SET due=? WHERE id=? AND grant_id=? AND config=?",
+                params![decision.next, t.id, b.grant, rules],
+            )? == 0
+            {
+                tx.execute(
+                    "INSERT OR REPLACE INTO windows(id,grant_id,config,due) VALUES(?,?,?,?)",
+                    params![t.id, b.grant, rules, decision.next],
+                )?;
+            }
         } else if !b.rules.active() {
             tx.execute(
                 "DELETE FROM windows WHERE id=? AND grant_id=?",

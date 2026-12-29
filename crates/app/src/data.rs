@@ -277,6 +277,10 @@ pub struct Features {
     #[serde(default)]
     pub delta: bool,
     #[serde(default)]
+    pub manual_delta: bool,
+    #[serde(default)]
+    pub window_delta: bool,
+    #[serde(default)]
     pub fast_sync: u8,
     pub gitignore: bool,
     pub instant: bool,
@@ -452,6 +456,8 @@ impl Target {
         Features {
             one_way: Some(SendRules::default()),
             delta: true,
+            manual_delta: true,
+            window_delta: true,
             fast_sync: 1,
             gitignore: self.gitignore,
             instant,

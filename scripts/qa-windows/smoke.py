@@ -453,6 +453,11 @@ def limits(sender, receiver):
     assert receiver.ui("limits")["keep"] == "残す"
     assert (receiver.docs / second).read_bytes() == b"2" * 600000
     assert (receiver.docs / "b.bin").exists() and not (sender.docs / "b.bin").exists()
+    receiver.click("保存")
+    (sender.docs / third).write_bytes(b"4" * 600000)
+    receiver.click("全件確認して同期")
+    expect_copies(sender, receiver, [third], timeout=15)
+    assert (receiver.docs / second).read_bytes() == b"2" * 600000
     assert not sender.ui("errors") and not receiver.ui("errors")
     print("One-way day and decimal GB limits, receiver cleanup and retention passed")
 

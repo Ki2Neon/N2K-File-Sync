@@ -62,8 +62,59 @@ pub(super) fn read<S: Read + ?Sized, T: DeserializeOwned>(stream: &mut S) -> Res
     Ok(serde_json::from_slice(&data)?)
 }
 
+// The initiator may be either endpoint. Take the stronger request after
+// claiming the scheduled task, so a pull during a transfer is never lost.
+fn scan_request<S: Read + Write>(
+    stream: &mut S,
+    host: bool,
+    local: ScanRequest,
+    supported: bool,
+) -> Result<ScanRequest> {
+    if !supported {
+        // A legacy peer cannot refresh its attributes on demand. Its delta
+        // protocol will still honor a bilateral full scan.
+        return Ok(if local == ScanRequest::Auto {
+            local
+        } else {
+            ScanRequest::Full
+        });
+    }
+    let remote = if host {
+        send(stream, &local)?;
+        read(stream)?
+    } else {
+        let remote = read(stream)?;
+        send(stream, &local)?;
+        remote
+    };
+    Ok(local.max(remote))
+}
+
 fn link(addr: Option<SocketAddrV4>) -> Link {
     if addr.is_some() { Link::Lan } else { Link::Usb }
+}
+
+#[cfg(test)]
+#[test]
+fn previous_delta_peers_never_receive_an_extra_scan_message() -> Result<()> {
+    let features: Features =
+        serde_json::from_str(r#"{"delta":true,"fast_sync":1,"gitignore":false,"instant":false}"#)?;
+    assert!(features.delta && !features.manual_delta && !features.window_delta);
+    for host in [true, false] {
+        let mut stream = std::io::Cursor::new(Vec::new());
+        for (request, expected) in [
+            (ScanRequest::Auto, ScanRequest::Auto),
+            (ScanRequest::Changes, ScanRequest::Full),
+            (ScanRequest::Full, ScanRequest::Full),
+        ] {
+            assert_eq!(
+                scan_request(&mut stream, host, request, features.manual_delta)?,
+                expected
+            );
+        }
+        assert!(stream.into_inner().is_empty());
+    }
+    Ok(())
 }
 
 // When a receiver later enables a retention window, its filesystem mtime
@@ -427,7 +478,7 @@ impl Engine {
             session.enable_usb_batching();
         }
         let started = Instant::now();
-        let full;
+        let request;
         let recent = {
             let mut data = self.inner();
             control.check()?;
@@ -452,7 +503,7 @@ impl Engine {
             );
             // Any change detected after this point must survive completion.
             data.schedule.dirty.remove(&key);
-            full = data.schedule.take_full(&key);
+            request = data.schedule.take_manual(&key);
             data.task = Some((key.clone(), control.clone()));
             data.status.active = Some(Active::new(key.0.clone(), &session.peer.name));
             self.publish();
@@ -527,20 +578,29 @@ impl Engine {
             let selected = profile.selected.as_deref();
             // Only the capabilities confirmed inside THIS authenticated
             // session select the wire format. Cached hints can be out of date.
-            let summary = if remote_features.is_some_and(|f| f.delta) {
+            let summary = if let Some(features) = remote_features.filter(|f| f.delta) {
+                let scan = scan_request(&mut session, device.host, request, features.manual_delta)?;
+                let refresh = scan == ScanRequest::Changes;
+                let windowed = features.window_delta && options.one_way.is_some();
                 // A peer may veto a subtree that a local-only inventory cannot
                 // read. In that case let the normal bilateral filter decide.
-                let cold = self.prepare_index(&target, Some(control)).is_err();
+                let cold = self.prepare_index(&target, Some(control), refresh).is_err()
+                    || (refresh && self.flush_watches(control).is_err());
                 control.check()?;
                 let mut effective = device.clone();
                 effective.rules = rules;
-                let ticket =
-                    self.index
-                        .begin(&target, &effective, gitignore, policy, full || cold)?;
+                let ticket = self.index.begin(
+                    &target,
+                    &effective,
+                    gitignore,
+                    policy,
+                    scan == ScanRequest::Full || cold,
+                    windowed,
+                )?;
                 let tree = index::tree(&profile)?;
-                let (summary, detail) = if remote_features.is_some_and(|f| f.fast_sync == 1) {
+                let (summary, detail) = if features.fast_sync == 1 || windowed {
                     #[cfg(target_os = "android")]
-                    if device.link == Link::Usb {
+                    if features.fast_sync == 1 && device.link == Link::Usb {
                         control.usb_read_ahead.store(true, Ordering::Release);
                     }
                     let mut setup = lanes::Setup {
@@ -549,16 +609,32 @@ impl Engine {
                         device: &device,
                         addr,
                     };
-                    n2k_sync::sync_fast(
-                        &mut session,
-                        &options,
-                        tree,
-                        selected,
-                        &ticket.delta,
-                        report,
-                        &control.stop,
-                        &mut setup,
-                    )?
+                    if windowed {
+                        n2k_sync::sync_windowed(
+                            &mut session,
+                            &options,
+                            tree,
+                            selected,
+                            &ticket.delta,
+                            report,
+                            &control.stop,
+                            (features.fast_sync == 1)
+                                .then_some(&mut setup as &mut dyn n2k_sync::LaneSetup),
+                            ticket.reselect,
+                            &|| self.index.window_baseline(&target, &effective),
+                        )?
+                    } else {
+                        n2k_sync::sync_fast(
+                            &mut session,
+                            &options,
+                            tree,
+                            selected,
+                            &ticket.delta,
+                            report,
+                            &control.stop,
+                            &mut setup,
+                        )?
+                    }
                 } else {
                     n2k_sync::sync_delta(
                         &mut session,
@@ -595,7 +671,13 @@ impl Engine {
                         counts: &mut cleanup,
                     })?;
                 }
-                if self.index.finish(ticket, &target, &detail, refresh_rules)? {
+                if self.index.finish(
+                    ticket,
+                    &target,
+                    &detail,
+                    refresh_rules,
+                    windowed.then_some(&summary.peer_root),
+                )? {
                     self.wake_others(&target, Some(&device.peer));
                 }
                 summary
@@ -771,13 +853,14 @@ impl Engine {
                 data.schedule.failures.remove(&changed);
                 data.schedule.dirty.remove(&changed);
                 data.schedule.requested.remove(&changed);
-                data.schedule.full.remove(&changed);
+                data.schedule.manual.remove(&changed);
                 data.status.waiting.remove(&changed);
                 data.status.errors.remove(&changed);
                 self.invalidate_watches();
             }
         }
-        if data.schedule.full.contains_key(&key) || (data.schedule.dirty.contains(&key) && resident)
+        if data.schedule.manual.contains_key(&key)
+            || (data.schedule.dirty.contains(&key) && resident)
         {
             data.schedule.next.insert(key, now);
         } else {

@@ -85,6 +85,13 @@ extern "system" fn Java_io_n2k_sync_SyncService_nativeStop(_: JNIEnv, _: JObject
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_io_n2k_sync_SyncService_nativePowerChanged(_: JNIEnv, _: JObject) {
+    if let Ok(engine) = crate::service::engine() {
+        engine.power_changed();
+    }
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_io_n2k_sync_ScannerBridge_nativeScan(
     mut env: JNIEnv,
     _: JObject,
@@ -183,6 +190,11 @@ pub fn info() -> Result<Platform> {
         let json: String = env.get_string(&JString::from(value))?.into();
         Ok(serde_json::from_str(&json)?)
     })
+}
+
+// Unknown power state must not start an expensive background audit.
+pub fn charging() -> bool {
+    device(|env, app| Ok(env.call_method(app, "isCharging", "()Z", &[])?.z()?)).unwrap_or(false)
 }
 
 fn action(name: &str) -> Result<()> {

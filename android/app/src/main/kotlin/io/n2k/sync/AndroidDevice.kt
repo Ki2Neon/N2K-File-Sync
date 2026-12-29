@@ -11,6 +11,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.ParcelFileDescriptor
@@ -37,6 +38,8 @@ internal class AndroidDevice(private val app: Context) {
     }
 
     fun hasUsbPermission(): Boolean = accessory()?.let { usb.hasPermission(it) } == true
+
+    fun isCharging(): Boolean = app.getSystemService(BatteryManager::class.java).isCharging
 
     @Suppress("DEPRECATION")
     fun platformInfo(): String {

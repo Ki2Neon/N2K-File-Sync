@@ -11,12 +11,15 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 
 /** Keeps the Rust device listener alive with or without a Dioxus window. */
@@ -25,6 +28,16 @@ class SyncService : Service() {
 
     private external fun nativeService(running: Boolean)
     private external fun nativeStop()
+    private external fun nativePowerChanged()
+
+    // Wake the patrol even after boot without an Activity. Rust fetches
+    // isCharging() again, so a delayed broadcast cannot override live state.
+    private val power = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (running) nativePowerChanged()
+        }
+    }
+    private var powerRegistered = false
 
     fun platformInfo(): String = device.platformInfo()
     fun bindWifi(fd: Int): Boolean = device.bindWifi(fd)
@@ -63,6 +76,14 @@ class SyncService : Service() {
                 System.loadLibrary("n2k")
                 running = true
                 nativeService(true)
+                if (!powerRegistered) {
+                    powerRegistered = runCatching {
+                        ContextCompat.registerReceiver(this, power, IntentFilter().apply {
+                            addAction(BatteryManager.ACTION_CHARGING)
+                            addAction(BatteryManager.ACTION_DISCHARGING)
+                        }, ContextCompat.RECEIVER_NOT_EXPORTED)
+                    }.isSuccess
+                }
             }
             if (resident) {
                 error = ""
@@ -83,6 +104,7 @@ class SyncService : Service() {
 
     override fun onDestroy() {
         temporary = false
+        if (powerRegistered) unregisterReceiver(power)
         if (running) {
             running = false
             nativeService(false)

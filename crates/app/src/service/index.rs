@@ -16,6 +16,7 @@ pub(super) use copies::Reconcile;
 
 const DAY: i64 = 86_400;
 const ATTRS: i64 = 900;
+const BATTERY_GRACE: i64 = 2 * DAY;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS roots (
  id TEXT PRIMARY KEY, location BLOB NOT NULL, rules BLOB, last_walk INTEGER NOT NULL DEFAULT 0
@@ -99,6 +100,7 @@ fn connect(path: &Path) -> Result<Connection> {
         return Err(Broken.into());
     }
     db.execute_batch(SCHEMA)?;
+    db.execute_batch(copies::SCHEMA)?;
     Ok(db)
 }
 
@@ -122,6 +124,8 @@ fn corrupt(e: &anyhow::Error) -> bool {
 
 pub(super) struct Index {
     db: Mutex<Connection>,
+    #[cfg(test)]
+    deadline_queries: AtomicUsize,
     // Only startup and recovery walks are serialized. Neither I/O nor a
     // peer round trip holds the database mutex.
     warm: Mutex<HashMap<String, Vec<u8>>>,
@@ -129,8 +133,16 @@ pub(super) struct Index {
     pub(super) monitor_revision: AtomicUsize,
 }
 
+struct Stamp {
+    directory: bool,
+    size: Option<u64>,
+    mtime: Option<i64>,
+    identity: Option<String>,
+}
+
 pub(super) struct Ticket {
     pub delta: Delta,
+    pub reselect: bool,
     through: i64,
     id: String,
     grant: String,
@@ -207,6 +219,8 @@ impl Index {
         };
         Ok(Self {
             db: Mutex::new(db),
+            #[cfg(test)]
+            deadline_queries: AtomicUsize::new(0),
             warm: Default::default(),
             startup: Mutex::new(()),
             // A standalone engine without workers has no watches to wait for.
@@ -262,6 +276,14 @@ impl Index {
         Ok(())
     }
 
+    pub(super) fn window_baseline(
+        &self,
+        t: &Target,
+        b: &Binding,
+    ) -> Result<Option<n2k_sync::WindowBaseline>> {
+        copies::baseline(&self.db.lock().unwrap(), t, b)
+    }
+
     pub(super) fn begin(
         &self,
         t: &Target,
@@ -269,6 +291,7 @@ impl Index {
         gitignore: bool,
         policy: Option<n2k_sync::Policy>,
         force: bool,
+        windowed: bool,
     ) -> Result<Ticket> {
         // A change of rule owner or of either independent exclusion can
         // expose files that have never appeared in the local inventory.
@@ -293,12 +316,19 @@ impl Index {
             )
             .optional()?
             .unwrap_or((0, true, 0));
-        let mut full = force
-            || interrupted
-            || previous != filtered
-            || b.last.is_none()
-            || b.excluded
-            || copies::due(&tx, &t.id, b)?;
+        let mut full =
+            force || interrupted || previous != filtered || b.last.is_none() || b.excluded;
+        let mut reselect = false;
+        if !full {
+            if windowed {
+                match copies::window_due(&tx, t, b)? {
+                    Some(due) => reselect = due,
+                    None => full = true,
+                }
+            } else {
+                full = copies::due(&tx, &t.id, b)?;
+            }
+        }
         let mut paths = Vec::new();
         let mut through = ack;
         let mut bytes = 0;
@@ -342,6 +372,7 @@ impl Index {
         tx.commit()?;
         Ok(Ticket {
             delta: Delta { full, paths },
+            reselect,
             through,
             id: t.id.clone(),
             grant: b.grant.clone(),
@@ -354,6 +385,7 @@ impl Index {
         t: &Target,
         data: &DeltaReport,
         refresh_rules: bool,
+        window_root: Option<&[u8; 32]>,
     ) -> Result<bool> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
@@ -436,6 +468,7 @@ impl Index {
         if refresh_rules {
             note(&tx, id, "")?;
         }
+        copies::finish_window(&tx, id, &ticket.grant, window_root, data)?;
         let updated = tx.execute(
             "UPDATE links SET ack=?,interrupted=0 WHERE id=? AND grant_id=?",
             params![ticket.through, id, ticket.grant],
@@ -535,59 +568,114 @@ impl Index {
         Ok(self.warm.lock().unwrap().get(&t.id) == Some(&warm_key(t)?))
     }
 
-    fn due(&self, id: &str) -> Result<bool> {
+    fn next_due(&self, id: &str, grace: i64) -> Result<Option<i64>> {
+        #[cfg(test)]
+        self.deadline_queries.fetch_add(1, Ordering::Relaxed);
         let db = self.db.lock().unwrap();
         let mut query = db.prepare_cached(
-            "SELECT 1 FROM folders WHERE id=?1 AND due<=?2
-             UNION ALL SELECT 1 FROM entries WHERE id=?1 AND due<=?2 AND dir=0 LIMIT 1",
+            "SELECT min(at_time) FROM (
+             SELECT min(due) AS at_time FROM folders WHERE id=?1
+             UNION ALL SELECT min(due)+?2 FROM entries WHERE id=?1 AND due IS NOT NULL AND dir=0)",
         )?;
-        Ok(query.exists(params![id, now()])?)
+        Ok(query.query_row(params![id, grace], |r| r.get(0))?)
     }
 
-    fn observe(&self, id: &str, pass: &str, rows: &[Attribute]) -> Result<bool> {
+    // Keep the pass marker in memory. No durable writes are needed just to
+    // prove that we saw an unchanged file. Scope this to one parent on patrol.
+    fn previous(&self, id: &str, parent: Option<&str>) -> Result<HashMap<String, Stamp>> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = db.prepare_cached(if parent.is_some() {
+            "SELECT path,dir,size,mtime,identity FROM entries WHERE id=?1 AND parent=?2"
+        } else {
+            "SELECT path,dir,size,mtime,identity FROM entries WHERE id=?1"
+        })?;
+        let mut rows = if let Some(path) = parent {
+            stmt.query(params![id, path])?
+        } else {
+            stmt.query([id])?
+        };
+        let mut previous = HashMap::new();
+        while let Some(row) = rows.next()? {
+            previous.insert(
+                row.get(0)?,
+                Stamp {
+                    directory: row.get(1)?,
+                    size: row.get(2)?,
+                    mtime: row.get(3)?,
+                    identity: row.get(4)?,
+                },
+            );
+        }
+        Ok(previous)
+    }
+
+    fn observe(
+        &self,
+        id: &str,
+        previous: &mut HashMap<String, Stamp>,
+        rows: &[Attribute],
+    ) -> Result<bool> {
+        let mut updates = Vec::new();
+        for row in rows {
+            let old = previous.remove(&row.path);
+            let changed = old.as_ref().is_none_or(|old| {
+                old.directory != row.directory
+                    || (old.identity.is_some() && old.identity != row.identity)
+                    || (!row.directory
+                        && (row.mtime.is_none() || old.mtime != row.mtime || old.size != row.size))
+            });
+            // Newly received entries acquire their local identity at the
+            // next listing. This alone is not a new edit to send back.
+            if changed || old.is_some_and(|s| s.identity != row.identity) {
+                updates.push((row, changed));
+            }
+        }
+        if updates.is_empty() {
+            return Ok(false);
+        }
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         let mut changed = false;
         {
-            // Mark the walk separately; directory mtimes change for ordinary
-            // child edits and must not expand one edit to a whole subtree.
             let mut put = tx.prepare_cached(
-                "INSERT INTO entries(id,path,parent,dir,size,mtime,identity,seen) VALUES(?,?,?,?,?,?,?,?)
+                "INSERT INTO entries(id,path,parent,dir,size,mtime,identity) VALUES(?,?,?,?,?,?,?)
                  ON CONFLICT(id,path) DO UPDATE SET dir=excluded.dir,size=excluded.size,mtime=excluded.mtime,
-                    identity=excluded.identity,seen=excluded.seen
-                 WHERE entries.dir<>excluded.dir OR
-                     (entries.identity IS NOT NULL AND entries.identity IS NOT excluded.identity)
-                     OR (excluded.dir=0 AND (entries.size IS NOT excluded.size
-                     OR entries.mtime IS NOT excluded.mtime OR excluded.mtime IS NULL))")?;
-            let mut seen =
-                tx.prepare_cached("UPDATE entries SET identity=?,seen=? WHERE id=? AND path=?")?;
+                    identity=excluded.identity")?;
             let mut mark = tx.prepare_cached(NOTE)?;
             let mut folder =
                 tx.prepare_cached("INSERT OR IGNORE INTO folders(id,path,due) VALUES(?,?,?)")?;
-            for row in rows {
+            for (row, dirty) in updates {
                 if row.directory {
                     folder.execute(params![id, row.path, now() + spread(&row.path, ATTRS)])?;
                 }
-                if put.execute(params![
+                put.execute(params![
                     id,
                     row.path,
                     parent(&row.path),
                     row.directory,
                     row.size,
                     row.mtime,
-                    row.identity,
-                    pass
-                ])? != 0
-                {
+                    row.identity
+                ])?;
+                if dirty {
                     mark.execute(params![id, row.path])?;
                     changed = true;
-                } else {
-                    seen.execute(params![row.identity, pass, id, row.path])?;
                 }
             }
         }
         tx.commit()?;
         Ok(changed)
+    }
+
+    // Only called after enumeration and cancellation checks succeeded.
+    fn missing(db: &Connection, id: &str, unseen: &HashMap<String, Stamp>) -> Result<bool> {
+        let mut remove = db.prepare_cached("DELETE FROM entries WHERE id=? AND path=?")?;
+        let mut mark = db.prepare_cached(NOTE)?;
+        for path in unseen.keys() {
+            mark.execute(params![id, path])?;
+            remove.execute(params![id, path])?;
+        }
+        Ok(!unseen.is_empty())
     }
 
     fn walk(
@@ -602,31 +690,23 @@ impl Index {
             tree(&t.profile)?,
             t.profile.selected.as_deref(),
         )?;
-        let pass = random_hex(8)?;
         {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction()?;
             bind(&tx, t)?;
             tx.commit()?;
         }
+        let mut previous = self.previous(&t.id, None)?;
         let mut changed = false;
         inventory.walk(|rows| {
             yield_walk(rows.len())?;
-            changed |= self.observe(&t.id, &pass, rows)?;
+            changed |= self.observe(&t.id, &mut previous, rows)?;
             Ok(())
         })?;
         yield_walk(0)?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
-        // Never interpret a failed listing as an empty directory. A new row
-        // without a stamp also needs checking when the name disappears.
-        changed |= tx.execute(
-            "INSERT OR REPLACE INTO changes(id,path) SELECT id,path FROM entries WHERE id=? AND seen IS NOT ?",
-            params![t.id,pass])? > 0;
-        tx.execute(
-            "DELETE FROM entries WHERE id=? AND seen IS NOT ?",
-            params![t.id, pass],
-        )?;
+        changed |= Self::missing(&tx, &t.id, &previous)?;
         tx.execute("DELETE FROM folders WHERE id=? AND path<>'' AND NOT EXISTS (SELECT 1 FROM entries WHERE entries.id=folders.id AND entries.path=folders.path AND dir=1)",[&t.id])?;
         tx.execute(
             "INSERT OR IGNORE INTO folders(id,path,due) VALUES(?,'',?)",
@@ -643,16 +723,25 @@ impl Index {
             changed = true;
         }
         tx.execute(
-            "UPDATE roots SET last_walk=?,rules=? WHERE id=?",
+            "UPDATE roots SET last_walk=?1,rules=?2 WHERE id=?3 AND (last_walk=0 OR rules IS NOT ?2)",
             params![now(), rules, t.id],
         )?;
-        tx.execute(
-            "UPDATE folders SET rules=NULL WHERE id=? AND rules IS NOT NULL",
-            [&t.id],
-        )?;
         {
-            let mut save = tx.prepare("UPDATE folders SET rules=? WHERE id=? AND path=?")?;
-            for (parent, digest) in inventory.directory_rules() {
+            let current: HashMap<_, _> = inventory.directory_rules().collect();
+            let mut existing =
+                tx.prepare("SELECT path FROM folders WHERE id=? AND rules IS NOT NULL")?;
+            let old = existing
+                .query_map([&t.id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut save = tx.prepare(
+                "UPDATE folders SET rules=?1 WHERE id=?2 AND path=?3 AND rules IS NOT ?1",
+            )?;
+            for path in old {
+                if !current.contains_key(path.as_str()) {
+                    save.execute(params![Option::<Vec<u8>>::None, t.id, path])?;
+                }
+            }
+            for (parent, digest) in current {
                 save.execute(params![digest, t.id, parent])?;
             }
         }
@@ -687,12 +776,12 @@ impl Index {
             checkpoint()?;
             let mut inventory =
                 Inventory::open(&opts, tree(&t.profile)?, t.profile.selected.as_deref())?;
-            let pass = random_hex(8)?;
+            let mut previous = self.previous(&t.id, Some(&path))?;
             inventory.only_directory(&path)?;
             inventory.walk(|rows| {
                 checkpoint()?;
                 count += rows.len();
-                changed |= self.observe(&t.id, &pass, rows)?;
+                changed |= self.observe(&t.id, &mut previous, rows)?;
                 if rows.len() >= 512 {
                     thread::sleep(Duration::from_millis(8));
                 }
@@ -701,21 +790,8 @@ impl Index {
             checkpoint()?;
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction()?;
-            let missing: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM entries
-                 WHERE id=? AND parent=? AND dir=1 AND seen IS NOT ?)",
-                params![t.id, path, pass],
-                |r| r.get(0),
-            )?;
-            changed |= tx.execute(
-                "INSERT OR REPLACE INTO changes(id,path) SELECT id,path FROM entries
-                 WHERE id=? AND parent=? AND seen IS NOT ?",
-                params![t.id, path, pass],
-            )? > 0;
-            tx.execute(
-                "DELETE FROM entries WHERE id=? AND parent=? AND seen IS NOT ?",
-                params![t.id, path, pass],
-            )?;
+            let missing = previous.values().any(|row| row.directory);
+            changed |= Self::missing(&tx, &t.id, &previous)?;
             let rules = inventory
                 .directory_rules()
                 .find_map(|(dir, digest)| (dir == path).then_some(digest));
@@ -748,6 +824,7 @@ impl Index {
         &self,
         t: &Target,
         platform: &Platform,
+        grace: i64,
         mut yield_io: impl FnMut(usize) -> Result<()>,
     ) -> Result<bool> {
         let clock = now();
@@ -757,7 +834,7 @@ impl Index {
                 "SELECT path,digest FROM entries WHERE id=? AND due IS NOT NULL
                  AND due<=? AND dir=0 ORDER BY due LIMIT 64",
             )?;
-            stmt.query_map(params![t.id, clock], |row| {
+            stmt.query_map(params![t.id, clock - grace], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -779,6 +856,8 @@ impl Index {
                 total += n;
                 yield_io(n)
             });
+            // A pause during digest is not a failed read or an edit.
+            yield_io(0)?;
             let verified = matches!(&result, Ok(Some(_)));
             let different = !matches!(&result,Ok(Some(hash)) if digest==hash);
             results.push((path, digest, verified, different));
@@ -841,15 +920,20 @@ impl Engine {
             self.changes.send_replace(());
         }
     }
-    pub(super) fn prepare_index(&self, t: &Target, control: Option<&Control>) -> Result<()> {
-        if self.index.ready(t)? {
-            return Ok(());
-        }
+    pub(super) fn prepare_index(
+        &self,
+        t: &Target,
+        control: Option<&Control>,
+        refresh: bool,
+    ) -> Result<()> {
         let check = || -> Result<()> {
             if let Some(control) = control {
                 control.check()?;
             } else {
-                ensure!(self.patrol_allowed(t), "変更確認を停止した");
+                ensure!(
+                    self.patrol_allowed(t) && !self.patrol_busy(),
+                    "変更確認を停止した"
+                );
             }
             Ok(())
         };
@@ -864,7 +948,7 @@ impl Engine {
             thread::sleep(Duration::from_millis(10));
         }
         let _start = self.index.startup.lock().unwrap();
-        if self.index.ready(t)? {
+        if !refresh && self.index.ready(t)? {
             return Ok(());
         }
         check()?;
@@ -916,82 +1000,147 @@ impl Engine {
             })
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn power_changed(&self) {
+        self.power_revision.fetch_add(1, Ordering::Release);
+        self.wake_patrol();
+    }
+
+    pub(super) fn wake_patrol(&self) {
+        if let Some(wake) = self.patrol.get() {
+            // One queued notification covers all changes up to the next pass.
+            let _ = wake.try_send(());
+        }
+    }
+
+    fn patrol_busy(&self) -> bool {
+        let data = self.inner();
+        data.task.is_some() || !data.schedule.manual.is_empty()
+    }
+
     pub(super) fn start_patrol(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
+        let (wake, notifications) = std::sync::mpsc::sync_channel(1);
+        if self.patrol.set(wake).is_err() {
+            return;
+        }
         thread::spawn(move || {
             let mut retry = HashMap::new();
-            loop {
-                thread::sleep(Duration::from_millis(500));
-                let Some(engine) = weak.upgrade() else { break };
+            while let Some(engine) = weak.upgrade() {
                 if engine.stopping() {
                     break;
                 }
-                if engine.index.monitor_revision.load(Ordering::Acquire)
-                    < engine.watch_revision.load(Ordering::Acquire)
-                {
-                    continue;
-                }
                 let items = {
                     let data = engine.inner();
-                    if !data.prefs.resident {
-                        continue;
+                    if !data.prefs.resident
+                        || data.task.is_some()
+                        || !data.schedule.manual.is_empty()
+                        || engine.index.monitor_revision.load(Ordering::Acquire)
+                            < engine.watch_revision.load(Ordering::Acquire)
+                    {
+                        Vec::new()
+                    } else {
+                        data.prefs
+                            .targets
+                            .iter()
+                            .filter(|t| t.enabled && t.devices.iter().any(|b| b.enabled))
+                            .cloned()
+                            .collect::<Vec<_>>()
                     }
-                    if data.task.is_some() || !data.schedule.full.is_empty() {
-                        continue;
-                    }
-                    data.prefs
-                        .targets
-                        .iter()
-                        .filter(|t| t.enabled && t.devices.iter().any(|b| b.enabled))
-                        .cloned()
-                        .collect::<Vec<_>>()
+                };
+                let mut next = None;
+                let power = engine.power_revision.load(Ordering::Acquire);
+                let grace = if items.is_empty() || platform::charging() {
+                    0
+                } else {
+                    BATTERY_GRACE
                 };
                 for target in items {
-                    if retry.get(&target.id).is_some_and(|d| Instant::now() < *d) {
-                        continue;
+                    if engine.patrol_busy() {
+                        break;
                     }
-                    if let Err(e) = engine.patrol_target(&target) {
-                        engine.index.invalidate(&target.id);
-                        retry.insert(target.id.clone(), Instant::now() + SECOND * 10);
-                        if engine.patrol_allowed(&target) && engine.inner().task.is_none() {
-                            engine.set_patrol_error(
-                                &target.id,
-                                Some(format!("{} の変更確認を再試行中。{e:#}", target.label())),
-                            );
-                        }
-                    } else {
-                        retry.remove(&target.id);
-                        engine.set_patrol_error(&target.id, None);
-                    }
+                    let deadline = match retry.get(&target.id).copied() {
+                        Some(at) if at > Instant::now() => at,
+                        _ => match engine.patrol_target(&target, grace, power) {
+                            Ok(due) => {
+                                retry.remove(&target.id);
+                                engine.set_patrol_error(&target.id, None);
+                                let Some(due) = due else { continue };
+                                // Bound each batch. Leave time for sync and other
+                                // targets even after a long suspension on battery.
+                                let delay =
+                                    Duration::from_secs(due.saturating_sub(now()).max(0) as u64);
+                                Instant::now()
+                                    + delay.clamp(Duration::from_millis(500), SECOND * ATTRS as u32)
+                            }
+                            Err(e) => {
+                                if engine.patrol_busy()
+                                    || !engine.patrol_allowed(&target)
+                                    || power != engine.power_revision.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                engine.index.invalidate(&target.id);
+                                let at = Instant::now() + SECOND * 10;
+                                retry.insert(target.id.clone(), at);
+                                engine.set_patrol_error(
+                                    &target.id,
+                                    Some(format!("{} の変更確認を再試行中。{e:#}", target.label())),
+                                );
+                                at
+                            }
+                        },
+                    };
+                    next = Some(next.map_or(deadline, |old: Instant| old.min(deadline)));
+                }
+                drop(engine);
+                // A notification arriving during the scan stays queued. A
+                // spurious thread wake must not cause another database query.
+                if let Some(deadline) = next {
+                    let _ = notifications
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                } else if notifications.recv().is_err() {
+                    break;
                 }
             }
         });
     }
 
-    fn patrol_target(&self, t: &Target) -> Result<()> {
-        ensure!(self.patrol_allowed(t), "変更確認を停止した");
-        if !self.index.ready(t)? {
-            self.prepare_index(t, None)?;
-        }
-        if !self.index.due(&t.id)? {
-            return Ok(());
-        }
+    fn patrol_target(&self, t: &Target, grace: i64, power: usize) -> Result<Option<i64>> {
         let checkpoint = || -> Result<()> {
-            ensure!(self.patrol_allowed(t), "変更確認を停止した");
-            while self.inner().task.is_some() {
-                thread::sleep(Duration::from_millis(100));
-                ensure!(self.patrol_allowed(t), "変更確認を停止した");
-            }
+            ensure!(
+                self.patrol_allowed(t) && !self.patrol_busy(),
+                "変更確認を停止した"
+            );
             Ok(())
         };
         checkpoint()?;
-        let info = self.live_platform()?;
-        if self.index.attributes(t, &info, checkpoint)? {
-            self.wake_indexed(t);
+        if !self.index.ready(t)? {
+            self.prepare_index(t, None, false)?;
+        }
+        let due = self.index.next_due(&t.id, grace)?;
+        if due.is_none_or(|at| at > now()) {
+            return Ok(due);
         }
         checkpoint()?;
-        if self.index.audit(t, &info, |n| {
+        let info = self.live_platform()?;
+        {
+            // A foreground refresh waits only to the next checkpoint. Never
+            // let a suspended listing prune entries added by that refresh.
+            let _guard = self.index.startup.lock().unwrap();
             checkpoint()?;
+            if self.index.attributes(t, &info, checkpoint)? {
+                self.wake_indexed(t);
+            }
+        }
+        checkpoint()?;
+        if self.index.audit(t, &info, grace, |n| {
+            checkpoint()?;
+            // Unplugging must also stop a multi-GiB audit already in flight.
+            ensure!(
+                power == self.power_revision.load(Ordering::Acquire),
+                "充電状態が変わった"
+            );
             if n > 0 {
                 thread::sleep(Duration::from_millis(2));
             }
@@ -999,7 +1148,10 @@ impl Engine {
         })? {
             self.wake_indexed(t);
         }
-        Ok(())
+        if !self.index.ready(t)? {
+            return Ok(Some(now()));
+        }
+        self.index.next_due(&t.id, grace)
     }
 }
 

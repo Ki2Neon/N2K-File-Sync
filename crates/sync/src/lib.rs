@@ -42,7 +42,7 @@ pub use gitignore::gitignore_ancestors;
 pub use history::restore_legacy_history;
 pub use lanes::{Duplex, Lane, LaneSetup};
 pub use names::component as validate_file_name;
-pub use one_way::{OneWay, SourceFile};
+pub use one_way::{OneWay, SourceFile, WindowBaseline};
 
 type Digest = [u8; 32];
 const BUFFER: usize = 256 * 1024;
@@ -269,6 +269,7 @@ pub fn sync_selected<S: Read + Write>(
         report,
         cancel,
         None,
+        None,
     )
     .map(|(summary, _)| summary)
 }
@@ -307,6 +308,7 @@ pub fn sync_documents_selected<S: Read + Write>(
         report,
         cancel,
         None,
+        None,
     )
     .map(|(summary, _)| summary)
 }
@@ -334,6 +336,7 @@ pub fn sync_delta<S: Read + Write>(
         Some(delta),
         report,
         cancel,
+        None,
         None,
     )
 }
@@ -363,6 +366,42 @@ pub fn sync_fast<S: Read + Write>(
         report,
         cancel,
         Some(lanes),
+        None,
+    )
+}
+
+/// Use only after both authenticated peers negotiated sparse one-way windows.
+/// A deadline requests another selection even without filesystem hints. The
+/// caller loads the previous successful selection for this grant and root
+/// only when either side requests a comparison. Missing evidence on either
+/// endpoint forces both to inspect every selected file.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_windowed<S: Read + Write>(
+    stream: &mut S,
+    options: &Options,
+    tree: Option<Arc<dyn DocumentTree>>,
+    selected: Option<&str>,
+    delta: &Delta,
+    report: impl Fn(Progress),
+    cancel: &AtomicBool,
+    lanes: Option<&mut dyn LaneSetup>,
+    reselect: bool,
+    load: &dyn Fn() -> Result<Option<WindowBaseline>>,
+) -> Result<(Summary, DeltaReport)> {
+    ensure!(options.one_way.is_some(), "片方向の同期範囲が未指定");
+    run(
+        stream,
+        options,
+        || match tree {
+            Some(tree) => Root::documents(options, tree),
+            None => Root::open(options),
+        },
+        selected,
+        Some(delta),
+        report,
+        cancel,
+        lanes,
+        Some(one_way::WindowRequest { reselect, load }),
     )
 }
 
@@ -376,6 +415,7 @@ fn run<S: Read + Write>(
     report: impl Fn(Progress),
     cancel: &AtomicBool,
     lanes: Option<&mut dyn LaneSetup>,
+    window_request: Option<one_way::WindowRequest<'_>>,
 ) -> Result<(Summary, DeltaReport)> {
     let mut monitor = Monitor::new(&report, cancel);
     let fast = lanes.is_some();
@@ -391,8 +431,11 @@ fn run<S: Read + Write>(
         .context("相手と同期条件を交換できなかった")?;
     let selection = local.negotiate(&remote)?;
     let mut history = History::open(options, &local, &remote)?;
-    let scan = match delta {
-        Some(request) => delta::Scope::negotiate(
+    let scan = match (delta, window_request) {
+        (Some(request), Some(window)) => {
+            window.negotiate(&mut stream, host, request, !history.exists()?, cancel)?
+        }
+        (Some(request), None) => delta::Scope::negotiate(
             &mut stream,
             host,
             request,
@@ -401,9 +444,9 @@ fn run<S: Read + Write>(
                     && !request.paths.is_empty()),
             cancel,
         )?,
-        None => delta::Scan::Full,
+        (None, _) => delta::Scan::Full,
     };
-    let mut scope = match scan {
+    let (mut scope, previous_window) = match scan {
         delta::Scan::Idle => {
             monitor.at(Phase::Finishing, "")?;
             return Ok((
@@ -414,14 +457,15 @@ fn run<S: Read + Write>(
                 DeltaReport::default(),
             ));
         }
-        delta::Scan::Full => None,
+        delta::Scan::Full => (None, None),
+        delta::Scan::Window(previous) => (None, Some(previous)),
         delta::Scan::Partial(scope) => {
             ensure!(selection.is_none(), "単一ファイルを差分の範囲にできない");
             ensure!(
                 options.one_way.is_none(),
                 "片方向の同期範囲を部分走査で判定できない"
             );
-            Some(scope)
+            (Some(scope), None)
         }
     };
     let initial = history.negotiate(&mut stream, options, &local)?;
@@ -445,7 +489,7 @@ fn run<S: Read + Write>(
             .map_or(gitignore, |policy| policy.exclude_git),
     };
     let filtered = gitignore || filter.exclude_git;
-    let full = scope.is_none();
+    let mut full = scope.is_none() && previous_window.is_none();
     let preapproved = filtered || !full || options.one_way.is_some();
     let mut window = None;
     let (approved, mut peer_approved, checks) = if preapproved {
@@ -481,14 +525,27 @@ fn run<S: Read + Write>(
             } else {
                 (&mut theirs, &mut ours)
             };
-            window = Some(policy.select(
+            let mut selection = policy.select(
                 &mut stream,
                 host,
                 source.then_some(&root),
                 from,
                 to,
                 &mut monitor,
-            )?);
+            )?;
+            if let Some((previous, request)) = previous_window.zip(delta) {
+                full = !selection.narrow(
+                    &mut stream,
+                    host,
+                    from,
+                    to,
+                    &previous,
+                    request,
+                    &history,
+                    cancel,
+                )?;
+            }
+            window = Some(selection);
         }
         (Some(ours), Some(theirs), checks)
     } else {
@@ -588,11 +645,16 @@ fn run<S: Read + Write>(
             ),
         }
     }
-    let reserved = window
+    let (reserved, budget) = window
         .as_mut()
-        .map(|w| std::mem::take(&mut w.reserved))
+        .map(|w| {
+            (
+                std::mem::take(&mut w.reserved),
+                std::mem::take(&mut w.omitted_budget),
+            )
+        })
         .unwrap_or_default();
-    let mut plan = Plan::build(resolution, pc, guest, reserved, cancel)?;
+    let mut plan = Plan::build(resolution, pc, guest, reserved, budget, cancel)?;
     if let Some(window) = &window {
         window.verify(
             if source { &mine } else { &theirs },

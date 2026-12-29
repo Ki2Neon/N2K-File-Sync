@@ -2,6 +2,10 @@
 //! Both peers rank the same sender attributes, never the receiver's clock or
 //! the size of the incremental transfer. A missing name is distinct from an
 //! age/size exclusion and from a veto by an ignore rule.
+mod sparse;
+pub use sparse::WindowBaseline;
+pub(crate) use sparse::WindowRequest;
+
 use std::{
     collections::{BTreeMap, HashSet},
     io::{BufReader, Read, Write},
@@ -45,7 +49,12 @@ pub(crate) struct Window {
     pub absent: Vec<String>,
     pub receiver_existing: Vec<String>,
     pub reserved: HashSet<String>,
+    pub omitted_budget: Budget,
     missing: BTreeMap<String, HashSet<String>>,
+    recheck_ranking: bool,
+    // Aligned with the selected prefix of files. Only hashes agreed by
+    // both endpoints may be carried through without a new body read.
+    omitted: Vec<Option<crate::Digest>>,
 }
 
 // Keep nanoseconds in signed form until *after* ranking. Conversion to a
@@ -243,13 +252,21 @@ impl OneWay {
         for path in from.keys() {
             names_seen.remove(&names::key(path));
         }
+        // A receiver may also use spare capacity to retain a missing source
+        // when deletion mirroring is off. A changed file can alter that choice
+        // even when the whole current source inventory initially fit.
+        let recheck_ranking = files.last().is_some_and(|f| !f.selected)
+            || (!self.mirror_deletes && self.max_bytes.is_some() && !missing.is_empty());
         Ok(Window {
             time,
             files,
             absent,
             receiver_existing,
             reserved: names_seen,
+            omitted_budget: Budget::default(),
             missing,
+            recheck_ranking,
+            omitted: Vec::new(),
         })
     }
 }
@@ -280,12 +297,18 @@ impl Window {
         }
         // A changed or removed *selected* file can free capacity and make
         // an older file eligible again. Check the whole ranking in that case.
-        if self.files.last().is_some_and(|f| !f.selected) {
+        if self.recheck_ranking {
+            let mut current = "";
+            let mut folder = root.base.clone();
             for row in &self.files {
                 check(cancel)?;
                 beat.tick()?;
-                let (parent, name) = root.parent(&row.path)?;
-                let md = parent.read_file(name)?.metadata()?;
+                let (parent, name) = names::split(&row.path);
+                if parent != current {
+                    folder = root.directory(parent)?;
+                    current = parent;
+                }
+                let md = folder.read_file(name)?.metadata()?;
                 ensure!(
                     md.len() == row.size && md.modified()?.into_std() == row.modified,
                     "対象の選定後にファイルが変更された {}",
@@ -304,9 +327,11 @@ impl Window {
         plan: &mut Plan<'_>,
         cancel: &AtomicBool,
     ) -> Result<()> {
-        for row in &self.files {
+        for (i, row) in self.files.iter().enumerate() {
             check(cancel)?;
-            if row.selected {
+            if let Some(&Some(hash)) = self.omitted.get(i) {
+                plan.common.insert(row.path.clone(), hash);
+            } else if row.selected {
                 ensure!(
                     matches!(source.get(&row.path), Some(Entry::File(file))
                     if file.size == row.size && (!local || file.modified == Some(row.modified))),

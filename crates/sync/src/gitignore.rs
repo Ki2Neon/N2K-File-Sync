@@ -317,7 +317,19 @@ impl Rules {
         if !self.filter.read_rules {
             return Ok(());
         }
-        if !listing.has_rules()? {
+        self.load_if_present(folder, listing.has_rules()?, parent)
+    }
+
+    pub(crate) fn load_if_present(
+        &mut self,
+        folder: &Folder,
+        present: bool,
+        parent: Option<&str>,
+    ) -> Result<()> {
+        if !self.filter.read_rules {
+            return Ok(());
+        }
+        if !present {
             // Native ancestors above the selection aren't in either manifest.
             if parent.is_none() {
                 let path = folder.native_path().context("Git の親フォルダーが不明")?;

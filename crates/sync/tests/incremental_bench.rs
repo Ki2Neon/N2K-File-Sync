@@ -1,21 +1,21 @@
-//! Windows loopback benchmark for the two sync protocols. Run with
+//! Windows and Android loopback benchmark for the two sync protocols. Run with
 //! cargo test --release -p n2k-sync --test incremental_bench -- --ignored --nocapture
 //!
 //! Each endpoint has 100,000 logical documents. Unchanged documents share a
 //! read-only backing file to keep setup independent of NTFS directory costs.
 //! Opens, hashing, TCP I/O, history commits and received files are real. This
 //! measures the sync core, excluding TLS, discovery, indexing and Android IPC.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "android"))]
 
 use anyhow::{Result, bail, ensure};
 use n2k_sync::{Delta, DocumentStage, DocumentTree, Mode, Options, sync_delta, sync_documents};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     env, fs,
     io::{self, Read, Seek, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{self, Command},
+    process::Command,
     sync::{Arc, Mutex, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
@@ -28,18 +28,20 @@ const SIZE: usize = 4_096;
 
 #[derive(Default)]
 struct Reads {
-    previous: Option<fs::File>,
+    pending: VecDeque<fs::File>,
+    listings: u64,
     opens: u64,
     bodies: u64,
     bytes: u64,
 }
 
 impl Reads {
-    // try_clone shares the file position. Each endpoint accesses one body at
-    // a time and these single-block files have no seek/reuse passes. A final
-    // metadata-only reopen in verify_existing has an offset of zero.
-    fn finish(&mut self) -> Result<()> {
-        if let Some(mut file) = self.previous.take() {
+    // A clone shares the file position. The pipeline completes the oldest
+    // hash before submitting more than eight reads. Wait beyond this bound
+    // so a still queued body is never miscounted as a metadata-only open.
+    fn drain_to(&mut self, keep: usize) -> Result<()> {
+        while self.pending.len() > keep {
+            let mut file = self.pending.pop_front().unwrap();
             let n = file.stream_position()?;
             ensure!(n == 0 || n == SIZE as u64);
             self.bodies += u64::from(n != 0);
@@ -57,6 +59,7 @@ struct Tree {
 
 impl DocumentTree for Tree {
     fn entries(&self, parent: &str) -> Result<Vec<(String, bool)>> {
+        self.reads.lock().unwrap().listings += 1;
         if parent.is_empty() {
             Ok((0..DIRS).map(|i| (format!("d{i:02}"), true)).collect())
         } else {
@@ -79,9 +82,9 @@ impl DocumentTree for Tree {
             "original"
         }))?;
         let mut reads = self.reads.lock().unwrap();
-        reads.finish()?;
+        reads.drain_to(16)?;
         reads.opens += 1;
-        reads.previous = Some(file.try_clone()?);
+        reads.pending.push_back(file.try_clone()?);
         Ok(file)
     }
 
@@ -128,13 +131,39 @@ impl Write for Wire {
     }
 }
 
-fn peak_working_set() -> Result<u64> {
-    let query = format!("(Get-Process -Id {}).PeakWorkingSet64", process::id());
+#[cfg(windows)]
+fn process_usage() -> Result<(u64, u64)> {
+    let query = format!(
+        "$p=Get-Process -Id {}; $p.PeakWorkingSet64; $p.TotalProcessorTime.Ticks",
+        std::process::id()
+    );
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &query])
         .output()?;
     ensure!(output.status.success(), "could not read peak working set");
-    Ok(std::str::from_utf8(&output.stdout)?.trim().parse()?)
+    let mut lines = std::str::from_utf8(&output.stdout)?.lines();
+    let peak = lines.next().unwrap().parse()?;
+    let cpu = lines.next().unwrap().parse::<u64>()? / 10_000;
+    Ok((peak, cpu))
+}
+
+#[cfg(target_os = "android")]
+fn process_usage() -> Result<(u64, u64)> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    let peak = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap()
+        .parse::<u64>()?
+        * 1024;
+    let output = Command::new("getconf").arg("CLK_TCK").output()?;
+    let hz = std::str::from_utf8(&output.stdout)?.trim().parse::<u64>()?;
+    let stat = fs::read_to_string("/proc/self/stat")?;
+    // utime and stime are fields 14 and 15 after the PID and (comm).
+    let mut times = stat.rsplit_once(')').unwrap().1.split_whitespace().skip(11);
+    let ticks = times.next().unwrap().parse::<u64>()? + times.next().unwrap().parse::<u64>()?;
+    Ok((peak, ticks * 1000 / hz))
 }
 
 fn trial(root: &Path, sparse: bool, count: usize, warmup: bool) -> Result<()> {
@@ -206,9 +235,16 @@ fn trial(root: &Path, sparse: bool, count: usize, warmup: bool) -> Result<()> {
         ensure!(stats.sent_files == if opts.is_host { count as u64 } else { 0 });
         ensure!(stats.received_files == if opts.is_host { 0 } else { count as u64 });
         let mut reads = tree.reads.lock().unwrap();
-        reads.finish()?;
-        Ok((wire.1, reads.opens, reads.bodies, reads.bytes))
+        reads.drain_to(0)?;
+        Ok((
+            wire.1,
+            reads.opens,
+            reads.bodies,
+            reads.bytes,
+            reads.listings,
+        ))
     };
+    let (_, cpu_before) = process_usage()?;
     let start = Instant::now();
     let (a, b) = thread::scope(|scope| {
         let other = scope.spawn(move || run(host, left));
@@ -220,15 +256,20 @@ fn trial(root: &Path, sparse: bool, count: usize, warmup: bool) -> Result<()> {
     let bodies = a.2 + b.2;
     let bytes = a.3 + b.3;
     let scanned = if sparse { count } else { DIRS * PER_DIR };
-    ensure!(bodies == 2 * (scanned + count) as u64 && bytes == bodies * SIZE as u64);
+    ensure!(
+        bodies == 2 * (scanned + count) as u64 && bytes == bodies * SIZE as u64,
+        "bodies={bodies} bytes={bytes} scanned={scanned} edits={count}"
+    );
     if !warmup {
-        let peak = peak_working_set()?;
+        let (peak, cpu) = process_usage()?;
         println!(
-            "protocol={} edits={count} opens={} body_reads={bodies} body_bytes={bytes} tcp_bytes={} ms={:.2} peak_ws_bytes={peak}",
+            "protocol={} edits={count} opens={} body_reads={bodies} body_bytes={bytes} tcp_bytes={} ms={:.2} peak_ws_bytes={peak} listings={} cpu_ms={}",
             if sparse { "delta" } else { "full" },
             a.1 + b.1,
             a.0 + b.0,
             elapsed.as_secs_f64() * 1000.0,
+            a.4 + b.4,
+            cpu.saturating_sub(cpu_before),
         );
     }
     let output = root.join("guest/received");
@@ -240,7 +281,7 @@ fn trial(root: &Path, sparse: bool, count: usize, warmup: bool) -> Result<()> {
 }
 
 #[test]
-#[ignore = "100,000 logical documents per endpoint, Windows loopback"]
+#[ignore = "100,000 logical documents per endpoint, isolated loopback"]
 fn compare_incremental() -> Result<()> {
     if let Some(seed) = env::var_os("N2K_BENCH_SEED") {
         let root = tempfile::tempdir()?;

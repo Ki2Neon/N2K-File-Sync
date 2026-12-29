@@ -17,10 +17,24 @@ enum Action {
 }
 
 impl Schedule {
-    pub(super) fn queue_manual(&mut self, key: Key, host: bool, batch: bool, now: Instant) -> bool {
-        let entry = self.full.entry(key.clone());
-        let std::collections::hash_map::Entry::Vacant(entry) = entry else {
-            return false;
+    pub(super) fn queue_manual(
+        &mut self,
+        key: Key,
+        host: bool,
+        batch: bool,
+        scan: ScanRequest,
+        now: Instant,
+    ) -> bool {
+        let entry = self.manual.entry(key.clone());
+        let entry = match entry {
+            std::collections::hash_map::Entry::Vacant(entry) => entry,
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let current = entry.get_mut();
+                if current.phase != ManualPhase::Running {
+                    current.scan = current.scan.max(scan);
+                }
+                return false;
+            }
         };
         // Hosts start listening immediately. A guest can be queued behind a
         // long transfer, so start its two-minute window at the first dial.
@@ -30,6 +44,7 @@ impl Schedule {
             ManualPhase::Queued
         };
         entry.insert(Manual {
+            scan,
             phase,
             batch,
             connecting: None,
@@ -40,7 +55,7 @@ impl Schedule {
     }
 
     fn begin_attempt(&mut self, key: &Key, now: Instant) -> bool {
-        if let Some(request) = self.full.get_mut(key)
+        if let Some(request) = self.manual.get_mut(key)
             && request.phase == ManualPhase::Queued
         {
             request.phase = ManualPhase::Waiting;
@@ -50,18 +65,18 @@ impl Schedule {
         false
     }
 
-    pub(super) fn take_full(&mut self, key: &Key) -> bool {
-        let Some(request) = self.full.get_mut(key) else {
-            return false;
+    pub(super) fn take_manual(&mut self, key: &Key) -> ScanRequest {
+        let Some(request) = self.manual.get_mut(key) else {
+            return ScanRequest::Auto;
         };
         request.connecting = None;
         request.phase = ManualPhase::Running;
-        true
+        request.scan
     }
 
     pub(super) fn finish_manual(&mut self, key: &Key) -> bool {
         if self
-            .full
+            .manual
             .get(key)
             .is_some_and(|r| r.phase != ManualPhase::Running)
         {
@@ -70,7 +85,7 @@ impl Schedule {
                 .insert(key.clone(), Instant::now() + REQUEST_LIFETIME);
             return false;
         }
-        self.full.remove(key);
+        self.manual.remove(key);
         self.requested.remove(key).is_some()
     }
 
@@ -85,14 +100,14 @@ impl Schedule {
             *deadline > now
                 || active.is_some_and(|(running, _)| running == key)
                 || self
-                    .full
+                    .manual
                     .get(key)
                     .is_some_and(|r| r.phase == ManualPhase::Queued)
         });
         if self.requested.len() == before {
             return false;
         }
-        self.full.retain(|key, request| {
+        self.manual.retain(|key, request| {
             if self.requested.contains_key(key) {
                 return true;
             }
@@ -147,7 +162,7 @@ impl Engine {
                 let nap = match engine.next_action() {
                     Some(Action::Connect(key, b, control)) => {
                         let result = engine.connect_guest(&key, &b, &control);
-                        if let Some(request) = engine.inner().schedule.full.get_mut(&key) {
+                        if let Some(request) = engine.inner().schedule.manual.get_mut(&key) {
                             request.connecting = None;
                         }
                         if let Err(e) = result
@@ -359,7 +374,7 @@ impl Engine {
                 self.publish();
             }
             let control = Control::default();
-            if let Some(request) = data.schedule.full.get_mut(&key) {
+            if let Some(request) = data.schedule.manual.get_mut(&key) {
                 request.connecting = Some(control.clone());
             }
             data.schedule.next.insert(key.clone(), now + SECOND * 5);
@@ -535,8 +550,13 @@ impl Engine {
         if let Some(usb) = &data.usb {
             usb.cancel();
         }
-        data.schedule
-            .queue_manual(key.clone(), true, false, Instant::now());
+        data.schedule.queue_manual(
+            key.clone(),
+            true,
+            false,
+            ScanRequest::Changes,
+            Instant::now(),
+        );
         data.status.errors.remove(&key);
         data.usb_host.selected = Some((key, attachment));
         data.last_usb_check = None;
@@ -641,7 +661,7 @@ impl Engine {
                 if let Err(e) = result
                     && data.schedule.requested.remove(key).is_some()
                 {
-                    data.schedule.full.remove(key);
+                    data.schedule.manual.remove(key);
                     let message = if control.check().is_err() {
                         "USB の応答がない。スマホの接続と USB の許可を確認する".into()
                     } else {
@@ -912,7 +932,7 @@ mod tests {
         let transfer = Control::default();
         {
             let mut data = engine.inner();
-            assert!(data.schedule.take_full(&one));
+            assert_eq!(data.schedule.take_manual(&one), ScanRequest::Changes);
             data.task = Some((one.clone(), transfer.clone()));
             let Inner {
                 schedule,
@@ -937,7 +957,7 @@ mod tests {
         assert!(matches!(engine.next_action(), Some(Action::Connect(k, ..)) if k == two));
         {
             let mut data = engine.inner();
-            assert!(data.schedule.take_full(&two));
+            assert_eq!(data.schedule.take_manual(&two), ScanRequest::Changes);
             data.task = Some((two, transfer.clone()));
         }
         engine.cancel_batch();
@@ -955,22 +975,41 @@ mod tests {
         schedule
             .requested
             .insert(key.clone(), start + REQUEST_LIFETIME);
-        assert!(!schedule.take_full(&key));
-        assert!(schedule.queue_manual(key.clone(), false, false, start));
+        assert_eq!(schedule.take_manual(&key), ScanRequest::Auto);
+        assert!(schedule.queue_manual(key.clone(), false, false, ScanRequest::Changes, start));
         assert!(!schedule.finish_manual(&key));
         let dial = start + REQUEST_LIFETIME * 4;
         let mut status = Status::default();
         assert!(!schedule.expire_requests(dial, None, &mut status));
         assert!(schedule.begin_attempt(&key, dial));
         assert_eq!(schedule.requested[&key], dial + REQUEST_LIFETIME);
-        assert!(!schedule.queue_manual(key.clone(), false, false, dial + SECOND));
+        assert!(!schedule.queue_manual(
+            key.clone(),
+            false,
+            false,
+            ScanRequest::Changes,
+            dial + SECOND
+        ));
         assert!(!schedule.begin_attempt(&key, dial + SECOND));
         status.waiting.insert(key.clone());
         assert!(schedule.expire_requests(dial + REQUEST_LIFETIME, None, &mut status));
         assert!(status.waiting.is_empty());
         assert!(status.errors.contains_key(&key));
-        assert!(schedule.full.is_empty());
+        assert!(schedule.manual.is_empty());
         assert!(schedule.requested.is_empty());
+    }
+
+    #[test]
+    fn pending_full_request_takes_priority_over_repeated_pulls() {
+        let mut schedule = Schedule::default();
+        let key = ("target".to_owned(), "pc".to_owned());
+        let now = Instant::now();
+        assert!(schedule.queue_manual(key.clone(), false, true, ScanRequest::Changes, now));
+        assert!(!schedule.queue_manual(key.clone(), false, false, ScanRequest::Full, now));
+        assert!(!schedule.queue_manual(key.clone(), false, true, ScanRequest::Changes, now));
+        assert_eq!(schedule.take_manual(&key), ScanRequest::Full);
+        assert!(schedule.finish_manual(&key));
+        assert_eq!(schedule.take_manual(&key), ScanRequest::Auto);
     }
 
     #[test]
@@ -984,8 +1023,13 @@ mod tests {
         {
             let mut data = engine.inner();
             data.prefs.targets[0].devices = vec![binding("one", false), binding("two", false)];
-            data.schedule
-                .queue_manual(one.clone(), false, false, Instant::now());
+            data.schedule.queue_manual(
+                one.clone(),
+                false,
+                false,
+                ScanRequest::Changes,
+                Instant::now(),
+            );
             data.task = Some((two, auto.clone()));
         }
         engine.request_all().unwrap();
@@ -994,7 +1038,7 @@ mod tests {
         assert!(auto.check().is_ok());
         let mut data = engine.inner();
         assert_eq!(data.schedule.requested.len(), 1);
-        assert!(data.schedule.take_full(&one));
+        assert_eq!(data.schedule.take_manual(&one), ScanRequest::Changes);
         assert!(data.schedule.finish_manual(&one));
     }
 

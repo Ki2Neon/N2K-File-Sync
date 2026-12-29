@@ -222,3 +222,56 @@ fn reverse_capacity_and_deletions_survive_restart_without_affecting_the_sender()
     stop(phone);
     Ok(())
 }
+
+#[test]
+fn reselecting_a_retained_file_reads_it_even_when_its_attributes_match() -> Result<()> {
+    let root = tempdir()?;
+    let pc = device(root.path(), "pc", port());
+    let phone = device(root.path(), "phone", port());
+    let h = add(&pc);
+    let g = add(&phone);
+    for d in [&pc, &phone] {
+        d.edit(|prefs| {
+            prefs.resident = false;
+            Ok(())
+        })?;
+    }
+    let from = &pc.platform.inbox;
+    let to = &phone.platform.inbox;
+    let stamp = SystemTime::now() - Duration::from_secs(120);
+    let write = |name: &str, bytes: &[u8], offset: u64| -> Result<()> {
+        let mut f = fs::File::create(from.join(name))?;
+        f.write_all(bytes)?;
+        f.set_modified(stamp + Duration::from_secs(offset))?;
+        Ok(())
+    };
+    write("anchor", b"keep", 60)?;
+    write("older", b"v001", 0)?;
+    qr(&pc, &h, &phone, Some(&g), Direction::Phone);
+    let grant = pc.settings().target(&h)?.devices[0].grant.clone();
+    let rules = SendRules {
+        max_bytes: Some(8),
+        mirror_deletes: true,
+        ..Default::default()
+    };
+    pc.set_send_rules(&h, &phone.id, &grant, rules, false)?;
+    manual(&pc, &h, &phone, &g)?;
+    phone.set_send_rules(&g, &pc.id, &grant, rules, true)?;
+    manual(&pc, &h, &phone, &g)?;
+    write("new", b"more", 30)?;
+    manual(&pc, &h, &phone, &g)?;
+    assert_eq!(fs::read(to.join("older"))?, b"v001");
+    assert!(to.join("new").exists());
+    // Same timestamp and length, with notifications disabled. The old shared
+    // digest still exists, but "older" was outside the last selected window.
+    write("older", b"v002", 0)?;
+    fs::remove_file(from.join("new"))?;
+    manual(&pc, &h, &phone, &g)?;
+    assert_eq!(fs::read(to.join("older"))?, b"v002");
+    assert!(!to.join("new").exists());
+    let totals = phone.settings().history[0].totals.clone();
+    assert_eq!((totals.received, totals.deleted, totals.skipped), (1, 1, 0));
+    stop(pc);
+    stop(phone);
+    Ok(())
+}

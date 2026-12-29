@@ -2,7 +2,7 @@ use super::*;
 use n2k_sync::IndexedFile;
 use std::fs;
 
-fn fixture(dir: &Path) -> Result<(Platform, Target)> {
+pub(super) fn fixture(dir: &Path) -> Result<(Platform, Target)> {
     let info = Platform {
         state: dir.join("state"),
         inbox: dir.join("work"),
@@ -60,9 +60,9 @@ fn details(p: &Platform, path: &str) -> Result<DeltaReport> {
 }
 
 fn done(db: &Index, t: &Target, which: usize) -> Result<Delta> {
-    let ticket = db.begin(t, &t.devices[which], false, None, false)?;
+    let ticket = db.begin(t, &t.devices[which], false, None, false, false)?;
     let delta = ticket.delta.clone();
-    db.finish(ticket, t, &DeltaReport::default(), false)?;
+    db.finish(ticket, t, &DeltaReport::default(), false, None)?;
     Ok(delta)
 }
 
@@ -79,6 +79,7 @@ fn a_window_expires_without_events_and_never_skips_an_edited_setting() -> Result
     let report = DeltaReport {
         full: true,
         source_time: Some(source_time),
+        receiver_existing: Some(vec![]),
         source_files: Some(vec![n2k_sync::SourceFile {
             path: "a".into(),
             size: 1,
@@ -128,9 +129,9 @@ fn switching_git_exclusion_or_source_reconciles_before_idle_sync() -> Result<()>
             exclude_git: target.exclude_git,
             prefer_source: true,
         };
-        let ticket = db.begin(target, &target.devices[0], true, Some(policy), false)?;
+        let ticket = db.begin(target, &target.devices[0], true, Some(policy), false, false)?;
         let full = ticket.delta.full;
-        db.finish(ticket, target, &DeltaReport::default(), false)?;
+        db.finish(ticket, target, &DeltaReport::default(), false, None)?;
         Ok(full)
     };
     let indexed = || -> Result<bool> {
@@ -197,8 +198,8 @@ fn persisted_audit_finds_identical_length_and_time_and_yields() -> Result<()> {
     fs::write(&f, b"aaaa")?;
     let index = Index::open(&p.state)?;
     index.walk(&t, &p, |_| Ok(()))?;
-    let ticket = index.begin(&t, &t.devices[0], false, None, false)?;
-    index.finish(ticket, &t, &details(&p, "kept")?, false)?;
+    let ticket = index.begin(&t, &t.devices[0], false, None, false, false)?;
+    index.finish(ticket, &t, &details(&p, "kept")?, false, None)?;
     let modified = f.metadata()?.modified()?;
     fs::write(&f, b"bbbb")?;
     File::options()
@@ -214,13 +215,13 @@ fn persisted_audit_finds_identical_length_and_time_and_yields() -> Result<()> {
     drop(index);
     let index = Index::open(&p.state)?;
     let mut bytes = 0;
-    assert!(index.audit(&t, &p, |n| {
+    assert!(index.audit(&t, &p, 0, |n| {
         bytes += n;
         Ok(())
     })?);
     assert_eq!(bytes, 4);
     assert_eq!(done(&index, &t, 0)?.paths, ["kept"]);
-    assert!(!index.audit(&t, &p, |_| panic!("already checked"))?);
+    assert!(!index.audit(&t, &p, 0, |_| panic!("already checked"))?);
     Ok(())
 }
 
@@ -238,19 +239,19 @@ fn generation_is_durable_per_binding_including_edits_during_transfer() -> Result
     assert!(done(&index, &t, 0)?.full && done(&index, &t, 1)?.full);
     let hint = (t.id.clone(), Some("a".into()));
     index.record(std::slice::from_ref(&hint))?;
-    let ticket = index.begin(&t, &t.devices[0], false, None, false)?;
+    let ticket = index.begin(&t, &t.devices[0], false, None, false, false)?;
     assert_eq!(ticket.delta.paths, ["a"]);
     index.record(&[hint])?;
-    index.finish(ticket, &t, &DeltaReport::default(), false)?;
+    index.finish(ticket, &t, &DeltaReport::default(), false, None)?;
     assert_eq!(done(&index, &t, 0)?.paths, ["a"]);
     assert!(done(&index, &t, 0)?.paths.is_empty());
     drop(index);
     let index = Index::open(&p.state)?;
     assert_eq!(done(&index, &t, 1)?.paths, ["a"]);
     fs::write(p.inbox.join("missed"), b"new")?;
-    let ticket = index.begin(&t, &t.devices[0], false, None, true)?;
+    let ticket = index.begin(&t, &t.devices[0], false, None, true, false)?;
     assert!(ticket.delta.full);
-    index.finish(ticket, &t, &details(&p, "missed")?, false)?;
+    index.finish(ticket, &t, &details(&p, "missed")?, false, None)?;
     assert_eq!(done(&index, &t, 1)?.paths, ["missed"]);
     index.record(&[(t.id.clone(), None)])?;
     assert!(done(&index, &t, 0)?.full);
@@ -263,7 +264,11 @@ fn interrupted_session_and_corrupt_cache_require_full_and_keep_state() -> Result
     let (p, t) = fixture(dir.path())?;
     let db = Index::open(&p.state)?;
     done(&db, &t, 0)?;
-    assert!(!db.begin(&t, &t.devices[0], false, None, false)?.delta.full);
+    assert!(
+        !db.begin(&t, &t.devices[0], false, None, false, false)?
+            .delta
+            .full
+    );
     drop(db);
     let db = Index::open(&p.state)?;
     assert!(done(&db, &t, 0)?.full);
@@ -322,12 +327,12 @@ fn first_patrol_detects_new_permissions_even_when_the_rule_itself_is_ignored() -
         .lock()
         .unwrap()
         .execute("UPDATE folders SET due=0", [])?;
-    assert!(db.due(&t.id)?);
+    assert!(db.next_due(&t.id, 0)?.is_some_and(|due| due <= now()));
     assert!(db.attributes(&t, &p, || Ok(()))?);
     let delta = done(&db, &t, 0)?;
     assert!(!delta.full);
     assert_eq!(delta.paths, ["sub"]);
-    assert!(!db.due(&t.id)?);
+    assert!(db.next_due(&t.id, 0)?.is_none_or(|due| due > now()));
     Ok(())
 }
 
@@ -337,16 +342,127 @@ fn receipt_without_local_notifications_survives_restart_without_rehashing() -> R
     let (p, t) = fixture(dir.path())?;
     let db = Index::open(&p.state)?;
     db.walk(&t, &p, |_| Ok(()))?;
-    let ticket = db.begin(&t, &t.devices[0], false, None, false)?;
+    let ticket = db.begin(&t, &t.devices[0], false, None, false, false)?;
     fs::create_dir(p.inbox.join("incoming"))?;
     fs::write(p.inbox.join("incoming/file"), "delivered")?;
     let mut report = details(&p, "incoming/file")?;
     report.received = vec!["incoming".into(), "incoming/file".into()];
-    db.finish(ticket, &t, &report, false)?;
+    db.finish(ticket, &t, &report, false, None)?;
     drop(db);
     let db = Index::open(&p.state)?;
     assert!(!db.walk(&t, &p, |_| Ok(()))?);
     let delta = done(&db, &t, 0)?;
     assert!(!delta.full && delta.paths.is_empty());
+    Ok(())
+}
+
+#[test]
+fn unchanged_walk_writes_no_rows_and_never_prunes_an_incomplete_listing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (p, mut t) = fixture(dir.path())?;
+    t.gitignore = true;
+    fs::create_dir(p.inbox.join("sub"))?;
+    fs::write(p.inbox.join(".gitignore"), "*.tmp\n")?;
+    fs::write(p.inbox.join("sub/a"), "a")?;
+    fs::write(p.inbox.join("sub/b"), "b")?;
+    let index = Index::open(&p.state)?;
+    index.walk(&t, &p, |_| Ok(()))?;
+    done(&index, &t, 0)?;
+    let writes = || index.db.lock().unwrap().total_changes();
+    let before = writes();
+    assert!(!index.walk(&t, &p, |_| Ok(()))?);
+    assert_eq!(writes(), before);
+    fs::remove_file(p.inbox.join("sub/b"))?;
+    assert!(
+        index
+            .walk(&t, &p, |n| {
+                ensure!(n > 0, "cancelled after enumeration");
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(done(&index, &t, 0)?.paths.is_empty());
+    assert!(index.walk(&t, &p, |_| Ok(()))?);
+    assert_eq!(done(&index, &t, 0)?.paths, ["sub/b"]);
+    Ok(())
+}
+
+#[test]
+fn quiet_patrol_sleeps_until_woken_instead_of_polling_every_half_second() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (p, t) = fixture(dir.path())?;
+    let engine = Engine::new(p, 0)?;
+    engine.index.walk(&t, &engine.platform, |_| Ok(()))?;
+    engine
+        .index
+        .warm
+        .lock()
+        .unwrap()
+        .insert(t.id.clone(), warm_key(&t)?);
+    {
+        let mut data = engine.inner();
+        data.prefs.resident = true;
+        data.prefs.targets = vec![t];
+    }
+    let queries = || engine.index.deadline_queries.load(Ordering::Relaxed);
+    let wait_query = |count| -> Result<()> {
+        let until = Instant::now() + SECOND * 5;
+        while queries() < count {
+            ensure!(Instant::now() < until, "patrol never woke");
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    };
+    engine.start_patrol();
+    wait_query(1)?;
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        queries(),
+        1,
+        "no deadline or notification during the quiet interval"
+    );
+    engine.power_changed();
+    wait_query(2)?;
+    engine.stopped.store(true, Ordering::Release);
+    engine.wake_patrol();
+    Ok(())
+}
+
+#[test]
+fn battery_defers_only_content_and_charging_resumes_it_without_rescheduling() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (p, t) = fixture(dir.path())?;
+    fs::write(p.inbox.join("file"), b"body")?;
+    let index = Index::open(&p.state)?;
+    index.walk(&t, &p, |_| Ok(()))?;
+    let ticket = index.begin(&t, &t.devices[0], false, None, false, false)?;
+    index.finish(ticket, &t, &details(&p, "file")?, false, None)?;
+    let clock = now();
+    let set_due = |due| {
+        index
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE entries SET due=?", [due])
+    };
+    set_due(clock - 60)?;
+    index
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE folders SET due=?", [clock + 30])?;
+    assert_eq!(index.next_due(&t.id, BATTERY_GRACE)?, Some(clock + 30));
+    assert_eq!(index.next_due(&t.id, 0)?, Some(clock - 60));
+    assert!(!index.audit(&t, &p, BATTERY_GRACE, |_| panic!("too early"))?);
+    for grace in [0, BATTERY_GRACE] {
+        set_due(clock - grace)?;
+        let mut read = 0;
+        assert!(!index.audit(&t, &p, grace, |n| {
+            read += n;
+            Ok(())
+        })?);
+        assert_eq!(read, 4);
+        assert!(index.next_due(&t.id, grace)?.is_some_and(|at| at > clock));
+    }
     Ok(())
 }

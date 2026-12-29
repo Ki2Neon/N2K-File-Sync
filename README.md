@@ -1,13 +1,38 @@
+[![N2K — PCとスマホを、直接同期。Windowsの転送状況とAndroidの同期一覧](docs/assets/preview.png)](https://ki2neon.github.io/N2K-File-Sync/)
+
+<div align="center">
+
+**[操作画面を見る](https://ki2neon.github.io/N2K-File-Sync/)　・　[同期デモを試す](https://ki2neon.github.io/N2K-File-Sync/#demo)　・　[使い方](#同期を始める)　・　[リリースノート](https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.4.0)**
+
+</div>
+
 # N2K 0.4.0
 
-自分の Windows PC と Android で、ファイルやフォルダーを同期する Dioxus アプリ。端末同士で直接通信する。アカウントやクラウドは不要。
+Windows と Android のファイル同期アプリ。写真や仕事の資料を自分の端末だけで共有できる。アカウントやクラウドは不要。
 
-| 端末 | 起動するファイル | 動作条件 |
-| --- | --- | --- |
-| Windows x64 | [n2k.exe](dist/n2k.exe) | [WebView2 Runtime](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/) と [Visual C++ ランタイム x64](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist) |
-| Android | [n2k-0.4.0-local.apk](dist/n2k-0.4.0-local.apk) | Android 11 以降、arm64-v8a または x86_64 |
+| ダウンロード | 動作条件 |
+| --- | --- |
+| **[Windows インストーラー](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/N2K-0.4.0-x64-Setup.exe)** ・ [単体版 EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/n2k.exe) | x64、[WebView2 Runtime](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/) と [Visual C++ ランタイム x64](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist) |
+| **[Android APK](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/N2K-0.4.0-Android.apk)** | Android 11 以降、arm64-v8a または x86_64 |
 
-[機器一覧](dist/devices.png) ・ [Android の同名フォルダー確認](dist/android-existing-folder.png) ・ [履歴の表示例](dist/history-320.png) ・ [SHA-256](dist/SHA256SUMS.txt) ・ [検証記録](docs/verification.md)
+[SHA-256 で照合](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/SHA256SUMS.txt) ・ [検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)
+
+Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開発用の local 版からは上書きできない。** 旧版の削除前に[更新時の注意](#以前の版からの更新)を確認する。
+
+## 同期するのは、今使う分だけ
+
+片方向のフォルダー同期なら「直近 7 日」「最大 2 GB」を個別にも組み合わせても使える。送信元の更新日時が新しい順に選び、次のファイルが容量に収まらない時点で止まる。
+
+[![同期範囲のデモ。直近7日、最大2 GBの設定で3件を同期。画像を選ぶとブラウザーで試せる](docs/assets/range-demo.png)](https://ki2neon.github.io/N2K-File-Sync/#demo)
+
+**[日数と容量を変えてみる →](https://ki2neon.github.io/N2K-File-Sync/#demo)**　[実際の設定画面](docs/assets/windows-limits.png) ・ [範囲外になったファイルの扱い](#片方向のフォルダーを整理する)
+
+| 自宅の PC → Android → ノート PC | LAN と USB のどちらでも暗号化 |
+| --- | --- |
+| [![自宅のPCに登録したAndroidとノートPC](docs/assets/windows-devices.png)](#android-で中継している-pc-同士を直接同期する) | [![同期履歴でLANとUSBの送受信を確認](docs/assets/windows-history.png)](#暗号化と端末登録) |
+| 2 台の PC が同時にオンラインにならなくても、スマホが変更を受け渡す。登録後は同じ LAN での直接同期を優先。 | 耐量子暗号を取り入れた TLS 1.3 でファイル名と内容を転送中に保護。中継は区間ごとに暗号化し、スマホにも通常ファイルを保存。 |
+
+[Android の同期一覧](docs/assets/android-sync.png) ・ [ダークモード](docs/assets/android-dark.png) ・ [USB の接続条件](crates/usb/README.md) ・ [暗号方式と保護の範囲](crates/secure/README.md)
 
 ## 以前の版からの更新
 
@@ -18,7 +43,7 @@
 **同期する端末をすべて 0.4.0 に更新する。** 初回の優先端末や除外設定を照合できない旧版との新規登録・同期は停止する。0.2〜0.3 の登録、保存先、端末鍵、履歴を引き継げる。既存のファイルを自動で移動することはない。
 
 - Windows は転送終了後に旧版をトレイから終了し、同じ場所の `n2k.exe` を更新する。ファイル名や場所が変わると、[Windows ファイアウォールのアプリ規則](https://learn.microsoft.com/windows/security/operating-system-security/network-security/windows-firewall/rules)が引き継がれず、改めて確認が出る場合がある。Windows 版は未署名。
-- Android は同じ署名の APK を上書きする。local 版は最適化済みの非デバッグ構成で開発用の署名鍵を使用する。アンインストールすると端末鍵や、旧版の `Android/media/io.n2k.sync/Sync` 内のデータを失う可能性がある。別の鍵で署名した APK には上書きできない。
+- Android は同じ署名の APK を上書きする。開発用署名の local 版から配布版へ切り替える場合は、各同期先のファイルを別の場所に退避し、機器を登録し直す準備をしてから旧版を削除する。アンインストールすると端末鍵や、旧版の `Android/media/io.n2k.sync/Sync` 内のデータを失う可能性がある。別の鍵で署名した APK には上書きできない。
 - 旧登録の一方向では送信した端末、双方向では待受側の PC が設定を引き継ぐ。以前どちらかで `.gitignore` を使っていた場合は、従来の除外を維持するため `.git` も除外する。移行後は別々に変更できる。
 - 旧版で同じ Android の項目に対して PC 2 台がそれぞれ設定元だった場合は、両 PC の除外設定を維持する。除外設定が異なるときは、両 PC で内容をそろえてから直接同期を再開する。
 - 0.1.x は有効な選択先、端末鍵、表示履歴を引き継ぐ。相手のどの項目と対応するか記録されていないため、項目ごとに機器を登録し直す。
@@ -179,10 +204,12 @@ rustup target add aarch64-linux-android x86_64-linux-android
 
 - Android 版だけを作るには `.\scripts\android.ps1 -Abi all -Variant local` を実行する。ファイル名のバージョンには Gradle の `versionName` を使う。
 - `-Abi arm64-v8a` または `-Abi x86_64` を指定した場合は、`n2k-0.4.0-arm64-v8a-local.apk` のように対象の CPU もファイル名に入る。
-- -Variant debug は開発用。-Variant release は未署名 APK。公開用署名は別に行う。
+- `-Variant debug` は開発用。`-Variant release` は未署名 APK。GitHub Releases の APK は両 CPU を含む release ビルドをローカルで配布用の鍵で署名したもの。
 - [Dioxus 画面・接続制御](crates/app/src) と [Android の権限・USB 連携](android/app/src/main/kotlin/io/n2k/sync/MainActivity.kt) を含む。Android のビルドスクリプトが Wry の Kotlin コードと Rust の共有ライブラリを生成してから Gradle を実行する。
 
 Android 版の常駐時に Activity を開き直せるよう、[レンダラーのビルド処理](scripts/android-renderer.ps1)は Cargo.lock で固定した Tao、Wry、Dioxus Desktop のソースを target/android-renderer へ複製し、対象のハッシュを確認してライフサイクル処理を修正する。変更箇所は既存のイベントループの再利用、再作成時の Activity の引き継ぎ、JNI ローカル参照の解放、閉じたウィンドウのソケットと待機スレッドの終了。Android ビルド時だけコピーを参照する。Cargo のキャッシュは書き換えない。
+
+Android の初期画面が読み込まれるとき、WebView が接続先を取得する処理と画面更新が重なる場合がある。接続先の参照を更新キューの外に置き、同時に参照したときの起動失敗を防ぐ。画面の再作成時には、既に破棄されたウィンドウ宛ての初期化通知を無視する。
 
 ### テストとベンチマーク
 

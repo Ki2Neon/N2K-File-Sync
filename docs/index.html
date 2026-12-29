@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>N2K — PCとスマホを、直接同期。</title>
+  <meta name="description" content="WindowsとAndroidで、写真やファイルをLAN・USBで直接同期。日数・容量で最新分を選べて、スマホを介したPC間の同期も可能。クラウドやアカウントは不要。">
+  <meta name="theme-color" content="#030716">
+  <link rel="canonical" href="https://ki2neon.github.io/N2K-File-Sync/">
+  <meta property="og:title" content="N2K — PCとスマホを、直接同期。">
+  <meta property="og:description" content="LANでもUSBでも。クラウドを使わず、自分の端末だけでファイルを同期。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://ki2neon.github.io/N2K-File-Sync/">
+  <meta property="og:image" content="https://ki2neon.github.io/N2K-File-Sync/assets/preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/png" href="assets/n2k.png">
+  <link rel="apple-touch-icon" href="assets/n2k.png">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="download-icon" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></symbol>
+  <symbol id="external" viewBox="0 0 24 24"><path d="m5 19 14-14M6 5h13v13"/></symbol>
+  <symbol id="win" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M1 1h10.2v10.2H1zm11.8 0H23v10.2H12.8zM1 12.8h10.2V23H1zm11.8 0H23V23H12.8z"/></symbol>
+  <symbol id="android" viewBox="0 0 24 24"><path stroke-width="1.2" d="m5 4 3 5m11-5-3 5"/><path fill="currentColor" stroke="none" fill-rule="evenodd" d="M0 18.5a12 11.5 0 0 1 24 0H0Zm7.3-5a1.05 1.05 0 1 0-2.1 0 1.05 1.05 0 0 0 2.1 0Zm11.5 0a1.05 1.05 0 1 0-2.1 0 1.05 1.05 0 0 0 2.1 0Z"/></symbol>
+  <symbol id="sync" viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 15-5l3 3m0-6v6h-6M21 13a9 9 0 0 1-15 5l-3-3m0 6v-6h6"/></symbol>
+  <symbol id="devices" viewBox="0 0 24 24"><path d="M11 15H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v1M9 15v4m-4 0h7"/><rect x="15" y="9" width="7" height="12" rx="1.5"/></symbol>
+  <symbol id="history" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l3 2"/></symbol>
+  <symbol id="dark" viewBox="0 0 24 24"><path d="M21 14A9.5 9.5 0 0 1 10 3 9.2 9.2 0 1 0 21 14Z"/></symbol>
+  <symbol id="screen" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="14" rx="2"/><path d="M12 18v3m-4 0h8"/></symbol>
+  <symbol id="phone" viewBox="0 0 24 24"><rect x="6" y="1.8" width="12" height="20.4" rx="2.4"/><path d="M11 19.4h2"/></symbol>
+  <symbol id="wifi" viewBox="0 0 24 24"><path d="M2 8a15.5 15.5 0 0 1 20 0M5.5 12a10 10 0 0 1 13 0M9 16a5 5 0 0 1 6 0M12 20h.01" stroke-width="2.1"/></symbol>
+  <symbol id="usb" viewBox="0 0 24 24"><path d="M7 9h10v5a4 4 0 0 1-4 4h-2a4 4 0 0 1-4-4zm1.5 0V2h7v7M12 18v4M11 5v1m2-1v1"/></symbol>
+  <symbol id="shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5Z"/><path d="m8 12 2.6 2.5L16 9"/></symbol>
+  <symbol id="folder" viewBox="0 0 24 24"><path d="M2 7V6q0-2 2-2h5l2.4 2.6H20q2 0 2 2V18q0 2-2 2H4q-2 0-2-2zM2 10h20"/></symbol>
+  <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6" stroke-width="2.5"/></symbol>
+  <symbol id="right" viewBox="0 0 24 24"><path d="M3 12h18m-7-7 7 7-7 7"/></symbol>
+</svg>
+<div class="first">
+  <header class="wrap">
+    <a class="brand" href="./" aria-label="N2K ホーム"><img src="assets/n2k.png" width="40" height="40" alt="">N2K</a>
+    <nav id="nav" aria-label="メイン">
+      <a href="#features">機能</a>
+      <a href="#demo">同期デモ</a>
+      <a href="#guide">使い方</a>
+      <a href="https://github.com/Ki2Neon/N2K-File-Sync">GitHub <svg><use href="#external"/></svg></a>
+    </nav>
+    <a class="btn header-button" href="#download"><svg><use href="#download-icon"/></svg>ダウンロード</a>
+    <button class="menu" aria-controls="nav" aria-expanded="false" aria-label="メニュー"><span></span><span></span></button>
+  </header>
+  <main class="hero wrap" id="top">
+    <div class="copy">
+      <div class="eyebrow"><i></i> N2K FILE SYNC</div>
+      <h1>PCとスマホを、<br><strong>直接同期。</strong></h1>
+      <p>WindowsとAndroidをLANやUSBでつなぐ。<br>写真も資料も、クラウドを通さずに。</p>
+      <div class="actions">
+        <a class="btn primary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/N2K-0.4.0-x64-Setup.exe"><svg><use href="#win"/></svg>Windows 版</a>
+        <a class="btn secondary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/N2K-0.4.0-Android.apk"><svg><use href="#android"/></svg>Android 版</a>
+      </div>
+      <a class="release" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.4.0">v0.4.0 <span>リリースノート</span><svg><use href="#external"/></svg></a>
+    </div>
+    <div class="showcase">
+      <div class="stage">
+        <button class="computer" data-zoom aria-label="Windowsの画面を拡大">
+          <img src="assets/windows-sync.png" fetchpriority="high" alt="Windowsで仕事の資料を受信中">
+        </button>
+        <button class="mobile" data-zoom aria-label="Androidの画面を拡大">
+          <img src="assets/android-sync.png" fetchpriority="high" alt="Androidでカメラロールなどの同期を確認">
+        </button>
+      </div>
+      <div class="switcher" role="group" aria-label="アプリの表示を切り替え">
+        <button data-screen="sync" aria-pressed="true"><svg><use href="#sync"/></svg>同期</button>
+        <button data-screen="devices" aria-pressed="false"><svg><use href="#devices"/></svg>機器</button>
+        <button data-screen="history" aria-pressed="false"><svg><use href="#history"/></svg>履歴</button>
+        <button data-screen="dark" aria-pressed="false"><svg><use href="#dark"/></svg>ダーク</button>
+      </div>
+    </div>
+  </main>
+</div>
+<section class="wrap features" id="features">
+  <div class="section-title">
+    <span class="eyebrow">FEATURES</span>
+    <h2>自分の端末だけで、つながる。</h2>
+  </div>
+  <div class="bento">
+    <article class="relay">
+      <h3>スマホが、2台のPCの橋渡しに。</h3>
+      <p>自宅でPCからスマホへ。外出先でスマホからノートPCへ。<br>2台のPCを同時に起動しなくても、変更を渡せる。</p>
+      <div class="route" aria-hidden="true">
+        <div><svg><use href="#screen"/></svg>自宅のPC</div>
+        <i></i>
+        <div><svg><use href="#phone"/></svg>Android</div>
+        <i></i>
+        <div><svg><use href="#screen"/></svg>ノートPC</div>
+      </div>
+    </article>
+    <article class="secure">
+      <div class="seal" aria-hidden="true"><svg><use href="#shield"/></svg></div>
+      <h3>耐量子暗号で通信を保護。</h3>
+      <p>LANでもUSBでも、ファイル名と中身を転送中に暗号化。スマホ中継では各区間を保護し、スマホにも通常のファイルとして保存する。</p>
+      <a href="https://github.com/Ki2Neon/N2K-File-Sync/blob/main/crates/secure/README.md">暗号化の範囲 <svg><use href="#external"/></svg></a>
+    </article>
+    <article class="paths">
+      <div class="ports" aria-hidden="true"><svg><use href="#wifi"/></svg><svg><use href="#usb"/></svg></div>
+      <h3>LANでも、USBでも。</h3>
+      <p>同じネットワークで自動同期。Wi-Fiがない場所では、対応するAndroidとPCをデータ用ケーブルで接続。</p>
+      <a href="https://github.com/Ki2Neon/N2K-File-Sync/blob/main/crates/usb/README.md">USBの接続条件 <svg><use href="#external"/></svg></a>
+    </article>
+    <article class="recent">
+      <div>
+        <h3>直近のファイルだけを同期。</h3>
+        <p>「直近7日」「最大2 GB」など、片方向のフォルダー同期で日数と容量を選べる。</p>
+        <a href="#demo">デモで試す <svg><use href="#right"/></svg></a>
+      </div>
+      <button data-zoom aria-label="同期範囲の設定画面を拡大"><img loading="lazy" src="assets/windows-limits.png" alt="直近7日と最大2 GBを指定した設定画面"></button>
+    </article>
+  </div>
+</section>
+<section id="demo">
+  <div class="wrap">
+    <div class="section-title">
+      <span class="eyebrow">INTERACTIVE DEMO</span>
+      <h2>どこまで同期する？</h2>
+      <p>日数と容量を動かして、PCに届くファイルを見てみよう。</p>
+    </div>
+    <div class="simulator">
+      <div class="controls">
+        <div class="direction"><svg><use href="#phone"/></svg> Android <svg><use href="#right"/></svg> <svg><use href="#screen"/></svg> Windows</div>
+        <div class="field">
+          <label><input type="checkbox" checked id="age-on">直近の日数</label><output for="age" id="age-value">7 日</output>
+          <input type="range" id="age" aria-label="直近の日数" min="1" max="30" value="7">
+        </div>
+        <div class="field">
+          <label><input type="checkbox" checked id="size-on">容量の上限</label><output for="size" id="size-value">2 GB</output>
+          <input type="range" id="size" aria-label="容量の上限" min="100" max="4000" step="100" value="2000">
+        </div>
+        <p>更新が新しい順に選び、次の1件が入らなくなったら終了。チェックを外すと制限を解除できる。</p>
+        <button id="reset" type="button"><svg><use href="#history"/></svg>初期値に戻す</button>
+      </div>
+      <div class="selection">
+        <h3><svg><use href="#folder"/></svg> カメラロール <span>サンプル</span></h3>
+        <ol id="files"></ol>
+        <div class="total" aria-live="polite">同期対象 <strong id="summary"></strong></div>
+      </div>
+    </div>
+    <noscript>このデモを操作するにはJavaScriptを有効にしてください。</noscript>
+    <p class="note">デモはサンプルのみを使用し、端末のファイルにはアクセスしない。容量は同期対象の合計で、保存先全体の上限とは異なる。</p>
+  </div>
+</section>
+<section id="guide" class="wrap guide">
+  <div class="instructions">
+    <span class="eyebrow">QUICK START</span>
+    <h2>QRコードで、同期を始める。</h2>
+    <ol>
+      <li><h3>PCでフォルダーを選ぶ</h3>「フォルダーを同期」で送りたい場所を選び、双方向か送信のみかを決める。</li>
+      <li><h3>スマホでQRコードを読み取る</h3>PCで「スマホと QR」からLANかUSB-AOAを選択。Androidのカメラで、続けて表示される2枚のQRコードを読み取る。</li>
+      <li><h3>保存先を決める</h3>Androidで相手と対象を確認し、保存先を選ぶと初回同期が始まる。双方向では保存先の既存ファイルもPCに送られる。</li>
+    </ol>
+    <a href="https://github.com/Ki2Neon/N2K-File-Sync#同期を始める">Androidから送る方法・PC同士の登録 <svg><use href="#external"/></svg></a>
+  </div>
+  <button data-zoom class="guide-img" aria-label="対象を追加する画面を拡大"><img loading="lazy" src="assets/windows-add.png" alt="Windows版でファイルやフォルダーの同期を追加する画面"></button>
+</section>
+<section id="download">
+  <div class="wrap">
+    <div class="section-title">
+      <img src="assets/n2k.png" alt="" width="64" height="64">
+      <h2>N2K をダウンロード</h2>
+      <p>v0.4.0　·　アカウント登録不要</p>
+    </div>
+    <div class="actions">
+      <a class="btn primary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/N2K-0.4.0-x64-Setup.exe"><svg><use href="#win"/></svg>Windows x64 <small>EXE</small></a>
+      <a class="btn secondary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/N2K-0.4.0-Android.apk"><svg><use href="#android"/></svg>Android 11+ <small>APK</small></a>
+    </div>
+    <div class="links"><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/n2k.exe">Windows 単体版</a><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.4.0/SHA256SUMS.txt">SHA-256</a><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases">すべてのリリース <svg><use href="#external"/></svg></a></div>
+    <p class="fine">Windows版は未署名。WebView2 と Visual C++ ランタイム x64 が必要。<br>Android版は arm64-v8a / x86_64 に対応。開発用署名のAPKからは上書き更新できない。<br><a href="https://github.com/Ki2Neon/N2K-File-Sync#以前の版からの更新">旧版を使っている場合の注意点</a></p>
+  </div>
+</section>
+<footer class="wrap"><a class="brand" href="#top"><img src="assets/n2k.png" alt="" width="30" height="30">N2K</a><a href="https://github.com/Ki2Neon/N2K-File-Sync">GitHub <svg><use href="#external"/></svg></a><a href="https://github.com/Ki2Neon/N2K-File-Sync/blob/main/docs/verification.md">検証記録 <svg><use href="#external"/></svg></a></footer>
+<dialog id="zoom" aria-label="操作画面の拡大表示">
+  <form method="dialog"><button aria-label="閉じる" autofocus>×</button></form>
+  <img alt="">
+</dialog>
+</body>
+</html>

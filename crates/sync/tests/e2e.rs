@@ -12,6 +12,7 @@ use std::{
 use anyhow::{Context, Result};
 use n2k_sync::{Mode, Options, Phase, Progress, Summary, sync, sync_selected};
 
+mod delta;
 mod documents;
 mod gitignore;
 

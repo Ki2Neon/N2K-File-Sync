@@ -117,14 +117,14 @@ fn detached_file(fd: i32) -> Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-impl DocumentTree for AndroidTree {
-    fn entries(&self, parent: &str) -> Result<Vec<(String, bool)>> {
+impl AndroidTree {
+    fn children<T: serde::de::DeserializeOwned>(&self, parent: &str, method: &str) -> Result<T> {
         call(&self.0, |env, tree| {
             let path = env.new_string(parent)?;
             let value = env
                 .call_method(
                     tree,
-                    "entries",
+                    method,
                     "(Ljava/lang/String;)Ljava/lang/String;",
                     &[JValue::Object(&path)],
                 )?
@@ -132,6 +132,18 @@ impl DocumentTree for AndroidTree {
             let json: String = env.get_string(&JString::from(value))?.into();
             Ok(serde_json::from_str(&json)?)
         })
+    }
+}
+
+type MetadataEntry = (String, bool, Option<(u64, i64, String)>);
+
+impl DocumentTree for AndroidTree {
+    fn entries(&self, parent: &str) -> Result<Vec<(String, bool)>> {
+        self.children(parent, "entries")
+    }
+
+    fn metadata_entries(&self, parent: &str) -> Result<Vec<MetadataEntry>> {
+        self.children(parent, "metadataEntries")
     }
 
     fn has_gitignore(&self, parent: &str) -> Result<bool> {

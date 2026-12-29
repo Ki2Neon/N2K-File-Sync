@@ -212,6 +212,8 @@ pub fn random_hex(bytes: usize) -> Result<String> {
 /// Hints used by the scheduler and UI, never a substitute for negotiation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Features {
+    #[serde(default)]
+    pub delta: bool,
     pub gitignore: bool,
     pub instant: bool,
 }
@@ -293,6 +295,7 @@ impl Target {
 
     pub fn features(&self, instant: bool) -> Features {
         Features {
+            delta: true,
             gitignore: self.gitignore,
             instant,
         }

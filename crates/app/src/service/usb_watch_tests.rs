@@ -49,6 +49,7 @@ fn pair(dir: &Path) -> (Arc<Engine>, Arc<Engine>) {
                 remote: remote.to_owned(),
                 grant: grant.clone(),
                 remote_features: Some(Features {
+                    delta: true,
                     instant: !host,
                     gitignore: false,
                 }),

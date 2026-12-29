@@ -189,7 +189,7 @@ pub(super) fn Preferences() -> Element {
                     {icon("pulse")}
                     div { class:"grow",
                         strong { "変更時にすぐ同期" }
-                        p { class:"sub", "片方でオンにすると双方の変更を検知" }
+                        p { class:"sub", "片方でオンにすると、変更を次の定期同期より先に反映" }
                     }
                     button { class:"toggle", role:"switch", aria_label:"変更時にすぐ同期", aria_checked:"{prefs.instant}", disabled:!resident,
                         onclick:move |_| { ui.change(|p| { p.instant = !p.instant; Ok(()) }); }, i {} }

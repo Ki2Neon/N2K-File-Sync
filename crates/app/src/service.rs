@@ -1,5 +1,6 @@
 //! One engine per state directory. There is no WebView or foreground-Activity
 //! lifetime dependency in the scheduler, transport or sync worker.
+mod index;
 mod pairing;
 mod protocol;
 mod scheduler;
@@ -69,8 +70,13 @@ pub struct Status {
     pub active: Option<Active>,
     pub pair: PairView,
     pub requests: HashSet<String>,
+    pub manual: HashSet<String>,
+    pub queued: HashSet<String>,
+    // Remaining and original number of target/device pairs in a pull-to-sync.
+    pub batch: Option<(usize, usize)>,
     pub issue: String,
     pub watch_issue: String,
+    patrol_errors: std::collections::BTreeMap<String, String>,
     errors: HashMap<Key, String>,
     waiting: HashSet<Key>,
 }
@@ -169,10 +175,39 @@ struct Pairing {
     inbox_filter: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManualPhase {
+    Queued,
+    Waiting,
+    Running,
+}
+
+struct Manual {
+    phase: ManualPhase,
+    batch: bool,
+    connecting: Option<Control>,
+}
+
+impl Manual {
+    fn cancel_connection(&self, active: Option<&(Key, Control)>) {
+        // A USB probe can be reused for another registered PC. The transfer
+        // itself belongs to the route selected after authentication.
+        if let Some(control) = &self.connecting
+            && active.is_none_or(|(_, task)| !task.same(control))
+        {
+            control.cancel();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Schedule {
     next: HashMap<Key, Instant>,
     requested: HashMap<Key, Instant>,
+    // Registration and relay wake-ups also use requested. Only explicit
+    // user actions require a full reconciliation.
+    full: HashMap<Key, Manual>,
+    batch_size: usize,
     // Distinct from a manual request: never overrides pause or background settings.
     dirty: HashSet<Key>,
     #[cfg(any(target_os = "android", test))]
@@ -209,6 +244,7 @@ pub struct Engine {
     port: u16,
     inner: Mutex<Inner>,
     transfer: Mutex<()>,
+    index: index::Index,
     changes: tokio::sync::watch::Sender<()>,
     workers: [OnceLock<thread::Thread>; 3],
     watch_revision: AtomicUsize,
@@ -271,6 +307,7 @@ impl Engine {
         let prefs = Settings::load(&platform)?;
         let id = n2k_secure::local_id(&platform.state)?;
         Ok(Arc::new(Self {
+            index: index::Index::open(&platform.state)?,
             platform,
             id,
             port,
@@ -312,12 +349,32 @@ impl Engine {
     pub fn snapshot(&self) -> (Settings, Status) {
         let data = self.inner();
         let mut status = data.status.clone();
+        if status.watch_issue.is_empty()
+            && let Some((_, error)) = status.patrol_errors.iter().find(|(id, _)| {
+                data.prefs.resident
+                    && data
+                        .prefs
+                        .target(id)
+                        .is_ok_and(|t| t.enabled && t.devices.iter().any(|b| b.enabled))
+            })
+        {
+            status.watch_issue.clone_from(error);
+        }
         status.requests = data
             .schedule
             .requested
             .keys()
             .map(|(id, _)| id.clone())
             .collect();
+        let mut remaining = 0;
+        for ((id, _), request) in &data.schedule.full {
+            status.manual.insert(id.clone());
+            if request.phase == ManualPhase::Queued {
+                status.queued.insert(id.clone());
+            }
+            remaining += usize::from(request.batch);
+        }
+        status.batch = (remaining != 0).then_some((remaining, data.schedule.batch_size));
         (data.prefs.clone(), status)
     }
     pub fn settings(&self) -> Settings {
@@ -358,6 +415,11 @@ impl Engine {
         }
         next.save(&self.platform.state)?;
         let previous = std::mem::replace(&mut state.prefs, next);
+        if previous.resident != state.prefs.resident {
+            for t in &state.prefs.targets {
+                self.index.invalidate(&t.id);
+            }
+        }
         self.invalidate_watches();
         if previous.resident != state.prefs.resident
             || previous.wifi_only != state.prefs.wifi_only
@@ -368,6 +430,7 @@ impl Engine {
             state.schedule.probe.clear();
             if !state.prefs.resident {
                 state.schedule.requested.clear();
+                state.schedule.full.clear();
                 state.schedule.dirty.clear();
                 if let Some((_, ctl)) = &state.task {
                     ctl.cancel();
@@ -405,6 +468,7 @@ impl Engine {
             state.status.issue = e.to_string();
         }
         state.schedule.requested.clear();
+        state.schedule.full.clear();
         state.schedule.dirty.clear();
         self.invalidate_watches();
         if let Some((_, ctl)) = &state.task {
@@ -577,21 +641,81 @@ impl Engine {
     }
 
     pub fn request(&self, id: &str) -> Result<()> {
+        self.request_targets(Some(id))
+    }
+
+    pub fn request_all(&self) -> Result<()> {
+        self.request_targets(None)
+    }
+
+    fn request_targets(&self, id: Option<&str>) -> Result<()> {
         let mut data = self.inner();
-        let target = data.prefs.target(id)?.clone();
-        ensure!(
-            target.enabled && target.devices.iter().any(|d| d.enabled),
-            "同期が一時停止中"
-        );
-        for b in target.devices.into_iter().filter(|b| b.enabled) {
-            let key = (id.to_owned(), b.peer);
-            data.schedule.next.remove(&key);
-            data.schedule
-                .requested
-                .insert(key, Instant::now() + REQUEST_LIFETIME);
+        let Inner {
+            prefs, schedule, ..
+        } = &mut *data;
+        let batch = id.is_none();
+        if let Some(id) = id {
+            prefs.target(id)?;
+        } else if schedule.full.values().any(|r| r.batch) {
+            // Do not re-enqueue the first half of a batch on another pull.
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut eligible = false;
+        let mut added = 0;
+        for t in prefs
+            .targets
+            .iter()
+            .filter(|t| t.enabled && id.is_none_or(|i| i == t.id))
+        {
+            for b in t.devices.iter().filter(|b| b.enabled) {
+                eligible = true;
+                let key = (t.id.clone(), b.peer.clone());
+                if schedule.queue_manual(key, b.host, batch, now) {
+                    added += 1;
+                }
+            }
+        }
+        ensure!(eligible, "同期できる機器がないか、一時停止中");
+        if batch {
+            schedule.batch_size = added;
         }
         self.publish();
         Ok(())
+    }
+
+    pub fn cancel_batch(&self) {
+        let mut data = self.inner();
+        let until = Instant::now() + Duration::from_secs(data.prefs.interval);
+        let Inner {
+            schedule,
+            status,
+            task,
+            ..
+        } = &mut *data;
+        schedule.full.retain(|key, request| {
+            if !request.batch {
+                return true;
+            }
+            request.cancel_connection(task.as_ref());
+            if request.phase == ManualPhase::Waiting {
+                status.waiting.remove(key);
+                status.errors.remove(key);
+                schedule.failures.remove(key);
+            }
+            if request.phase == ManualPhase::Running
+                && let Some((active, control)) = task.as_ref()
+                && active == key
+            {
+                control.cancel();
+            }
+            schedule.requested.remove(key);
+            if !schedule.dirty.contains(key) {
+                schedule.next.insert(key.clone(), until);
+            }
+            false
+        });
+        self.publish();
     }
 
     pub fn cancel_sync(&self, id: &str) {
@@ -642,6 +766,14 @@ impl Engine {
             usb.cancel();
         }
         state.schedule.requested.retain(|k, _| !matches(k));
+        let Inner { schedule, task, .. } = &mut *state;
+        schedule.full.retain(|key, request| {
+            if matches(key) {
+                request.cancel_connection(task.as_ref());
+                return false;
+            }
+            true
+        });
         state.schedule.dirty.retain(|k| !matches(k));
         state.schedule.failures.retain(|k, _| !matches(k));
         state.status.waiting.retain(|k| !matches(k));
@@ -651,6 +783,7 @@ impl Engine {
     }
 
     pub fn toggle(&self, id: &str, peer: Option<&str>, enabled: bool) -> Result<()> {
+        self.index.invalidate(id);
         self.edit(|settings| {
             let target = settings.target_mut(id)?;
             if let Some(peer) = peer {
@@ -689,6 +822,8 @@ impl Engine {
         })?;
         self.stop_matching(id, peer);
 
+        let remaining = self.inner().prefs.target(id).ok().cloned();
+        self.index.retire(id, remaining.as_ref())?;
         #[cfg(target_os = "android")]
         self.retain_folders()?;
         Ok(())

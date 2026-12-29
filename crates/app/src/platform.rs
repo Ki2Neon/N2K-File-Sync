@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use std::{
+    collections::BTreeSet,
+    path::{Component, Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -10,6 +13,85 @@ pub enum WatchScope {
     Tree,
     File(String),
     Rules,
+}
+
+// Paths are hints relative to an approved root. A rules-only watch may
+// point at a repository ancestor whose paths are outside that root.
+impl WatchScope {
+    fn hint(&self, path: &Path) -> Option<String> {
+        match self {
+            Self::Rules => return None,
+            Self::File(name) if name.eq_ignore_ascii_case(".gitignore") => return None,
+            _ => {}
+        }
+        let mut relative = String::new();
+        for part in path.components() {
+            let Component::Normal(name) = part else {
+                return None;
+            };
+            let name = name.to_str()?;
+            if name.contains('\\') {
+                return None;
+            }
+            if !relative.is_empty() {
+                relative.push('/');
+            }
+            relative.push_str(name);
+            if relative.len() > 4096 {
+                return None;
+            }
+        }
+        (!relative.is_empty()).then_some(relative)
+    }
+}
+
+// Coalesce repeated writes without retaining an unbounded OS event queue.
+// Once detail is lost, later paths cannot narrow the required full scan.
+#[derive(Default)]
+struct PendingPaths {
+    full: bool,
+    bytes: usize,
+    paths: BTreeSet<String>,
+}
+
+impl PendingPaths {
+    fn record(&mut self, path: Option<String>) {
+        if self.full {
+            return;
+        }
+        if let Some(path) = path {
+            let size = path.len();
+            if self.paths.insert(path) {
+                self.bytes += size;
+            }
+            if self.bytes <= 1024 * 1024 && self.paths.len() <= 4096 {
+                return;
+            }
+        }
+        self.paths.clear();
+        self.full = true;
+    }
+
+    fn emit(self, id: &str, out: &mut Vec<(String, Option<String>)>) {
+        if self.full {
+            out.push((id.to_owned(), None));
+        } else {
+            out.extend(self.paths.into_iter().map(|p| (id.to_owned(), Some(p))));
+        }
+    }
+}
+
+#[cfg(test)]
+impl FolderMonitor {
+    fn changed(&mut self) -> Result<Vec<String>> {
+        let mut seen = BTreeSet::new();
+        Ok(self
+            .changes()?
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| seen.insert(id.clone()))
+            .collect())
+    }
 }
 
 #[cfg(target_os = "android")]

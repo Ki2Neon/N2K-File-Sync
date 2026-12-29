@@ -3,10 +3,12 @@
 
 #![forbid(unsafe_code)]
 
+mod delta;
 mod disk;
 mod documents;
 mod gitignore;
 mod history;
+pub mod inventory;
 mod manifest;
 mod names;
 mod plan;
@@ -26,6 +28,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use crate::{disk::Root, history::History, plan::Plan, wire::Hello};
+pub use delta::{Delta, DeltaReport, IndexedFile};
 pub use documents::{DocumentStage, DocumentTree};
 pub use gitignore::gitignore_ancestors;
 pub use names::component as validate_file_name;
@@ -197,9 +200,11 @@ pub fn sync_selected<S: Read + Write>(
         options,
         || Root::open(options),
         selected,
+        None,
         report,
         cancel,
     )
+    .map(|(summary, _)| summary)
 }
 
 /// Like [`sync`], operating directly on the granted document tree. The caller
@@ -232,6 +237,34 @@ pub fn sync_documents_selected<S: Read + Write>(
         options,
         || Root::documents(options, tree),
         selected,
+        None,
+        report,
+        cancel,
+    )
+    .map(|(summary, _)| summary)
+}
+
+/// Run after the application has negotiated delta support on this authenticated
+/// session. Either endpoint can require a full scan. A hint is always relative
+/// to the registered root, and never establishes a new scope or permission.
+pub fn sync_delta<S: Read + Write>(
+    stream: &mut S,
+    options: &Options,
+    tree: Option<Arc<dyn DocumentTree>>,
+    selected: Option<&str>,
+    delta: &Delta,
+    report: impl Fn(Progress),
+    cancel: &AtomicBool,
+) -> Result<(Summary, DeltaReport)> {
+    run(
+        stream,
+        options,
+        || match tree {
+            Some(tree) => Root::documents(options, tree),
+            None => Root::open(options),
+        },
+        selected,
+        Some(delta),
         report,
         cancel,
     )
@@ -242,9 +275,10 @@ fn run<S: Read + Write>(
     options: &Options,
     open: impl FnOnce() -> Result<Root>,
     selected: Option<&str>,
+    delta: Option<&Delta>,
     report: impl Fn(Progress),
     cancel: &AtomicBool,
-) -> Result<Summary> {
+) -> Result<(Summary, DeltaReport)> {
     let mut monitor = Monitor::new(&report, cancel);
     monitor.at(Phase::Scanning, "")?;
     let mut root = open()?;
@@ -257,17 +291,54 @@ fn run<S: Read + Write>(
     let remote = wire::exchange(&mut stream, host, |w| local.write(w), Hello::read)
         .context("相手と同期条件を交換できなかった")?;
     let selection = local.negotiate(&remote)?;
-    let history = History::open(options, &local, &remote)?;
+    let mut history = History::open(options, &local, &remote)?;
     let filtered = local.gitignore || remote.gitignore;
-    let (approved, peer_approved, checks) = if filtered {
-        let Some((ours, theirs, checks)) =
-            gitignore::select(&mut stream, host, &root, selection, &mut monitor)?
+    let scan = match delta {
+        Some(request) => delta::Scope::negotiate(
+            &mut stream,
+            host,
+            request,
+            !history.exists()? || (selection.is_some() && !request.paths.is_empty()),
+            cancel,
+        )?,
+        None => delta::Scan::Full,
+    };
+    let mut scope = match scan {
+        delta::Scan::Idle => {
+            monitor.at(Phase::Finishing, "")?;
+            return Ok((Summary::default(), DeltaReport::default()));
+        }
+        delta::Scan::Full => None,
+        delta::Scan::Partial(scope) => {
+            ensure!(selection.is_none(), "単一ファイルを差分の範囲にできない");
+            Some(scope)
+        }
+    };
+    history.load()?;
+    let full = scope.is_none();
+    let preapproved = filtered || !full;
+    let (approved, peer_approved, checks) = if preapproved {
+        let Some((ours, theirs, checks)) = gitignore::select(
+            &mut stream,
+            host,
+            &root,
+            selection,
+            filtered,
+            scope.as_mut(),
+            &mut monitor,
+        )?
         else {
             monitor.at(Phase::Finishing, "")?;
-            return Ok(Summary {
-                excluded: true,
-                ..Summary::default()
-            });
+            return Ok((
+                Summary {
+                    excluded: true,
+                    ..Summary::default()
+                },
+                DeltaReport {
+                    full,
+                    ..DeltaReport::default()
+                },
+            ));
         };
         (Some(ours), Some(theirs), checks)
     } else {
@@ -285,7 +356,7 @@ fn run<S: Read + Write>(
     let theirs = wire::exchange(
         &mut stream,
         host,
-        |w| wire::write_manifest(w, &mine, filtered, cancel),
+        |w| wire::write_manifest(w, &mine, preapproved, cancel),
         |r| wire::read_manifest(r, selection, peer_approved, cancel),
     )
     .context("ファイル一覧を交換できなかった")?;
@@ -311,12 +382,28 @@ fn run<S: Read + Write>(
         }
     }
     let plan = Plan::build(options.mode, pc, guest, cancel)?;
+    let changed = history.merge(&plan, scope, cancel)?;
     wire::agree(&mut stream, host, &plan.fingerprint())?;
-    let result = transfer::execute(&mut stream, host, &root, &plan, &mut monitor)?;
+    let mut published = Vec::new();
+    let result = transfer::execute(
+        &mut stream,
+        host,
+        &root,
+        &plan,
+        &mut monitor,
+        delta.map(|_| &mut published),
+    )?;
     monitor.at(Phase::Finishing, "")?;
-    let staged = history.stage(&plan, cancel)?;
+    let staged = changed.then(|| history.stage(cancel)).transpose()?;
     wire::agree(&mut stream, host, b"ready")?;
-    history.commit(staged)?;
+    if let Some(staged) = staged {
+        history.commit(staged)?;
+    }
     wire::agree(&mut stream, host, b"saved")?;
-    Ok(result)
+    let details = if delta.is_some() {
+        DeltaReport::new(full, host, &plan, &mine, &theirs, published)
+    } else {
+        DeltaReport::default()
+    };
+    Ok((result, details))
 }

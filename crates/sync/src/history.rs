@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use tempfile::NamedTempFile;
 
-use crate::{Digest, Options, check, manifest::MAX_ENTRIES, plan::Plan, wire::Hello};
+use crate::{Digest, Options, check, delta::Scope, manifest::MAX_ENTRIES, plan::Plan, wire::Hello};
 
 const MAGIC: &[u8; 8] = b"N2KBASE1";
 const RECORD: usize = 64;
@@ -46,11 +46,10 @@ impl History {
             .update(&remote.id)
             .update(opts.peer_id.as_bytes());
         let path = dir.join(format!("{}.bin", key.finalize().to_hex()));
-        let files = load(&path).context("同期履歴を読み込めない")?;
         Ok(Self {
             _lock: lock,
             path,
-            files,
+            files: HashMap::new(),
         })
     }
 
@@ -60,12 +59,54 @@ impl History {
             .copied()
     }
 
-    pub fn stage(&self, plan: &Plan<'_>, cancel: &AtomicBool) -> Result<NamedTempFile> {
-        let mut bytes = Vec::with_capacity(MAGIC.len() + plan.common.len() * RECORD + 32);
-        bytes.extend_from_slice(MAGIC);
+    pub fn exists(&self) -> Result<bool> {
+        self.path.try_exists().context("同期履歴を確認できない")
+    }
+
+    pub fn load(&mut self) -> Result<()> {
+        self.files = load(&self.path).context("同期履歴を読み込めない")?;
+        Ok(())
+    }
+
+    pub fn merge(
+        &mut self,
+        plan: &Plan<'_>,
+        mut scope: Option<Scope>,
+        cancel: &AtomicBool,
+    ) -> Result<bool> {
+        // Keep the original N2KBASE1 format. A sparse manifest says nothing
+        // about siblings outside its scope, including their last common hash.
+        let mut changed = scope.is_none();
+        if changed {
+            self.files.clear();
+        }
         for (path, hash) in &plan.common {
             check(cancel)?;
-            bytes.extend_from_slice(blake3::hash(path.as_bytes()).as_bytes());
+            let key = *blake3::hash(path.as_bytes()).as_bytes();
+            if let Some(scope) = &mut scope {
+                scope.checked.remove(&key);
+            }
+            changed |= self.files.insert(key, *hash) != Some(*hash);
+        }
+        if let Some(scope) = scope {
+            for key in scope.checked {
+                check(cancel)?;
+                changed |= self.files.remove(&key).is_some();
+            }
+        }
+        ensure!(
+            self.files.len() <= MAX_ENTRIES,
+            "同期履歴の件数上限を超えた。全件を照合する"
+        );
+        Ok(changed)
+    }
+
+    pub fn stage(&self, cancel: &AtomicBool) -> Result<NamedTempFile> {
+        let mut bytes = Vec::with_capacity(MAGIC.len() + self.files.len() * RECORD + 32);
+        bytes.extend_from_slice(MAGIC);
+        for (path, hash) in &self.files {
+            check(cancel)?;
+            bytes.extend_from_slice(path);
             bytes.extend_from_slice(hash);
         }
         let sum = blake3::hash(&bytes);

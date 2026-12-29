@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -16,15 +16,24 @@ use notify::{
     event::{CreateKind, ModifyKind, RemoveKind, RenameMode},
 };
 
-use super::WatchScope;
+use super::{PendingPaths, WatchScope};
 type Location = (String, PathBuf, Option<String>, WatchScope);
 
 struct Target {
     id: String,
     folder: PathBuf,
     scope: WatchScope,
-    pending: AtomicBool,
+    pending: Mutex<PendingPaths>,
     lost: AtomicBool,
+}
+
+impl Target {
+    fn record(&self, path: Option<&Path>) {
+        let relative = path
+            .and_then(|p| p.strip_prefix(&self.folder).ok())
+            .and_then(|p| self.scope.hint(p));
+        self.pending.lock().unwrap().record(relative);
+    }
 }
 
 // Windows reports the spelling stored on disk, which can differ from that
@@ -91,11 +100,11 @@ impl Directory {
             return;
         };
         if event.need_rescan() || event.paths.is_empty() {
-            // The native buffer overflowed. Keep one bit per affected item,
-            // regardless of how many events the backend lost.
+            // The native buffer overflowed. Reconcile the entire item.
             for t in self.targets.iter().chain(&self.children) {
-                t.pending.store(true, Ordering::Release);
+                t.record(None);
             }
+            repair.store(true, Ordering::Release);
             return;
         }
         let structural = matches!(
@@ -112,6 +121,17 @@ impl Directory {
                 | EventKind::Modify(ModifyKind::Name(RenameMode::From))
         );
         for path in &event.paths {
+            // Windows reports a directory's last-write time when a child
+            // changes (including an internal staging file). Recursive watches
+            // already deliver the child name. Keep all structural events,
+            // including both ends of a directory rename.
+            if matches!(event.kind, EventKind::Modify(_))
+                && !structural
+                && !self.targets.is_empty()
+                && path.symlink_metadata().is_ok_and(|m| m.is_dir())
+            {
+                continue;
+            }
             for t in &self.targets {
                 if path == &t.folder && structural {
                     t.lost.store(true, Ordering::Release);
@@ -129,7 +149,7 @@ impl Directory {
                         }
                     }
                 {
-                    t.pending.store(true, Ordering::Release);
+                    t.record(Some(path));
                 }
             }
             if structural {
@@ -185,7 +205,7 @@ impl FolderMonitor {
                         id: id.clone(),
                         folder: folder.clone(),
                         scope: scope.clone(),
-                        pending: AtomicBool::new(false),
+                        pending: Mutex::default(),
                         lost: AtomicBool::new(false),
                     })
                 });
@@ -244,7 +264,7 @@ impl FolderMonitor {
             } else {
                 for t in &dir.targets {
                     if t.lost.swap(false, Ordering::AcqRel) {
-                        t.pending.store(true, Ordering::Release);
+                        t.record(None);
                     }
                 }
             }
@@ -258,19 +278,19 @@ impl FolderMonitor {
         Ok(())
     }
 
-    pub fn changed(&mut self) -> Result<Vec<String>> {
+    pub fn changes(&mut self) -> Result<Vec<(String, Option<String>)>> {
         // The caller retries configure on error. Healthy watches remain
         // active and their events stay queued until the next poll.
         ensure!(
             !self.repair.swap(false, Ordering::AcqRel),
             "監視中のフォルダーに再接続中"
         );
-        Ok(self
-            .targets
-            .iter()
-            .filter(|t| t.pending.swap(false, Ordering::AcqRel))
-            .map(|t| t.id.clone())
-            .collect())
+        let mut changes = Vec::new();
+        for t in &self.targets {
+            let pending = std::mem::take(&mut *t.pending.lock().unwrap());
+            pending.emit(&t.id, &mut changes);
+        }
+        Ok(changes)
     }
 }
 
@@ -483,6 +503,44 @@ mod tests {
     }
 
     #[test]
+    fn rename_and_ancestor_rule_hints_survive_reconfiguration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let items = [
+            watch("folder", root, None),
+            watch("ancestor", root, Some(".gitignore")),
+        ];
+        let mut monitor = FolderMonitor::new().unwrap();
+        monitor.configure(&items).unwrap();
+        let dir = Directory {
+            targets: monitor.targets.clone(),
+            ..Directory::default()
+        };
+        let rename = Ok(
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                .add_path(root.join("old/原稿.md"))
+                .add_path(root.join("new/原稿.md")),
+        );
+        dir.record(&rename, &monitor.repair);
+        dir.record(&rename, &monitor.repair);
+        dir.record(
+            &Ok(Event::new(EventKind::Any).add_path(root.join(".gitignore"))),
+            &monitor.repair,
+        );
+        monitor.configure(&items).unwrap();
+        assert_eq!(
+            monitor.changes().unwrap(),
+            [
+                ("folder".into(), Some(".gitignore".into())),
+                ("folder".into(), Some("new/原稿.md".into())),
+                ("folder".into(), Some("old/原稿.md".into())),
+                ("ancestor".into(), None),
+            ]
+        );
+        assert!(monitor.changes().unwrap().is_empty());
+    }
+
+    #[test]
     fn overflow_and_large_bursts_are_bounded_across_reconfiguration() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -500,12 +558,27 @@ mod tests {
         for _ in 0..10_000 {
             dir.record(&change, &monitor.repair);
         }
-        assert_eq!(monitor.changed().unwrap(), ["folder"]);
+        assert_eq!(
+            monitor.changes().unwrap(),
+            [("folder".into(), Some("other".into()))]
+        );
         assert!(monitor.changed().unwrap().is_empty());
+        for i in 0..5000 {
+            dir.record(
+                &Ok(Event::new(EventKind::Any).add_path(root.join(i.to_string()))),
+                &monitor.repair,
+            );
+        }
+        dir.record(&change, &monitor.repair);
+        assert_eq!(monitor.changes().unwrap(), [("folder".into(), None)]);
         let overflow = Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan));
         dir.record(&overflow, &monitor.repair);
+        assert!(monitor.changes().is_err());
         monitor.configure(&items).unwrap();
-        assert_eq!(monitor.changed().unwrap(), ["folder", "file"]);
+        assert_eq!(
+            monitor.changes().unwrap(),
+            [("folder".into(), None), ("file".into(), None)]
+        );
         dir.record(&overflow, &monitor.repair);
         monitor
             .configure(&[watch("file", root, Some("different"))])

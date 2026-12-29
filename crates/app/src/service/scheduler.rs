@@ -12,11 +12,101 @@ impl std::fmt::Display for Disconnected {
 impl std::error::Error for Disconnected {}
 
 enum Action {
-    Connect(Key, Binding),
+    Connect(Key, Binding, Control),
     Probe(Key, Binding),
 }
 
 impl Schedule {
+    pub(super) fn queue_manual(&mut self, key: Key, host: bool, batch: bool, now: Instant) -> bool {
+        let entry = self.full.entry(key.clone());
+        let std::collections::hash_map::Entry::Vacant(entry) = entry else {
+            return false;
+        };
+        // Hosts start listening immediately. A guest can be queued behind a
+        // long transfer, so start its two-minute window at the first dial.
+        let phase = if host {
+            ManualPhase::Waiting
+        } else {
+            ManualPhase::Queued
+        };
+        entry.insert(Manual {
+            phase,
+            batch,
+            connecting: None,
+        });
+        self.next.remove(&key);
+        self.requested.insert(key, now + REQUEST_LIFETIME);
+        true
+    }
+
+    fn begin_attempt(&mut self, key: &Key, now: Instant) -> bool {
+        if let Some(request) = self.full.get_mut(key)
+            && request.phase == ManualPhase::Queued
+        {
+            request.phase = ManualPhase::Waiting;
+            self.requested.insert(key.clone(), now + REQUEST_LIFETIME);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn take_full(&mut self, key: &Key) -> bool {
+        let Some(request) = self.full.get_mut(key) else {
+            return false;
+        };
+        request.connecting = None;
+        request.phase = ManualPhase::Running;
+        true
+    }
+
+    pub(super) fn finish_manual(&mut self, key: &Key) -> bool {
+        if self
+            .full
+            .get(key)
+            .is_some_and(|r| r.phase != ManualPhase::Running)
+        {
+            // A pull during an automatic transfer still needs its own scan.
+            self.requested
+                .insert(key.clone(), Instant::now() + REQUEST_LIFETIME);
+            return false;
+        }
+        self.full.remove(key);
+        self.requested.remove(key).is_some()
+    }
+
+    fn expire_requests(
+        &mut self,
+        now: Instant,
+        active: Option<&(Key, Control)>,
+        status: &mut Status,
+    ) -> bool {
+        let before = self.requested.len();
+        self.requested.retain(|key, deadline| {
+            *deadline > now
+                || active.is_some_and(|(running, _)| running == key)
+                || self
+                    .full
+                    .get(key)
+                    .is_some_and(|r| r.phase == ManualPhase::Queued)
+        });
+        if self.requested.len() == before {
+            return false;
+        }
+        self.full.retain(|key, request| {
+            if self.requested.contains_key(key) {
+                return true;
+            }
+            request.cancel_connection(active);
+            status.waiting.remove(key);
+            status
+                .errors
+                .entry(key.clone())
+                .or_insert_with(|| "接続待ちがタイムアウトした".into());
+            false
+        });
+        true
+    }
+
     /// Preserve the age of a queued request across successive edits.
     /// Missing deadlines are reserved for new and explicit requests.
     pub(super) fn wake(&mut self, key: &Key, now: Instant) {
@@ -55,9 +145,14 @@ impl Engine {
                 engine.workers[1].get_or_init(thread::current);
                 engine.usb_check();
                 let nap = match engine.next_action() {
-                    Some(Action::Connect(key, b)) => {
-                        let result = engine.sync_guest(&key, &b);
-                        if let Err(e) = result {
+                    Some(Action::Connect(key, b, control)) => {
+                        let result = engine.connect_guest(&key, &b, &control);
+                        if let Some(request) = engine.inner().schedule.full.get_mut(&key) {
+                            request.connecting = None;
+                        }
+                        if let Err(e) = result
+                            && control.check().is_ok()
+                        {
                             engine.connection_error(key, e);
                         }
                         Duration::from_millis(100)
@@ -103,9 +198,13 @@ impl Engine {
     ) -> Duration {
         let mut data = self.inner();
         let now = Instant::now();
-        let n = data.schedule.requested.len();
-        data.schedule.requested.retain(|_, t| *t > now);
-        if n != data.schedule.requested.len() {
+        let Inner {
+            schedule,
+            status,
+            task,
+            ..
+        } = &mut *data;
+        if schedule.expire_requests(now, task.as_ref(), status) {
             self.publish();
         }
         let offer = data
@@ -251,11 +350,18 @@ impl Engine {
             .min_by_key(|(auto, time, _, _)| (*auto, *time))
         {
             let b = device.clone();
+            if data.schedule.begin_attempt(&key, now) {
+                self.publish();
+            }
+            let control = Control::default();
+            if let Some(request) = data.schedule.full.get_mut(&key) {
+                request.connecting = Some(control.clone());
+            }
             data.schedule.next.insert(key.clone(), now + SECOND * 5);
             data.schedule
                 .probe
                 .insert((b.peer.clone(), b.port), now + SECOND * 5);
-            return Some(Action::Connect(key, b));
+            return Some(Action::Connect(key, b, control));
         }
         if let Some((key, b)) = probe {
             data.schedule
@@ -338,16 +444,21 @@ impl Engine {
         Err(failure)
     }
 
+    #[cfg(all(test, not(target_os = "android")))]
     pub(super) fn sync_guest(&self, key: &Key, b: &Binding) -> Result<()> {
-        let control = Control::default();
+        self.connect_guest(key, b, &Control::default())
+    }
+
+    fn connect_guest(&self, key: &Key, b: &Binding, control: &Control) -> Result<()> {
+        control.check()?;
         let platform = self.live_platform()?;
         match b.link {
             Link::Lan => {
                 ensure!(platform.lan, "ローカルネットワークを許可する");
                 let endpoints: Vec<_> = lan::parse(&b.address, b.port).into_iter().collect();
                 let wifi = self.inner().prefs.wifi_only;
-                let (session, addr) = self.dial(&endpoints, b.port, &b.peer, wifi, &control)?;
-                self.resume(session, Some(addr), key, &control)
+                let (session, addr) = self.dial(&endpoints, b.port, &b.peer, wifi, control)?;
+                self.resume(session, Some(addr), key, control)
             }
             Link::Usb => {
                 #[cfg(target_os = "android")]
@@ -359,7 +470,7 @@ impl Engine {
                         data.usb = Some(control.clone());
                     }
                     let result = platform::open_usb(control.stop.clone())
-                        .and_then(|s| self.outgoing_usb(s, key, &control));
+                        .and_then(|s| self.outgoing_usb(s, key, control));
                     self.inner().usb = None;
                     result
                 }
@@ -416,8 +527,7 @@ impl Engine {
             usb.cancel();
         }
         data.schedule
-            .requested
-            .insert(key.clone(), Instant::now() + REQUEST_LIFETIME);
+            .queue_manual(key.clone(), true, false, Instant::now());
         data.status.errors.remove(&key);
         data.usb_host.selected = Some((key, attachment));
         data.last_usb_check = None;
@@ -522,6 +632,7 @@ impl Engine {
                 if let Err(e) = result
                     && data.schedule.requested.remove(key).is_some()
                 {
+                    data.schedule.full.remove(key);
                     let message = if control.check().is_err() {
                         "USB の応答がない。スマホの接続と USB の許可を確認する".into()
                     } else {
@@ -754,6 +865,144 @@ mod tests {
     }
 
     #[test]
+    fn pull_filters_paused_links_and_queues_each_enabled_pair_once() {
+        let home = tempdir().unwrap();
+        let engine = test_engine(home.path());
+        let first = engine.add(Profile::new(&engine.platform)).unwrap();
+        let mut folder = Profile::new(&engine.platform);
+        folder.root = home.path().join("Second");
+        std::fs::create_dir(&folder.root).unwrap();
+        let second = engine.add(folder).unwrap();
+        assert!(engine.request_all().is_err());
+        {
+            let mut data = engine.inner();
+            data.prefs.resident = false;
+            let t = data.prefs.target_mut(&first).unwrap();
+            t.devices = vec![
+                binding("one", false),
+                binding("off", false),
+                binding("two", false),
+            ];
+            t.devices[1].enabled = false;
+            let t = data.prefs.target_mut(&second).unwrap();
+            t.devices = vec![binding("one", false)];
+            t.enabled = false;
+        }
+        assert!(engine.request(&second).is_err());
+        engine.request_all().unwrap();
+        let one = (first.clone(), "one".into());
+        let two = (first.clone(), "two".into());
+        assert_eq!(engine.snapshot().1.batch, Some((2, 2)));
+        assert!(matches!(engine.next_action(), Some(Action::Connect(k, ..)) if k == one));
+        let transfer = Control::default();
+        {
+            let mut data = engine.inner();
+            assert!(data.schedule.take_full(&one));
+            data.task = Some((one.clone(), transfer.clone()));
+            let Inner {
+                schedule,
+                status,
+                task,
+                ..
+            } = &mut *data;
+            assert!(!schedule.expire_requests(
+                Instant::now() + REQUEST_LIFETIME * 3,
+                task.as_ref(),
+                status
+            ));
+        }
+        assert!(engine.next_action().is_none());
+        {
+            let mut data = engine.inner();
+            data.task = None;
+            assert!(data.schedule.finish_manual(&one));
+        }
+        engine.request_all().unwrap();
+        assert_eq!(engine.snapshot().1.batch, Some((1, 2)));
+        assert!(matches!(engine.next_action(), Some(Action::Connect(k, ..)) if k == two));
+        {
+            let mut data = engine.inner();
+            assert!(data.schedule.take_full(&two));
+            data.task = Some((two, transfer.clone()));
+        }
+        engine.cancel_batch();
+        assert!(transfer.check().is_err());
+        assert!(engine.inner().schedule.requested.is_empty());
+        assert!(engine.snapshot().1.batch.is_none());
+    }
+
+    #[test]
+    fn manual_scan_during_auto_transfer_survives_completion_and_uses_a_fresh_deadline() {
+        let mut schedule = Schedule::default();
+        let key = ("target".to_owned(), "pc".to_owned());
+        let start = Instant::now();
+        // Registration and relay wake-ups do not imply a manual scan.
+        schedule
+            .requested
+            .insert(key.clone(), start + REQUEST_LIFETIME);
+        assert!(!schedule.take_full(&key));
+        assert!(schedule.queue_manual(key.clone(), false, false, start));
+        assert!(!schedule.finish_manual(&key));
+        let dial = start + REQUEST_LIFETIME * 4;
+        let mut status = Status::default();
+        assert!(!schedule.expire_requests(dial, None, &mut status));
+        assert!(schedule.begin_attempt(&key, dial));
+        assert_eq!(schedule.requested[&key], dial + REQUEST_LIFETIME);
+        assert!(!schedule.queue_manual(key.clone(), false, false, dial + SECOND));
+        assert!(!schedule.begin_attempt(&key, dial + SECOND));
+        status.waiting.insert(key.clone());
+        assert!(schedule.expire_requests(dial + REQUEST_LIFETIME, None, &mut status));
+        assert!(status.waiting.is_empty());
+        assert!(status.errors.contains_key(&key));
+        assert!(schedule.full.is_empty());
+        assert!(schedule.requested.is_empty());
+    }
+
+    #[test]
+    fn cancelling_a_batch_keeps_independent_manual_requests_and_auto_transfers() {
+        let home = tempdir().unwrap();
+        let engine = test_engine(home.path());
+        let id = engine.add(Profile::new(&engine.platform)).unwrap();
+        let one = (id.clone(), "one".to_string());
+        let two = (id.clone(), "two".to_string());
+        let auto = Control::default();
+        {
+            let mut data = engine.inner();
+            data.prefs.targets[0].devices = vec![binding("one", false), binding("two", false)];
+            data.schedule
+                .queue_manual(one.clone(), false, false, Instant::now());
+            data.task = Some((two, auto.clone()));
+        }
+        engine.request_all().unwrap();
+        assert_eq!(engine.snapshot().1.batch, Some((1, 1)));
+        engine.cancel_batch();
+        assert!(auto.check().is_ok());
+        let mut data = engine.inner();
+        assert_eq!(data.schedule.requested.len(), 1);
+        assert!(data.schedule.take_full(&one));
+        assert!(data.schedule.finish_manual(&one));
+    }
+
+    #[test]
+    fn cancelling_a_pull_before_a_dial_prevents_an_automatic_connection() {
+        let home = tempdir().unwrap();
+        let engine = test_engine(home.path());
+        let id = engine.add(Profile::new(&engine.platform)).unwrap();
+        engine.inner().prefs.targets[0].devices = vec![binding("pc", false)];
+        engine.request_all().unwrap();
+        let Some(Action::Connect(key, device, control)) = engine.next_action() else {
+            panic!("manual request must take priority");
+        };
+        assert_eq!(key.0, id);
+        engine.inner().status.waiting.insert(key.clone());
+        engine.cancel_batch();
+        assert!(engine.inner().status.waiting.is_empty());
+        assert!(control.check().is_err());
+        assert!(engine.connect_guest(&key, &device, &control).is_err());
+        assert!(engine.next_action().is_none());
+    }
+
+    #[test]
     fn repeated_edits_keep_the_oldest_pending_transfer_first() {
         let home = tempdir().unwrap();
         let engine = test_engine(home.path());
@@ -775,8 +1024,8 @@ mod tests {
             data.schedule.wake(&hot, now);
             data.schedule.wake(&ready, now);
         }
-        assert!(matches!(engine.next_action(), Some(Action::Connect(k, _)) if k == ready));
-        assert!(matches!(engine.next_action(), Some(Action::Connect(k, _)) if k == hot));
+        assert!(matches!(engine.next_action(), Some(Action::Connect(k, ..)) if k == ready));
+        assert!(matches!(engine.next_action(), Some(Action::Connect(k, ..)) if k == hot));
     }
 
     #[test]

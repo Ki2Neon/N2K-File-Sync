@@ -79,12 +79,7 @@ fn watch_locations(target: &Target, sends: bool, locations: &mut Vec<Location>) 
 
 impl Inner {
     fn watch_enabled(&self, target: &Target) -> bool {
-        self.prefs.resident
-            && target.enabled
-            && target
-                .devices
-                .iter()
-                .any(|b| b.watches(self.prefs.instant, target.gitignore))
+        self.prefs.resident && target.enabled && target.devices.iter().any(|b| b.enabled)
     }
 
     pub(super) fn mark_changed(&mut self, id: Option<&str>) {
@@ -131,6 +126,8 @@ impl Engine {
     }
 
     pub(super) fn start_monitor(self: &Arc<Self>) {
+        self.index.monitor_revision.store(0, Ordering::Release);
+        self.start_patrol();
         // Recover changes made while the application was stopped, even when
         // this endpoint is the listener and the peer uses a long interval.
         self.inner().mark_links(None, None, true);
@@ -160,12 +157,7 @@ impl Engine {
                             .targets
                             .iter()
                             .filter(|t| data.watch_enabled(t))
-                            .map(|t| {
-                                let sends = t.devices.iter().any(|b| {
-                                    b.sends() && b.watches(data.prefs.instant, t.gitignore)
-                                });
-                                (t.clone(), sends)
-                            })
+                            .cloned()
                             .collect::<Vec<_>>();
                         let connections = data
                             .prefs
@@ -192,8 +184,10 @@ impl Engine {
                     }
                     let mut locations = Vec::new();
                     let mut error = None;
-                    for (target, sends) in targets {
-                        if let Err(e) = watch_locations(&target, sends, &mut locations) {
+                    for target in &targets {
+                        // A receiving endpoint may also have independent edits.
+                        // Only the wake-up policy depends on instant mode.
+                        if let Err(e) = watch_locations(target, true, &mut locations) {
                             error = Some(e);
                         }
                     }
@@ -201,6 +195,7 @@ impl Engine {
                         || retry.is_some()
                         || (monitor.is_none() && !locations.is_empty())
                     {
+                        let previous = std::mem::take(&mut folders);
                         pending
                             .0
                             .retain(|id, _| locations.iter().any(|(watch, ..)| id == watch));
@@ -220,7 +215,16 @@ impl Engine {
                                 error = Some(e);
                             }
                         }
+                        for t in &targets {
+                            if repair || !previous.iter().any(|(id, ..)| id == &t.id) {
+                                engine.index.invalidate(&t.id);
+                            }
+                        }
                     }
+                    engine
+                        .index
+                        .monitor_revision
+                        .store(revision, Ordering::Release);
                     retry = error.as_ref().map(|_| Instant::now() + SECOND * 10);
                     engine.watch_issue(
                         error
@@ -230,14 +234,33 @@ impl Engine {
                 }
 
                 if let Some(watcher) = &mut monitor {
-                    match watcher.changed() {
-                        Ok(ids) => {
+                    match watcher.changes() {
+                        Ok(mut events) => {
+                            events.retain(|(_, p)| {
+                                !p.as_deref().is_some_and(n2k_sync::inventory::temporary)
+                            });
+                            if let Err(e) = engine.index.record(&events) {
+                                engine.watch_issue(format!("変更記録を再確認中。{e:#}"));
+                                for (id, _) in &events {
+                                    engine.index.invalidate(id);
+                                }
+                            }
                             let now = Instant::now();
-                            for id in ids {
+                            for (id, _) in events {
                                 pending.record(id, now);
                             }
                         }
                         Err(e) if retry.is_none() => {
+                            for (id, ..) in &folders {
+                                engine.index.invalidate(id);
+                                pending.record(id.clone(), Instant::now());
+                            }
+                            let _ = engine.index.record(
+                                &folders
+                                    .iter()
+                                    .map(|(id, ..)| (id.clone(), None))
+                                    .collect::<Vec<_>>(),
+                            );
                             engine.watch_issue(format!(
                                 "変更の監視を再試行中。定期同期は継続する。{e:#}"
                             ));

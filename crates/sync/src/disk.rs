@@ -115,7 +115,7 @@ pub enum Folder {
 }
 
 pub struct NativeFolder {
-    dir: Dir,
+    pub(crate) dir: Dir,
     // cap-std holds Windows directories without FILE_SHARE_DELETE. Keep the
     // handle alive while persisting a tempfile in this same directory. The
     // canonical path also locates a containing Git repository.

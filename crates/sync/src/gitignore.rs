@@ -17,6 +17,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::{
     Digest, Heartbeat, Monitor, Phase, check,
+    delta::Scope,
     disk::{Folder, Listing, Root},
     manifest::{Budget, MAX_ENTRIES},
     names, wire,
@@ -122,7 +123,8 @@ fn read_rules(folder: &Folder) -> Result<String> {
 }
 
 #[derive(Default)]
-struct Rules {
+pub(crate) struct Rules {
+    disabled: bool,
     // Relative to the repository root when the selected directory sits
     // inside a native repository. SAF never steps above the granted tree.
     prefix: String,
@@ -188,8 +190,47 @@ pub fn gitignore_ancestors(folder: &Path) -> Result<Vec<PathBuf>> {
 }
 
 impl Rules {
+    /// A local comparison key. Ancestor paths and their rules never go over
+    /// the wire. Enumeration order may differ across native and SAF scans.
+    pub(crate) fn fingerprint(&self, root_only: bool) -> Digest {
+        let mut entries = self
+            .checks
+            .loaded
+            .iter()
+            .filter(|(source, _)| {
+                !root_only || !matches!(source, Source::Local(name) if !name.is_empty())
+            })
+            .map(|(source, digest)| {
+                let (kind, path) = match source {
+                    Source::Ancestor(path) => (0_u8, path.as_os_str().as_encoded_bytes()),
+                    Source::Local(name) => (1_u8, name.as_bytes()),
+                };
+                (kind, path, digest)
+            })
+            .collect::<Vec<_>>();
+        entries.sort_unstable();
+        let mut hash = blake3::Hasher::new();
+        for (kind, path, digest) in entries {
+            hash.update(&[kind])
+                .update(&(path.len() as u64).to_le_bytes())
+                .update(path)
+                .update(digest);
+        }
+        *hash.finalize().as_bytes()
+    }
+
+    pub(crate) fn local_files(&self) -> impl Iterator<Item = (&str, Digest)> {
+        self.checks
+            .loaded
+            .iter()
+            .filter_map(|(source, digest)| match source {
+                Source::Local(path) if !path.is_empty() => Some((path.as_str(), *digest)),
+                _ => None,
+            })
+    }
+
     /// None means an ancestor rule excludes the entire selection.
-    fn at_root(base: &Folder) -> Result<Option<Self>> {
+    pub(crate) fn at_root(base: &Folder) -> Result<Option<Self>> {
         let mut rules = Self::default();
         if let Some(path) = base.native_path() {
             if inside_git(path) {
@@ -212,7 +253,15 @@ impl Rules {
         Ok(Some(rules))
     }
 
-    fn load(&mut self, folder: &Folder, listing: &Listing<'_>, parent: Option<&str>) -> Result<()> {
+    pub(crate) fn load(
+        &mut self,
+        folder: &Folder,
+        listing: &Listing<'_>,
+        parent: Option<&str>,
+    ) -> Result<()> {
+        if self.disabled {
+            return Ok(());
+        }
         if !listing.has_rules()? {
             // Native ancestors above the selection aren't in either manifest.
             if parent.is_none() {
@@ -277,7 +326,10 @@ impl Rules {
 
     // Call only for children of accepted directories. A negation inside
     // an excluded subtree must not bring the subtree back.
-    fn excludes(&self, relative: &str, directory: bool) -> bool {
+    pub(crate) fn excludes(&self, relative: &str, directory: bool) -> bool {
+        if self.disabled {
+            return false;
+        }
         if names::split(relative).1.eq_ignore_ascii_case(".git") {
             return true;
         }
@@ -362,7 +414,8 @@ impl Tree {
         selected: Option<&str>,
         depth: usize,
         cancel: &AtomicBool,
-    ) -> Result<(bool, Vec<u8>)> {
+        scope: Option<&Scope>,
+    ) -> Result<(Vec<String>, Vec<u8>)> {
         let count = u32::from_le_bytes(wire::read(r)?) as usize;
         ensure!(count <= MAX_ENTRIES, "ファイル一覧の上限を超えた");
         ensure!(
@@ -371,7 +424,7 @@ impl Tree {
         );
         let mut replies = Vec::with_capacity(count);
         let mut last = String::new();
-        let mut more = false;
+        let mut more = Vec::new();
         for _ in 0..count {
             check(cancel)?;
             let path = wire::read_name(r)?;
@@ -385,6 +438,10 @@ impl Tree {
                 selected.is_none_or(|n| n == path && !directory),
                 "選択範囲外のファイル {path}"
             );
+            ensure!(
+                scope.is_none_or(|s| s.permits(&path)),
+                "差分の候補範囲外のファイル {path}"
+            );
             let parent = names::split(&path).0;
             ensure!(
                 path.matches('/').count() == depth
@@ -393,7 +450,9 @@ impl Tree {
             );
             let keep = !rules.excludes(&path, directory);
             if keep {
-                more |= directory;
+                if directory {
+                    more.push(path.clone());
+                }
                 self.paths.insert(path, directory);
             }
             replies.push(u8::from(keep));
@@ -418,9 +477,18 @@ pub fn select<S: Read + Write>(
     host: bool,
     root: &Root,
     selected: Option<&str>,
+    filtered: bool,
+    mut scope: Option<&mut Scope>,
     monitor: &mut Monitor<'_>,
 ) -> Result<Option<(Paths, Paths, Checks)>> {
-    let mut rules = Rules::at_root(&root.base)?;
+    let mut rules = if filtered {
+        Rules::at_root(&root.base)?
+    } else {
+        Some(Rules {
+            disabled: true,
+            ..Rules::default()
+        })
+    };
     let listing = selected.map(|_| root.base.listing()).transpose()?;
     if let (Some(current), Some(name), Some(entries)) = (&mut rules, selected, &listing) {
         current.load(&root.base, entries, Some(""))?;
@@ -453,17 +521,24 @@ pub fn select<S: Read + Write>(
             } else {
                 Paths::new()
             }
+        } else if let Some(scope) = scope.as_deref_mut() {
+            let candidates =
+                scope.children(stream, host, root, &mut parents, &mut rules, monitor)?;
+            for name in candidates.keys() {
+                mine.budget.name(name)?;
+            }
+            candidates
         } else {
             mine.children(root, &mut parents, &mut rules, monitor, || {
                 wire::scan_status(stream, host, false, cancel)
             })?
         };
         wire::scan_status(stream, host, true, cancel)?;
-        let (peer_has_children, replies) = wire::exchange(
+        let (peer_dirs, replies) = wire::exchange(
             stream,
             host,
             |w| write_paths(w, &candidates, cancel),
-            |r| peer.review(r, &rules, selected, depth, cancel),
+            |r| peer.review(r, &rules, selected, depth, cancel, scope.as_deref()),
         )?;
         let mut approvals = vec![0; candidates.len()];
         wire::exchange(
@@ -481,8 +556,17 @@ pub fn select<S: Read + Write>(
                 mine.paths.insert(path, directory);
             }
         }
-        if parents.is_empty() && !peer_has_children {
-            rules.checks.track_missing(&mine.paths, &peer.paths);
+        let more = match scope.as_deref_mut() {
+            Some(scope) => scope.advance(&mut parents, peer_dirs),
+            None => !parents.is_empty() || !peer_dirs.is_empty(),
+        };
+        if !more {
+            if filtered {
+                rules.checks.track_missing(&mine.paths, &peer.paths);
+            }
+            if let Some(scope) = scope {
+                scope.remember(&mine.paths, &peer.paths);
+            }
             return Ok(Some((mine.paths, peer.paths, rules.checks)));
         }
         depth += 1;
@@ -504,10 +588,17 @@ mod tests {
                 wire::write_name(&mut packet, name)?;
                 packet.push(*kind);
             }
-            peer.review(&mut packet.as_slice(), &rules, selected, depth, &cancel)
+            peer.review(
+                &mut packet.as_slice(),
+                &rules,
+                selected,
+                depth,
+                &cancel,
+                None,
+            )
         };
         let (more, votes) = review(None, 0, &[(".git", 1), ("folder", 1), ("note", 0)])?;
-        assert!(more);
+        assert_eq!(more, ["folder"]);
         assert_eq!(votes, [0, 1, 1]);
         for path in [".git/index", "../outside", "note/x", "folder/deeper/x"] {
             assert!(review(None, 1, &[(path, 0)]).is_err());

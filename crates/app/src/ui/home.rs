@@ -73,6 +73,9 @@ pub(super) fn Home() -> Element {
                     }
                 }
             }
+            if MOBILE {
+                BatchProgress {}
+            }
             if prefs.migrated {
                 div { class:"notice line",
                     span { class:"grow", "以前の同期先を取り込んだ。各項目から機器を登録すると、自動同期が始まる。" }
@@ -101,6 +104,35 @@ pub(super) fn Home() -> Element {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[component]
+fn BatchProgress() -> Element {
+    let ui = use_context::<Ui>();
+    let status = ui.status.read();
+    let Some((remaining, total)) = status.batch else {
+        return rsx! {};
+    };
+    rsx! {
+        div { class: "notice",
+            div { class: "line",
+                strong { class: "grow", role: "status", "一括同期　残り {remaining} / {total} 件" }
+                button { class: "plain text-link", aria_label: "一括同期を中止",
+                    onclick: move |_| ui.engine.cancel_batch(), {icon("close")} "中止"
+                }
+            }
+            if let Some(job) = &status.active {
+                p { class: "cut", "{job.label}" }
+                if let Some(p) = &job.progress {
+                    if p.total_bytes > 0 {
+                        progress { aria_label: "転送中", value: "{p.transferred_bytes}", max: "{p.total_bytes}" }
+                    } else { progress { aria_label: "同期中" } }
+                }
+            } else if status.queued.is_empty() {
+                p { class: "sub", "相手の端末への接続待ち" }
             }
         }
     }
@@ -180,6 +212,8 @@ fn TargetRow(target: Target) -> Element {
         ("", "一時停止")
     } else if target.devices.is_empty() {
         ("", "未接続")
+    } else if status.queued.contains(&target.id) {
+        ("", "順番待ち")
     } else if failed {
         ("warn", "要確認")
     } else if waiting || offline {
@@ -309,6 +343,8 @@ pub(super) fn Detail(target: Target) -> Element {
                         } else { progress {} }
                     }
                 }
+            } else if status.queued.contains(&target.id) {
+                p { class:"notice", "ほかの同期が終わり次第、開始する…" }
             } else if waiting { p { class:"notice", "相手の端末が接続するのを待っている…" } }
         }
         section { class:"target-settings",

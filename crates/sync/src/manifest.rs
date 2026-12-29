@@ -1,14 +1,11 @@
-use std::{
-    collections::BTreeMap,
-    io::Read,
-    time::{Duration, Instant, SystemTime},
-};
+use std::{collections::BTreeMap, io::Read, time::SystemTime};
 
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    BLOCK, Digest, Monitor, Phase,
+    BLOCK, Digest, Heartbeat, Monitor, Phase,
     disk::{Folder, Root},
+    gitignore::Paths,
     history::History,
     names,
 };
@@ -73,6 +70,7 @@ impl Budget {
 pub fn scan(
     root: &Root,
     selection: Option<&str>,
+    approved: Option<Paths>,
     history: &History,
     monitor: &mut Monitor<'_>,
     mut heartbeat: impl FnMut() -> Result<()>,
@@ -82,19 +80,22 @@ pub fn scan(
         budget: Budget::default(),
         history,
         monitor,
-        heartbeat: &mut heartbeat,
-        last_heartbeat: Instant::now(),
+        heartbeat: Heartbeat::new(&mut heartbeat),
         buffer: vec![0u8; BLOCK],
     };
-    match selection {
-        Some(name) if root.base.selected(name)? => {
-            scanner.budget.name(name)?;
-            scanner
-                .file(&root.base, name, name)
-                .with_context(|| format!("読み込み失敗 {name}"))?;
+    if let Some(approved) = approved {
+        scanner.approved(root, approved)?;
+    } else {
+        match selection {
+            Some(name) if root.base.listing()?.selected(name)? => {
+                scanner.budget.name(name)?;
+                scanner
+                    .file(&root.base, name, name)
+                    .with_context(|| format!("読み込み失敗 {name}"))?;
+            }
+            Some(_) => (),
+            None => scanner.folder(&root.base, "")?,
         }
-        Some(_) => (),
-        None => scanner.folder(&root.base, "")?,
     }
     Ok(scanner.manifest)
 }
@@ -104,23 +105,20 @@ struct Scanner<'a, 'm> {
     budget: Budget,
     history: &'a History,
     monitor: &'a mut Monitor<'m>,
-    heartbeat: &'a mut dyn FnMut() -> Result<()>,
-    last_heartbeat: Instant,
+    heartbeat: Heartbeat<'a>,
     buffer: Vec<u8>,
 }
 
 impl Scanner<'_, '_> {
     fn tick(&mut self, path: &str) -> Result<()> {
         self.monitor.at(Phase::Scanning, path)?;
-        if self.last_heartbeat.elapsed() >= Duration::from_secs(15) {
-            (self.heartbeat)()?;
-            self.last_heartbeat = Instant::now();
-        }
-        Ok(())
+        self.heartbeat.tick()
     }
 
     fn folder(&mut self, folder: &Folder, parent: &str) -> Result<()> {
-        folder.visit(|name, directory| {
+        folder.listing()?.visit(|name, directory| {
+            let directory =
+                directory.with_context(|| format!("リンクや特殊ファイルは同期できない {name}"))?;
             if !directory && names::is_stage(&name) {
                 return Ok(());
             }
@@ -139,6 +137,28 @@ impl Scanner<'_, '_> {
             }
             Ok(())
         })
+    }
+
+    // The peer can only remove names from the original local walk. Keep just
+    // one parent handle open while hashing immediate siblings in path order.
+    fn approved(&mut self, root: &Root, paths: Paths) -> Result<()> {
+        let mut parent = String::new();
+        let mut folder = root.base.clone();
+        for (path, directory) in paths {
+            self.tick(&path)?;
+            if directory {
+                self.manifest.insert(path, Entry::Dir);
+                continue;
+            }
+            let (dir, name) = names::split(&path);
+            if dir != parent {
+                folder = root.parent(&path)?.0;
+                dir.clone_into(&mut parent);
+            }
+            self.file(&folder, name, &path)
+                .with_context(|| format!("読み込み失敗 {path}"))?;
+        }
+        Ok(())
     }
 
     fn file(&mut self, folder: &Folder, name: &str, path: &str) -> Result<()> {

@@ -65,11 +65,43 @@ internal class AndroidDevice(private val app: Context) {
         val root = app.getSystemService(StorageManager::class.java).storageVolumes
             .firstOrNull { if (key == "primary") it.isPrimary else it.uuid.equals(key, true) }
             ?.directory
+        if (root == null && key != "primary" && key.matches(Regex("[a-zA-Z0-9-]+"))) {
+            // A removed SD card still has a volume-specific document ID.
+            // Keep its comparisons separate from mounted absolute paths so
+            // unrelated registrations remain possible. Never open this as a file.
+            return "volume:$key/${id.substringAfter(':')}"
+        }
         check(root != null && root.isAbsolute) { "保存先のストレージに接続してからやり直す。" }
         return File(root, id.substringAfter(':')).absolutePath
     }
 
     fun openTree(uri: String) = DocumentTree(app, uri.toUri())
+
+    fun folderMonitor() = DocumentMonitor(app)
+
+    fun folderIntent(path: String, grant: String): Intent {
+        val id = if (grant.isNotEmpty()) {
+            val tree = grant.toUri()
+            DocumentTree.label(app.contentResolver, tree)
+            DocumentsContract.getTreeDocumentId(tree)
+        } else {
+            val folder = File(path).canonicalFile
+            check(folder.isDirectory) { "フォルダーが見つからない。" }
+            val volume = app.getSystemService(StorageManager::class.java).getStorageVolume(folder)
+            val root = volume?.directory?.canonicalFile
+            check(volume != null && root != null && folder.toPath().startsWith(root.toPath())) {
+                "ファイル管理アプリから開けない保存場所。"
+            }
+            val key = if (volume.isPrimary) "primary" else checkNotNull(volume.uuid)
+            "$key:${folder.relativeTo(root).invariantSeparatorsPath}"
+        }
+        // Address the folder in the system file manager. Never hand another
+        // app the persisted tree grant, a write permission or a file:// URI.
+        return Intent(Intent.ACTION_VIEW).setDataAndType(
+            DocumentsContract.buildDocumentUri(DocumentTree.STORAGE, id),
+            DocumentsContract.Document.MIME_TYPE_DIR
+        )
+    }
 
     // Protect each new grant from the moment it is acquired until Rust finishes
     // registering it. A second selection of the same URI owns a separate hold.

@@ -100,6 +100,14 @@ async function click(label) {
 async function execute() {
   switch (action) {
     case "click": return click(value);
+    case "send-only":
+      return evaluate(() => {
+        const direction = document.querySelector('select[aria-label="同期方向"]');
+        direction.value = "send";
+        direction.dispatchEvent(new Event("change", { bubbles: true }));
+        return direction.value;
+      });
+    case "destination": return evaluate(() => document.querySelector(".pairing-path .path")?.textContent || "");
     case "code": return evaluate(() => document.querySelector(".code.output")?.innerText.trim());
     case "enter":
       await click("4 文字のコード");

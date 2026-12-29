@@ -16,13 +16,16 @@ try {
         throw 'Select a running x86_64 Android emulator.'
     }
     $buildArgs = @('test', '--no-run', '--locked', '--target', 'x86_64-linux-android',
-        '--target-dir', "$workspace\target", '--message-format=json-render-diagnostics',
-        '-p', 'n2k-sync', '-p', 'n2k-secure', '-p', 'n2k-usb')
-    $messages = & cargo @buildArgs
+        '--target-dir', "$workspace\target", '--message-format=json-render-diagnostics')
+    $messages = & cargo @buildArgs -p n2k-sync -p n2k-secure -p n2k-usb
     if ($LASTEXITCODE -ne 0) { throw 'Android test build failed.' }
+    $messages += & cargo @buildArgs --lib -p n2k
+    if ($LASTEXITCODE -ne 0) { throw 'Android app test build failed.' }
     $artifacts = @($messages | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
         Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable })
-    if ($artifacts.Count -lt 5) { throw 'Missing native test executables.' }
+    if ($artifacts.Count -lt 6 -or 'n2k_app' -notin $artifacts.target.name) {
+        throw 'Missing native test executables.'
+    }
     $scratch = '/data/local/tmp/n2k-' + [guid]::NewGuid().ToString('N')
     Invoke-N2kAdb shell mkdir $scratch
     try {

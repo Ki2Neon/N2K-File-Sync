@@ -208,6 +208,14 @@ pub fn random_hex(bytes: usize) -> Result<String> {
     Ok(buf.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// Last preferences received over the authenticated channel. None on 0.2 peers.
+/// Hints used by the scheduler and UI, never a substitute for negotiation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Features {
+    pub gitignore: bool,
+    pub instant: bool,
+}
+
 /// A grant is for exactly this local target, peer key, peer target, role,
 /// transport and direction. Discovery hints are never authorization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,8 +232,22 @@ pub struct Binding {
     pub port: u16,
     #[serde(default)]
     pub usb_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_features: Option<Features>,
+    #[serde(default)]
+    pub excluded: bool,
     pub enabled: bool,
     pub last: Option<String>,
+}
+
+impl Binding {
+    pub fn sends(&self) -> bool {
+        match self.direction {
+            Direction::Both => true,
+            Direction::Phone => self.host,
+            Direction::Pc => !self.host,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +256,8 @@ pub struct Target {
     pub profile: Profile,
     pub scope: Scope,
     pub enabled: bool,
+    #[serde(default)]
+    pub gitignore: bool,
     pub devices: Vec<Binding>,
 }
 
@@ -246,6 +270,7 @@ impl Target {
             profile,
             scope,
             enabled: true,
+            gitignore: false,
             devices: vec![],
         })
     }
@@ -266,6 +291,28 @@ impl Target {
         self.scope.directory && self.profile.selected.is_none()
     }
 
+    pub fn features(&self, instant: bool) -> Features {
+        Features {
+            gitignore: self.gitignore,
+            instant,
+        }
+    }
+
+    /// A single native file is watched and opened through its parent.
+    /// A selected filename on a directory or a SAF tree stays scoped to it.
+    pub fn folder(&self) -> Result<(&Path, Option<&str>)> {
+        if self.scope.directory {
+            return Ok((&self.profile.root, self.profile.selected.as_deref()));
+        }
+        let file = &self.profile.root;
+        let parent = file.parent().context("ファイルの保存先が見つからない")?;
+        let name = file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("ファイル名が無効")?;
+        Ok((parent, Some(name)))
+    }
+
     /// Local path for overlap checks only. An Android document tree must
     /// always be read and written via its persisted URI grant.
     pub fn location(&self) -> Result<PathBuf> {
@@ -276,16 +323,26 @@ impl Target {
         Ok(self.scope.resolved.clone())
     }
 
-    pub fn contains_folder(&self, path: &Path) -> Result<bool> {
-        if !self.directory() {
-            return Ok(false);
-        }
-        let location = self.location()?;
+    /// Compare the actual selected entry. Different single files may share
+    /// one native parent or persisted tree without sharing an authorization.
+    fn comparison_path(path: &Path) -> PathBuf {
         if cfg!(any(target_os = "android", windows)) {
-            let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-            return Ok(lower(path).starts_with(lower(&location)));
+            PathBuf::from(path.to_string_lossy().to_lowercase())
+        } else {
+            path.to_owned()
         }
-        Ok(path.starts_with(location))
+    }
+
+    fn selected_path(&self) -> Result<PathBuf> {
+        let mut path = self.location()?;
+        if let Some(name) = &self.profile.selected {
+            path.push(name);
+        }
+        Ok(Self::comparison_path(&path))
+    }
+
+    pub fn contains_folder(&self, path: &Path) -> Result<bool> {
+        Ok(self.directory() && Self::comparison_path(path).starts_with(self.selected_path()?))
     }
 
     pub fn limit_to(&mut self, name: &str) -> Result<()> {
@@ -310,6 +367,8 @@ impl Target {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Totals {
+    #[serde(default)]
+    pub excluded: bool,
     pub sent: u64,
     pub received: u64,
     pub sent_bytes: u64,
@@ -324,6 +383,7 @@ pub struct Totals {
 impl From<n2k_sync::Summary> for Totals {
     fn from(value: n2k_sync::Summary) -> Self {
         Self {
+            excluded: value.excluded,
             sent: value.sent_files,
             received: value.received_files,
             sent_bytes: value.sent_bytes,
@@ -343,7 +403,9 @@ impl Totals {
     }
 
     pub fn caption(&self) -> String {
-        if self.sent + self.received == 0 && self.folders == 0 && self.conflicts == 0 {
+        if self.excluded {
+            ".gitignore で対象全体を除外".into()
+        } else if self.sent + self.received == 0 && self.folders == 0 && self.conflicts == 0 {
             "変更なし".into()
         } else {
             format!("送信 {} 件　受信 {} 件", self.sent, self.received)
@@ -389,6 +451,8 @@ pub struct Settings {
     #[serde(default = "interval")]
     pub interval: u64,
     #[serde(default)]
+    pub instant: bool,
+    #[serde(default)]
     pub targets: Vec<Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last: Option<Profile>,
@@ -407,6 +471,25 @@ fn interval() -> u64 {
 }
 
 impl Settings {
+    /// Check new and changed registrations, not old settings at startup.
+    /// Overlapping roots can feed a received copy back into a second target
+    /// at a different depth and create ever deeper copies on the next pass.
+    pub fn check_destination(&self, candidate: &Target, replacing: Option<&str>) -> Result<()> {
+        let path = candidate.selected_path()?;
+        for other in &self.targets {
+            if replacing == Some(other.id.as_str()) {
+                continue;
+            }
+            let other_path = other.selected_path()?;
+            ensure!(
+                !path.starts_with(&other_path) && !other_path.starts_with(&path),
+                "「{}」の同期範囲と重なる。別の保存先を選ぶか、その項目から機器を追加する",
+                other.label()
+            );
+        }
+        Ok(())
+    }
+
     pub fn target(&self, id: &str) -> Result<&Target> {
         self.targets
             .iter()
@@ -432,6 +515,7 @@ impl Settings {
                     theme: Theme::Auto,
                     resident: true,
                     interval: interval(),
+                    instant: false,
                     targets: Vec::new(),
                     last: None,
                     migrated: false,

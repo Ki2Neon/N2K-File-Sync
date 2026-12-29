@@ -22,6 +22,9 @@ const URI: &str =
 struct Tree {
     root: PathBuf,
     listing: Option<Vec<(String, bool)>>,
+    invalid_children: Option<String>,
+    visited: Arc<Mutex<Vec<String>>>,
+    checked: Arc<Mutex<Vec<String>>>,
     opened: Arc<Mutex<Vec<String>>>,
     dirty_stage: bool,
 }
@@ -62,7 +65,23 @@ fn assert_relative(path: &str) {
 }
 
 impl DocumentTree for Tree {
+    fn has_gitignore(&self, parent: &str) -> Result<bool> {
+        if !parent.is_empty() {
+            assert_relative(parent);
+        }
+        self.checked.lock().unwrap().push(parent.into());
+        match fs::symlink_metadata(self.root.join(parent).join(".gitignore")) {
+            Ok(meta) => Ok(!meta.is_dir()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn entries(&self, parent: &str) -> Result<Vec<(String, bool)>> {
+        self.visited.lock().unwrap().push(parent.into());
+        if self.invalid_children.as_deref() == Some(parent) {
+            return Ok(vec![("COM1".into(), false), ("a/b".into(), false)]);
+        }
         if !parent.is_empty() {
             assert_relative(parent);
         } else if let Some(entries) = &self.listing {
@@ -121,6 +140,108 @@ impl DocumentStage for Stage {
         }
         Ok(())
     }
+}
+
+#[test]
+fn gitignore_skips_native_and_document_bodies_and_lists_each_directory_once() -> Result<()> {
+    let mut pair = Pair::new()?;
+    pair.guest.gitignore = true;
+    let mut tree = Tree::new(&pair)?;
+    tree.invalid_children = Some("pc-only".into());
+    let pc = &pair.host.root;
+    fs::write(pc.join(".gitignore"), "pc-only/\nfrom-phone.tmp\n")?;
+    fs::create_dir_all(pc.join("notes"))?;
+    fs::write(pc.join("notes/pc.tmp"), "do not send")?;
+    fs::write(pc.join("notes/letter"), "from PC")?;
+    fs::create_dir_all(tree.root.join("notes/cache"))?;
+    fs::create_dir_all(tree.root.join("pc-only"))?;
+    fs::write(tree.root.join("notes/.gitignore"), "*.tmp\ncache/\n")?;
+    fs::write(tree.root.join("notes/cache/state"), "ignore subtree")?;
+    fs::write(tree.root.join("from-phone.tmp"), "do not even hash")?;
+    fs::write(tree.root.join("notes/doc"), "from phone")?;
+    fs::create_dir_all(tree.root.join(".git"))?;
+    fs::write(tree.root.join(".git/index"), "private")?;
+    let result = tree.run(&pair)?;
+    assert_eq!((result.sent_files, result.received_files), (2, 2));
+    assert!(!pc.join(".git").exists());
+    assert!(!pc.join("from-phone.tmp").exists());
+    assert!(!pc.join("notes/cache").exists());
+    assert!(!tree.root.join("notes/pc.tmp").exists());
+    assert_eq!(fs::read(pc.join("notes/doc"))?, b"from phone");
+    assert_eq!(fs::read(tree.root.join("notes/letter"))?, b"from PC");
+    assert_eq!(*tree.visited.lock().unwrap(), ["", "notes"]);
+    assert_eq!(*tree.checked.lock().unwrap(), [""]);
+    assert!(tree.opened.lock().unwrap().iter().all(|s| {
+        !s.ends_with(".tmp") && !s.starts_with(".git/") && !s.starts_with("notes/cache/")
+    }));
+    Ok(())
+}
+
+#[test]
+fn new_document_rules_can_veto_a_remote_only_child_before_writes() -> Result<()> {
+    let mut pair = Pair::new()?;
+    pair.host.gitignore = true;
+    let tree = Tree::new(&pair)?;
+    fs::create_dir(tree.root.join("notes"))?;
+    fs::create_dir(tree.root.join("empty"))?;
+    fs::create_dir(pair.host.root.join("notes"))?;
+    fs::create_dir(pair.host.root.join("remote-only"))?;
+    fs::write(pair.host.root.join("remote-only/public"), "visible")?;
+    fs::write(pair.host.root.join("notes/secret"), "private")?;
+    let rules = tree.root.join("notes/.gitignore");
+    let (host, guest) = pair.run(plain, |mut stream, options| {
+        let mut options = options.clone();
+        options.root = URI.into();
+        sync_documents(
+            &mut stream,
+            &options,
+            Arc::new(tree.clone()),
+            |p| {
+                if p.phase == n2k_sync::Phase::Comparing {
+                    fs::write(&rules, ".gitignore\nsecret\n").unwrap();
+                }
+            },
+            &AtomicBool::new(false),
+        )
+    });
+    assert!(guest.unwrap_err().to_string().contains(".gitignore"));
+    assert!(host.is_err());
+    // No query for an empty child or a directory absent on the local side.
+    assert_eq!(*tree.checked.lock().unwrap(), ["", "notes"]);
+    assert!(!tree.root.join("remote-only").exists());
+    assert!(!tree.root.join("notes/secret").exists());
+    assert_eq!(tree.run(&pair)?.received_files, 1);
+    assert_eq!(fs::read(tree.root.join("remote-only/public"))?, b"visible");
+    assert!(!tree.root.join("notes/secret").exists());
+    Ok(())
+}
+
+#[test]
+fn gitignore_in_a_document_tree_can_veto_a_single_file() -> Result<()> {
+    let mut pair = Pair::new()?;
+    pair.host.gitignore = true;
+    let tree = Tree::new(&pair)?;
+    pair.host.root.push("report.txt");
+    fs::write(&pair.host.root, "initial")?;
+    fs::write(tree.root.join("sibling"), "private")?;
+    fs::write(tree.root.join(".gitignore"), "/report.txt\n")?;
+    assert_eq!(
+        tree.run(&pair)?,
+        Summary {
+            excluded: true,
+            ..Summary::default()
+        }
+    );
+    assert!(!tree.root.join("report.txt").exists());
+    assert_eq!(*tree.visited.lock().unwrap(), [""]);
+    tree.visited.lock().unwrap().clear();
+    fs::write(tree.root.join(".gitignore"), "*.tmp\n")?;
+    assert_eq!(tree.run(&pair)?.received_files, 1);
+    assert_eq!(fs::read(tree.root.join("report.txt"))?, b"initial");
+    assert_eq!(*tree.visited.lock().unwrap(), [""]);
+    assert!(tree.opened.lock().unwrap().iter().all(|s| s != "sibling"));
+    assert!(!pair.host.root.with_file_name(".gitignore").exists());
+    Ok(())
 }
 
 #[test]

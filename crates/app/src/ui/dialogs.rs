@@ -10,7 +10,7 @@ pub(super) fn Overlay() -> Element {
         div { class:"veil", onclick: move |_| ui.back(),
             div { class:"dialog", role:"dialog", aria_modal:"true", aria_labelledby:"dialog-title",
                 onclick:move |e| e.stop_propagation(),
-                button { class:"plain square close", aria_label:"閉じる", onclick:move |_| ui.back(), {icon("close")} }
+                button { class:"plain square close", aria_label:"閉じる", disabled:*ui.busy.read(), onclick:move |_| ui.back(), {icon("close")} }
                 match modal {
                     Modal::None=>rsx!{},
                     Modal::Add=>rsx!{
@@ -22,17 +22,11 @@ pub(super) fn Overlay() -> Element {
                             button { class:"row", onclick: move |_| ui.pick(false),
                                 span { class:"tile file", {icon("file")} } strong { class:"grow", "ファイルを選択" } {icon("right")}
                             }
-                            if MOBILE {
-                                button { class:"row", onclick: move |_| ui.connect(None),
-                                    span { class:"tile mint", {icon("scan")} }
-                                    span { class:"grow", strong { "QR で追加" } span { class:"sub", "Sync 内に新しい保存先を作成" } }
-                                    {icon("right")}
-                                }
-                            }
+                            home::ReceiveRow {}
                         }
                     },
                     #[cfg(not(target_os="android"))]
-                    Modal::Connect(id) => rsx!{ Connect { id } },
+                    Modal::Connect(target, receive) => rsx!{ Connect { key:"{target.item.id}", dest:*target, receive } },
                     #[cfg(not(target_os="android"))]
                     Modal::Usb(id,peer) => rsx!{ UsbReconnect { id, peer } },
                     Modal::Pair => rsx!{ Pair {} },
@@ -42,6 +36,9 @@ pub(super) fn Overlay() -> Element {
                     Modal::Entry(item)=>rsx!{ Details { item:*item } },
                     #[cfg(target_os="android")]
                     Modal::Browse=>rsx!{ picker::Picker {} },
+                    #[cfg(target_os="android")]
+                    Modal::Receive=>rsx!{ Receive {} },
+                    Modal::Relocate(dest)=>rsx!{ Relocate { dest } },
                     Modal::Error(message)=>rsx!{
                         h2 { id:"dialog-title", "操作を完了できない" }
                         p { class:"message", "{message}" }
@@ -50,6 +47,86 @@ pub(super) fn Overlay() -> Element {
                 }
             }
         }
+    }
+}
+
+#[component]
+fn Relocate(dest: Arc<Destination>) -> Element {
+    let ui = use_context::<Ui>();
+    let target = &dest.before;
+    let peers = target
+        .devices
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+    let display = dest.profile.root.display().to_string();
+    let chosen = dest.clone();
+    rsx! {
+        h2 { id:"dialog-title", "保存先を変更" }
+        p { class:"message", "元の場所にあるファイルはそのまま残る。" }
+        div { class:"new-path",
+            strong { "新しい保存先" }
+            p { class:"path", "{display}" }
+        }
+        if !target.directory() {
+            p { class:"hint", "ここにある「{target.label()}」だけが同期対象。" }
+        }
+        if !peers.is_empty() {
+            p { class:"message", "この場所を {peers} と同期する。" }
+            if target.directory() && target.devices.iter().any(|b| b.sends()) {
+                p { class:"hint", "送信先には新しい保存先の既存ファイルも送る。" }
+            }
+        }
+        div { class:"actions end",
+            button { class:"outline", onclick:move |_| ui.back(), "キャンセル" }
+            button { class:"primary", onclick:move |_| ui.relocate(chosen.clone()), "変更する" }
+        }
+    }
+}
+
+#[component]
+fn FilterOption(mut enabled: Signal<bool>) -> Element {
+    rsx! {
+        div { class:"line pair-filter",
+            div {class:"grow",
+                strong { ".gitignore を適用" }
+                p { class:"sub", "除外された項目と .git を送受信しない" }
+            }
+            button { class:"toggle", role:"switch", aria_label:".gitignore を適用", aria_checked:"{enabled}",
+                onclick:move |_| enabled.toggle(), i {} }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+#[component]
+fn Receive() -> Element {
+    let ui = use_context::<Ui>();
+    let filter = use_signal(|| false);
+    rsx! {
+        h2 { id:"dialog-title", "受信先を選択" }
+        p { class:"message", "保存先を選び、PC の QR を 2 枚続けて読み取る。" }
+        FilterOption { enabled:filter }
+        div { class:"list receive-list",
+            button { class:"row", onclick:move |_| ui.pick_as(true, FolderAction::Receive(filter())),
+                span {class:"tile", {icon("folder")} }
+                span { class:"grow",
+                    strong { "フォルダーを指定" }
+                    span { class:"sub", "直下に保存。送信・双方向なら既存の内容も送る" }
+                }
+                {icon("right")}
+            }
+            button { class:"row", onclick:move |_| ui.scan_inbox(filter()),
+                span {class:"tile mint", {icon("scan")} }
+                span { class:"grow",
+                    strong { "標準の保存先で読み取る" }
+                    span { class:"sub", "Sync 内に専用フォルダーを作成" }
+                }
+                {icon("right")}
+            }
+        }
+        p { class:"hint", "再登録時は保存先と有効な除外設定を引き継ぐ。" }
     }
 }
 
@@ -142,6 +219,7 @@ fn Details(item: Entry) -> Element {
         strong { "{item.profile.label()}" }
         p { class:"path", "{item.profile.root.display()}" }
         if let Some(message) = item.error { p { class:"notice warn", "{message}" } }
+        if t.excluded { p { class:"notice warn", "一方の端末の .gitignore が同期対象全体を除外した。" } }
         dl {
             for (key,value) in info { dt { "{key}" } dd { "{value}" } }
         }
@@ -207,26 +285,38 @@ fn UsbReconnect(id: String, peer: String) -> Element {
 
 #[cfg(not(target_os = "android"))]
 #[component]
-fn Connect(id: String) -> Element {
+fn Connect(dest: service::PairTarget, receive: bool) -> Element {
     let mut ui = use_context::<Ui>();
-    let mut method = use_signal(|| Method::Qr);
-    let mut guest = use_signal(|| false);
+    let target = &dest.item;
+    let mut method = use_signal(|| if receive { Method::Code } else { Method::Qr });
+    let mut guest = use_signal(|| receive);
     let mut link = use_signal(|| Link::Lan);
-    let mut mode = use_signal(Direction::default);
+    let mut mode = use_signal(|| {
+        if receive {
+            Direction::Pc
+        } else {
+            Direction::default()
+        }
+    });
+    let filter = use_signal(|| target.gitignore);
     let mut code = use_signal(String::new);
     let selected = use_signal(String::new);
     let pc = method() == Method::Code;
     let joining = pc && guest();
     let wired = !pc && link() == Link::Usb;
-    let row = ui
-        .prefs
-        .read()
-        .target(&id)
-        .map(Target::label)
-        .unwrap_or_default();
+    let path = target.profile.root.display().to_string();
+    let current = target.label();
     rsx! {
-        h2 { id:"dialog-title", "機器を追加" }
-        p { class:"path target-label", "{row}" }
+        h2 { id:"dialog-title", if receive { "受信先を指定" } else { "機器を追加" } }
+        div { class:"new-path pairing-path",
+            div { class:"line",
+                strong { class:"grow", if target.directory() {"この PC のフォルダー"} else {"{current}"} }
+                if receive {
+                    button { class:"plain text-link", disabled:*ui.busy.read(), onclick:move |_| ui.pick_as(true, FolderAction::Receive(filter())), "選び直す" }
+                }
+            }
+            p { class:"path", "{path}" }
+        }
         div { class:"segmented", role:"group", aria_label:"接続する機器",
             for (kind, label, glyph) in [(Method::Qr,"スマホと QR","qr"),(Method::Code,"PC とコード","code")] {
                 button { class: if method()==kind {"selected"} else {""}, onclick: move |_| method.set(kind), {icon(glyph)} "{label}" }
@@ -255,7 +345,7 @@ fn Connect(id: String) -> Element {
             h3 { "待ち受け側のコード" }
             input { class:"code", aria_label:"4 文字のコード", maxlength:4, placeholder:"AB12", autocomplete:"off", spellcheck: false,
                 value:"{code}", oninput:move |e| code.set(e.value().chars().filter(|c| c.is_ascii_alphanumeric()).take(4).collect::<String>().to_ascii_uppercase()) }
-            p { class:"hint", "同期方向は待ち受け側の設定を使う。自分の PC のコードだけを入力する。" }
+            p { class:"hint", "同期方向は待ち受け側で設定。送信・双方向なら保存先の既存ファイルも送る。" }
         } else {
             h3 { "同期方向" }
             select { aria_label:"同期方向", onchange: move |e| mode.set(match e.value().as_str(){
@@ -266,12 +356,15 @@ fn Connect(id: String) -> Element {
                 option { value:"recv", selected:mode()==Direction::Pc, "この PC で受信" }
             }
         }
-        button { class:"primary full", disabled:(joining && code.read().len()!=4) || (wired && selected.read().is_empty()),
+        FilterOption { enabled:filter }
+        button { class:"primary full", disabled:*ui.busy.read() || (joining && code.read().len()!=4) || (wired && selected.read().is_empty()),
             onclick:move |_| {
+                let mut candidate = dest.clone();
+                candidate.item.gitignore = filter();
                 let result=if joining {
-                    ui.engine.join(&id,code())
+                    ui.engine.join_target(candidate,code())
                 } else {
-                    ui.engine.offer(&id,method(), mode(),if wired {Some(selected())} else {None})
+                    ui.engine.offer_target(candidate,method(), mode(),if wired {Some(selected())} else {None})
                 };
                 match result {
                     Ok(()) => { ui.refresh(); ui.modal.set(Modal::Pair); }
@@ -305,7 +398,7 @@ fn Pair() -> Element {
                             else { p { "スマホの N2K で QR を読み取り、次の QR が表示されるまでカメラを向けたままにする。" } }
                         } else {
                             div { class:"code output", "{value}" }
-                            p { "もう一方の PC で同期対象を開き、「機器を追加」から「PC とコード」→「接続する」を選ぶ。" }
+                            p { "もう一方の PC で「受信先を指定」を選び、このコードを入力する。" }
                             if *tries>0 { p { class:"warn", "コードが一致しない。あと {3-tries} 回" } }
                         }
                         Countdown { expires:*expires }

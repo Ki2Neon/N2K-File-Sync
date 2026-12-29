@@ -6,9 +6,12 @@ mod scheduler;
 #[cfg(all(test, not(target_os = "android")))]
 #[path = "tests.rs"]
 mod tests;
+mod watch;
 
 use crate::{
-    data::{Binding, Direction, Entry, Link, Profile, Settings, Target, Totals, random_hex},
+    data::{
+        Binding, Direction, Entry, Features, Link, Profile, Settings, Target, Totals, random_hex,
+    },
     lan,
     platform::{self, Platform},
 };
@@ -67,6 +70,7 @@ pub struct Status {
     pub pair: PairView,
     pub requests: HashSet<String>,
     pub issue: String,
+    pub watch_issue: String,
     errors: HashMap<Key, String>,
     waiting: HashSet<Key>,
 }
@@ -115,9 +119,32 @@ impl Control {
     }
 }
 
+/// Keep a destination and any filter change provisional until the authenticated
+/// registration completes. A missing prior setting denotes a new target.
+#[derive(Clone, PartialEq)]
+pub struct PairTarget {
+    pub item: Target,
+    previous_filter: Option<bool>,
+}
+
+impl PairTarget {
+    pub fn existing(item: Target) -> Self {
+        Self {
+            previous_filter: Some(item.gitignore),
+            item,
+        }
+    }
+    fn new(item: Target) -> Self {
+        Self {
+            item,
+            previous_filter: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Ticket {
-    id: String,
+    target: PairTarget,
     handle: String,
     secret: String,
     direction: Direction,
@@ -138,12 +165,18 @@ struct Pairing {
     staging: Option<String>,
     #[cfg(any(target_os = "android", test))]
     scans: Option<std::sync::mpsc::SyncSender<String>>,
+    #[cfg(any(target_os = "android", test))]
+    inbox_filter: bool,
 }
 
 #[derive(Default)]
 struct Schedule {
     next: HashMap<Key, Instant>,
     requested: HashMap<Key, Instant>,
+    // Distinct from a manual request: never overrides pause or background settings.
+    dirty: HashSet<Key>,
+    #[cfg(any(target_os = "android", test))]
+    usb_watch: protocol::UsbWatch,
     probe: HashMap<(String, u16), Instant>,
     failures: HashMap<Key, u32>,
 }
@@ -177,7 +210,8 @@ pub struct Engine {
     inner: Mutex<Inner>,
     transfer: Mutex<()>,
     changes: tokio::sync::watch::Sender<()>,
-    workers: [OnceLock<thread::Thread>; 2],
+    workers: [OnceLock<thread::Thread>; 3],
+    watch_revision: AtomicUsize,
     handshakes: AtomicUsize,
     #[cfg(test)]
     stopped: AtomicBool,
@@ -199,6 +233,13 @@ pub fn engine() -> Result<&'static Arc<Engine>> {
                 port
             };
             let engine = Engine::new(info, port)?;
+            // Process death during an Android picker confirmation or QR scan
+            // can bypass the provisional grant's normal cleanup. Only reconcile
+            // after a successful settings load, outside legacy migration.
+            #[cfg(target_os = "android")]
+            if !engine.settings().migrated {
+                let _ = engine.retain_folders();
+            }
             engine.start();
             Ok(engine)
         };
@@ -236,6 +277,7 @@ impl Engine {
             _lock: lock,
             changes: tokio::sync::watch::channel(()).0,
             workers: Default::default(),
+            watch_revision: AtomicUsize::new(1),
             transfer: Mutex::new(()),
             handshakes: AtomicUsize::new(0),
             inner: Mutex::new(Inner {
@@ -316,14 +358,17 @@ impl Engine {
         }
         next.save(&self.platform.state)?;
         let previous = std::mem::replace(&mut state.prefs, next);
+        self.invalidate_watches();
         if previous.resident != state.prefs.resident
             || previous.wifi_only != state.prefs.wifi_only
             || previous.interval != state.prefs.interval
+            || previous.instant != state.prefs.instant
         {
             state.schedule.next.clear();
             state.schedule.probe.clear();
             if !state.prefs.resident {
                 state.schedule.requested.clear();
+                state.schedule.dirty.clear();
                 if let Some((_, ctl)) = &state.task {
                     ctl.cancel();
                 }
@@ -331,6 +376,9 @@ impl Engine {
                     ctl.cancel();
                 }
             }
+        }
+        if state.prefs.resident && (!previous.resident || previous.instant != state.prefs.instant) {
+            state.mark_changed(None);
         }
         self.publish();
         #[cfg(target_os = "android")]
@@ -357,6 +405,8 @@ impl Engine {
             state.status.issue = e.to_string();
         }
         state.schedule.requested.clear();
+        state.schedule.dirty.clear();
+        self.invalidate_watches();
         if let Some((_, ctl)) = &state.task {
             ctl.cancel();
         }
@@ -369,6 +419,7 @@ impl Engine {
     #[cfg(target_os = "android")]
     pub fn wake(&self) {
         let mut state = self.inner();
+        self.invalidate_watches();
         state.last_usb_check = None;
         state.schedule.probe.clear();
         for t in state.schedule.next.values_mut() {
@@ -389,15 +440,43 @@ impl Engine {
         platform::retain_folders(&uris)
     }
 
+    pub fn destination(&self, profile: Profile, filter: bool) -> Result<PairTarget> {
+        let item = Target::create(&self.live_platform()?, profile)?;
+        ensure!(item.directory(), "受信先のフォルダーを選択する");
+        let mut dest = match self
+            .settings()
+            .targets
+            .into_iter()
+            // A destination picked as a folder is not a request to relay a
+            // particular file previously saved under it. Defer overlap checks
+            // until the peer has supplied the optional single-file name.
+            .find(|t| t.directory() && t.scope == item.scope)
+        {
+            Some(existing) => PairTarget::existing(existing),
+            None => PairTarget::new(item),
+        };
+        // A new request can opt into stronger filtering without silently
+        // disabling the policy of a folder that is already in use.
+        dest.item.gitignore |= filter;
+        Ok(dest)
+    }
+
+    /// An explicit destination may already exist. Reuse the registered item
+    /// without silently resetting its filter or single-file restriction.
     pub fn add(&self, profile: Profile) -> Result<String> {
         let target = Target::create(&self.live_platform()?, profile)?;
         let mut id = target.id.clone();
         self.edit(|prefs| {
-            if let Some(old) = prefs.targets.iter_mut().find(|t| t.scope == target.scope) {
+            if let Some(old) = prefs
+                .targets
+                .iter_mut()
+                .find(|t| t.scope == target.scope && t.profile.selected == target.profile.selected)
+            {
                 id = old.id.clone();
                 old.profile.root = target.profile.root;
                 old.profile.tree_uri = target.profile.tree_uri;
             } else {
+                prefs.check_destination(&target, None)?;
                 prefs.targets.push(target);
             }
             Ok(())
@@ -405,6 +484,96 @@ impl Engine {
         #[cfg(target_os = "android")]
         self.retain_folders()?;
         Ok(id)
+    }
+
+    pub fn set_gitignore(&self, id: &str, enabled: bool) -> Result<()> {
+        self.edit_checked(|prefs, active| {
+            let target = prefs.target_mut(id)?;
+            if enabled == target.gitignore {
+                return Ok(());
+            }
+            ensure!(
+                active.is_none_or(|(t, _)| t != id),
+                "同期の完了後に .gitignore の設定を変更する"
+            );
+            target.gitignore = enabled;
+            Ok(())
+        })?;
+        self.inner().mark_changed(Some(id));
+        self.publish();
+        Ok(())
+    }
+
+    pub fn open_folder(&self, id: &str) -> Result<()> {
+        let target = self.inner().prefs.target(id)?.clone();
+        let (folder, _) = target.folder()?;
+        if let Some(uri) = target.profile.tree_uri.as_deref() {
+            target.validate(&self.live_platform()?)?;
+            return platform::open_folder(&target.location()?, Some(uri));
+        }
+        let expected = if target.scope.directory {
+            target.scope.resolved.as_path()
+        } else {
+            target
+                .scope
+                .resolved
+                .parent()
+                .context("保存先が見つからない")?
+        };
+        ensure!(
+            folder
+                .canonicalize()
+                .context("保存先のフォルダーが見つからない")?
+                == expected,
+            "参照先が変わったため開けない。保存先を確認する"
+        );
+        platform::open_folder(folder, None)
+    }
+
+    /// Change a local destination after explicit confirmation. Never move or
+    /// delete files. The sync engine keys history by both roots, so the new
+    /// folder gets a first reconciliation, including conflict preservation.
+    pub fn relocate(&self, before: &Target, mut profile: Profile) -> Result<()> {
+        let id = &before.id;
+        profile.selected = (!before.directory()).then(|| before.label());
+        let candidate = Target::create(&self.live_platform()?, profile)?;
+        ensure!(candidate.scope.directory, "保存先のフォルダーを選択する");
+        self.edit_checked(|prefs, active| {
+            ensure!(
+                active.is_none_or(|(t, _)| t != id),
+                "同期の完了後に保存先を変更する"
+            );
+            let old = prefs.target(id)?;
+            ensure!(
+                old.scope == before.scope
+                    && old.profile.selected == before.profile.selected
+                    && old.devices.len() == before.devices.len()
+                    && old.devices.iter().all(|b| before
+                        .binding(&b.peer)
+                        .is_some_and(|prev| prev.grant == b.grant)),
+                "同期対象の登録が変わった。保存先を選び直す"
+            );
+            prefs.check_destination(&candidate, Some(id))?;
+            let target = prefs.target_mut(id)?;
+            if target.scope == candidate.scope
+                && target.profile.selected == candidate.profile.selected
+            {
+                return Ok(());
+            }
+            target.profile = candidate.profile;
+            target.scope = candidate.scope;
+            for b in &mut target.devices {
+                b.last = None;
+                b.excluded = false;
+            }
+            Ok(())
+        })?;
+        self.stop_matching(id, None);
+        self.inner().mark_changed(Some(id));
+        self.publish();
+        #[cfg(target_os = "android")]
+        self.retain_folders()?;
+        Ok(())
     }
 
     pub fn request(&self, id: &str) -> Result<()> {
@@ -473,6 +642,7 @@ impl Engine {
             usb.cancel();
         }
         state.schedule.requested.retain(|k, _| !matches(k));
+        state.schedule.dirty.retain(|k| !matches(k));
         state.schedule.failures.retain(|k, _| !matches(k));
         state.status.waiting.retain(|k| !matches(k));
         state.status.errors.retain(|k, _| !matches(k));
@@ -496,6 +666,10 @@ impl Engine {
             Ok(())
         })?;
         self.stop_matching(id, peer);
+        if enabled {
+            self.inner().mark_links(Some(id), peer, false);
+            self.publish();
+        }
         Ok(())
     }
     pub fn remove(&self, id: &str, peer: Option<&str>) -> Result<()> {

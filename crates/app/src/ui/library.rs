@@ -186,8 +186,17 @@ pub(super) fn Preferences() -> Element {
                         onclick:move |_| { ui.change(|p| { p.resident = !resident; Ok(()) }); }, i {} }
                 }
                 div { class:"row preference",
+                    {icon("pulse")}
+                    div { class:"grow",
+                        strong { "変更時にすぐ同期" }
+                        p { class:"sub", "片方でオンにすると双方の変更を検知" }
+                    }
+                    button { class:"toggle", role:"switch", aria_label:"変更時にすぐ同期", aria_checked:"{prefs.instant}", disabled:!resident,
+                        onclick:move |_| { ui.change(|p| { p.instant = !p.instant; Ok(()) }); }, i {} }
+                }
+                div { class:"row preference",
                     {icon("clock")}
-                    label { class:"grow", r#for:"interval", strong { "変更を確認する間隔" } }
+                    label { class:"grow", r#for:"interval", strong { if prefs.instant { "定期確認の間隔" } else { "変更を確認する間隔" } } }
                     select { id:"interval", disabled:!resident, value:"{prefs.interval}",
                         onchange:move |e| if let Ok(secs)=e.value().parse() { ui.change(|p| {p.interval=secs;Ok(())}); },
                         for (sec,name) in [(10,"10 秒"),(30,"30 秒"),(60,"1 分"),(300,"5 分"),(900,"15 分")] {

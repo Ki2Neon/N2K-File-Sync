@@ -17,6 +17,8 @@ use tokio::sync::broadcast;
 
 use super::Platform;
 
+mod folders;
+pub use folders::{FolderMonitor, open_folder};
 mod tree;
 pub use tree::{
     choose_folder, finish_folder, open_tree, retain_folders, take_folder_result, tree_label,

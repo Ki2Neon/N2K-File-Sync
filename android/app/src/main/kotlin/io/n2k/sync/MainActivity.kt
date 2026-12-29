@@ -17,6 +17,7 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
@@ -273,6 +274,18 @@ class MainActivity : WryActivity() {
     }
 
     fun minimize() = runOnUiThread { moveTaskToBack(true) }
+
+    fun openFolder(path: String, grant: String) {
+        val folderIntent = device.folderIntent(path, grant)
+        runOnUiThread {
+            if (!resumed || isDestroyed) return@runOnUiThread
+            try {
+                startActivity(folderIntent)
+            } catch (_: Exception) {
+                Toast.makeText(this, "この場所に対応するファイル管理アプリを開けない。", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     fun keepScreen(active: Boolean) = runOnUiThread {
         if (active) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

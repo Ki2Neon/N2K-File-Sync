@@ -70,15 +70,10 @@ impl Root {
         } else {
             (canonical.as_path(), None)
         };
-        let dir = Dir::open_ambient_dir(path, ambient_authority())?;
         Ok(Self {
             id: *blake3::hash(canonical.as_os_str().as_encoded_bytes()).as_bytes(),
             selection,
-            base: Arc::new(Folder::Native(NativeFolder {
-                dir,
-                #[cfg(windows)]
-                path: path.to_owned(),
-            })),
+            base: Arc::new(Folder::native(path)?),
         })
     }
 
@@ -100,13 +95,17 @@ impl Root {
 
     pub fn parent<'a>(&self, path: &'a str) -> Result<(Arc<Folder>, &'a str)> {
         let (parent, name) = names::split(path);
+        Ok((self.directory(parent)?, name))
+    }
+
+    pub fn directory(&self, parent: &str) -> Result<Arc<Folder>> {
         let mut dir = self.base.clone();
         if !parent.is_empty() {
             for component in parent.split('/') {
                 dir = dir.child(component)?;
             }
         }
-        Ok((dir, name))
+        Ok(dir)
     }
 }
 
@@ -118,13 +117,35 @@ pub enum Folder {
 pub struct NativeFolder {
     dir: Dir,
     // cap-std holds Windows directories without FILE_SHARE_DELETE. Keep the
-    // handle alive while persisting a tempfile in this same directory.
-    #[cfg(windows)]
+    // handle alive while persisting a tempfile in this same directory. The
+    // canonical path also locates a containing Git repository.
     path: std::path::PathBuf,
 }
 
-impl Folder {
-    pub fn visit(&self, mut visit: impl FnMut(String, bool) -> Result<()>) -> Result<()> {
+/// Native entries are streamed. On Android reuse the same provider query
+/// to locate .gitignore and enumerate ordinary files in a directory.
+pub enum Listing<'a> {
+    Native(&'a NativeFolder),
+    Documents(Vec<(String, bool)>),
+}
+
+impl Listing<'_> {
+    pub fn has_rules(&self) -> Result<bool> {
+        match self {
+            Self::Native(folder) => match folder.dir.symlink_metadata(".gitignore") {
+                Ok(md) => Ok(!md.is_dir()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e.into()),
+            },
+            Self::Documents(entries) => Ok(entries
+                .iter()
+                .any(|(name, dir)| name == ".gitignore" && !dir)),
+        }
+    }
+
+    // None denotes a link or unsupported entry. Only the filter may skip it,
+    // before following any component or opening a file.
+    pub fn visit(self, mut visit: impl FnMut(String, Option<bool>) -> Result<()>) -> Result<()> {
         match self {
             Self::Native(folder) => {
                 for entry in folder.dir.entries()? {
@@ -134,20 +155,47 @@ impl Folder {
                         .into_string()
                         .map_err(|_| anyhow::anyhow!("UTF-8 以外のファイル名を検出"))?;
                     let ty = entry.file_type()?;
-                    ensure!(
-                        ty.is_dir() || ty.is_file(),
-                        "リンクや特殊ファイルは同期できない {name}"
-                    );
-                    visit(name, ty.is_dir())?;
+                    visit(name, (ty.is_dir() || ty.is_file()).then(|| ty.is_dir()))?;
                 }
             }
-            Self::Documents(folder) => {
-                for (name, directory) in folder.entries()? {
-                    visit(name, directory)?;
+            Self::Documents(entries) => {
+                for (name, directory) in entries {
+                    visit(name, Some(directory))?;
                 }
             }
         }
         Ok(())
+    }
+}
+
+impl Folder {
+    pub fn native(path: &Path) -> Result<Self> {
+        Ok(Self::Native(NativeFolder {
+            dir: Dir::open_ambient_dir(path, ambient_authority())?,
+            path: path.to_owned(),
+        }))
+    }
+
+    pub fn native_path(&self) -> Option<&Path> {
+        match self {
+            Self::Native(folder) => Some(&folder.path),
+            Self::Documents(_) => None,
+        }
+    }
+
+    pub fn listing(&self) -> Result<Listing<'_>> {
+        Ok(match self {
+            Self::Native(folder) => Listing::Native(folder),
+            Self::Documents(folder) => Listing::Documents(folder.entries()?),
+        })
+    }
+
+    /// Check for a newly created rule file without rebuilding the whole listing.
+    pub fn has_gitignore(&self) -> Result<bool> {
+        match self {
+            Self::Native(folder) => Listing::Native(folder).has_rules(),
+            Self::Documents(folder) => folder.has_gitignore(),
+        }
     }
 
     pub fn child(&self, name: &str) -> Result<Arc<Self>> {
@@ -166,7 +214,6 @@ impl Folder {
         }
         Ok(Arc::new(Self::Native(NativeFolder {
             dir,
-            #[cfg(windows)]
             path: folder.path.join(name),
         })))
     }
@@ -206,12 +253,14 @@ impl Folder {
         }
         Ok(file)
     }
+}
 
+impl Listing<'_> {
     /// Find an exact single name even on a case-insensitive filesystem. Do
     /// not accept an 8.3 alias for a different local file.
     pub fn selected(&self, name: &str) -> Result<bool> {
         let dir = match self {
-            Self::Documents(folder) => return folder.selected(name),
+            Self::Documents(entries) => return DocumentFolder::selected(entries, name),
             Self::Native(folder) => &folder.dir,
         };
         match dir.symlink_metadata(name) {

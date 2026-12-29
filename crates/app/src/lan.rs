@@ -2,7 +2,7 @@
 //! Neither the four-character code nor the persistent host ID goes on UDP.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::ErrorKind,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
     sync::Mutex,
@@ -12,6 +12,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use if_addrs::{IfAddr, Ifv4Addr};
 use socket2::{Domain, Protocol, Socket, Type};
+mod changes;
+pub use changes::{ChangeClient, Routes, Subscriptions};
 
 pub const DEFAULT_PORT: u16 = 38765;
 // All packets are the same size: kind, 16 random bytes and 32 bytes of data.
@@ -290,11 +292,29 @@ impl Listener {
         })
     }
 
+    #[cfg(test)]
     pub fn poll(
         &self,
         host_id: &str,
         code_ticket: Option<&str>,
         wanted: bool,
+    ) -> Result<Option<(TcpStream, SocketAddrV4)>> {
+        self.poll_with_changes(
+            host_id,
+            code_ticket,
+            wanted,
+            &HashMap::new(),
+            &mut Subscriptions::default(),
+        )
+    }
+
+    pub fn poll_with_changes(
+        &self,
+        host_id: &str,
+        code_ticket: Option<&str>,
+        wanted: bool,
+        grants: &HashMap<String, bool>,
+        subscriptions: &mut Subscriptions,
     ) -> Result<Option<(TcpStream, SocketAddrV4)>> {
         let mut bindings = self
             .bindings
@@ -309,12 +329,16 @@ impl Listener {
             let Ok((n, SocketAddr::V4(from))) = self.udp.recv_from(&mut buf) else {
                 break;
             };
-            if bindings.on_link(*from.ip())
-                && let Some(response) = answer(&buf[..n], host_id, code_ticket, wanted)
-            {
+            if !bindings.on_link(*from.ip()) {
+                continue;
+            }
+            if let Some(response) = answer(&buf[..n], host_id, code_ticket, wanted) {
                 let _ = self.udp.send_to(&response, from);
+            } else {
+                subscriptions.accept(&self.udp, from, &buf[..n], grants);
             }
         }
+        subscriptions.dispatch(&self.udp, grants);
         for (_, tcp) in bindings.tcp.values() {
             match tcp.accept() {
                 Ok((stream, SocketAddr::V4(peer))) if local(*peer.ip()) => {

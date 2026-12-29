@@ -127,6 +127,8 @@ struct Offer {
     label: String,
     directory: bool,
     direction: Direction,
+    #[serde(default)]
+    features: Option<Features>,
 }
 #[derive(Serialize, Deserialize)]
 struct Accept {
@@ -134,6 +136,8 @@ struct Accept {
     grant: String,
     mobile: bool,
     file: Option<String>,
+    #[serde(default)]
+    features: Option<Features>,
 }
 
 /// Neither endpoint publishes the new binding until both have a flushed
@@ -174,13 +178,15 @@ impl Engine {
             expires: Instant::now() + INVITE_LIFETIME,
             #[cfg(any(target_os = "android", test))]
             scans: None,
+            #[cfg(any(target_os = "android", test))]
+            inbox_filter: false,
         });
         data.status.pair = view;
         self.publish();
         Ok(control)
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(test, not(target_os = "android")))]
     pub fn offer(
         &self,
         id: &str,
@@ -188,8 +194,23 @@ impl Engine {
         direction: Direction,
         usb_id: Option<String>,
     ) -> Result<()> {
-        let target = self.settings().target(id)?.clone();
-        ensure!(target.enabled, "一時停止を解除してから機器を追加する");
+        self.offer_target(
+            PairTarget::existing(self.settings().target(id)?.clone()),
+            method,
+            direction,
+            usb_id,
+        )
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn offer_target(
+        &self,
+        target: PairTarget,
+        method: Method,
+        direction: Direction,
+        usb_id: Option<String>,
+    ) -> Result<()> {
+        ensure!(target.item.enabled, "一時停止を解除してから機器を追加する");
         ensure!(
             usb_id.is_none() || method == Method::Qr,
             "USB は QR で登録する"
@@ -219,7 +240,7 @@ impl Engine {
             Method::Qr => qr1(&self.id, &handle, &secret, link, self.port),
         };
         let ticket = Ticket {
-            id: id.to_owned(),
+            target,
             handle,
             secret,
             direction,
@@ -243,15 +264,22 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(test, not(target_os = "android")))]
     pub fn join(self: &Arc<Self>, id: &str, code: String) -> Result<()> {
+        self.join_target(
+            PairTarget::existing(self.settings().target(id)?.clone()),
+            code,
+        )
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn join_target(self: &Arc<Self>, target: PairTarget, code: String) -> Result<()> {
         let code = code.to_ascii_uppercase();
         ensure!(
             code.len() == 4 && code.bytes().all(|b| b.is_ascii_alphanumeric()),
             "半角英数字 4 文字を入力"
         );
-        let target = self.settings().target(id)?.clone();
-        ensure!(target.enabled, "一時停止中の同期対象");
+        ensure!(target.item.enabled, "一時停止中の同期対象");
         let control = self.begin(None, PairView::Joining("同じ LAN 上の PC を検索中…".into()))?;
         let engine = self.clone();
         thread::spawn(move || {
@@ -264,8 +292,8 @@ impl Engine {
     }
 
     #[cfg(not(target_os = "android"))]
-    fn join_code(&self, target: Target, code: String, control: &Control) -> Result<()> {
-        target.validate(&self.live_platform()?)?;
+    fn join_code(&self, target: PairTarget, code: String, control: &Control) -> Result<()> {
+        target.item.validate(&self.live_platform()?)?;
         let mut found = lan::discover(self.port, false, None)?;
         found.retain(|f| is_hex(&f.ticket, 32));
 
@@ -309,11 +337,35 @@ impl Engine {
 
     #[cfg(any(target_os = "android", test))]
     pub fn scan(self: &Arc<Self>, id: Option<String>) -> Result<()> {
+        self.scan_with_filter(id, false)
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub fn scan_with_filter(
+        self: &Arc<Self>,
+        id: Option<String>,
+        inbox_filter: bool,
+    ) -> Result<()> {
         let target = id
-            .map(|id| self.settings().target(&id).cloned())
+            .map(|id| {
+                self.settings()
+                    .target(&id)
+                    .cloned()
+                    .map(PairTarget::existing)
+            })
             .transpose()?;
+        self.scan_target(target, inbox_filter, None)
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub fn scan_target(
+        self: &Arc<Self>,
+        target: Option<PairTarget>,
+        inbox_filter: bool,
+        held: Option<String>,
+    ) -> Result<()> {
         ensure!(
-            target.as_ref().is_none_or(|t| t.enabled),
+            target.as_ref().is_none_or(|t| t.item.enabled),
             "一時停止を解除してから登録する"
         );
         let control = self.begin(
@@ -321,11 +373,16 @@ impl Engine {
             PairView::Joining("PC に表示された QR コードを読み取る".into()),
         )?;
         let (tx, rx) = mpsc::sync_channel(2);
-        self.inner()
-            .pair
-            .as_mut()
-            .context("登録が中止された")?
-            .scans = Some(tx);
+        {
+            let mut state = self.inner();
+            let pair = state
+                .pair
+                .as_mut()
+                .filter(|p| p.control.same(&control))
+                .context("登録が中止された")?;
+            pair.scans = Some(tx);
+            pair.inbox_filter = inbox_filter;
+        }
         #[cfg(target_os = "android")]
         if let Err(e) = platform::scan_start() {
             self.cancel_pair();
@@ -334,6 +391,15 @@ impl Engine {
         let engine = self.clone();
         thread::spawn(move || {
             let result = engine.read_invite(target, &control, rx);
+            // The SAF grant is protected while the scanner is active. On
+            // cancellation or failure retain only previously registered roots.
+            #[cfg(target_os = "android")]
+            if let Some(uri) = held {
+                let _ = platform::finish_folder(&uri);
+                let _ = engine.retain_folders();
+            }
+            #[cfg(not(target_os = "android"))]
+            let _ = held;
             if let Err(e) = result
                 && control.check().is_ok()
             {
@@ -362,7 +428,7 @@ impl Engine {
     #[cfg(any(target_os = "android", test))]
     fn read_invite(
         &self,
-        target: Option<Target>,
+        target: Option<PairTarget>,
         control: &Control,
         rx: Receiver<String>,
     ) -> Result<()> {
@@ -377,7 +443,7 @@ impl Engine {
         let invite = Invite::parse(&scan()?)?;
         ensure!(invite.id != self.id, "同じ機器には接続できない");
         if let Some(t) = &target {
-            t.validate(&self.live_platform()?)?;
+            t.item.validate(&self.live_platform()?)?;
         }
         let confirm = || {
             #[cfg(target_os = "android")]
@@ -555,20 +621,26 @@ impl Engine {
         }
         control.check()?;
         control.timeout(60)?;
-        let mut target = self.settings().target(&ticket.id)?.clone();
+        let mut target = ticket.target.item.clone();
         target.validate(&self.live_platform()?)?;
         let grant = random_hex(16)?;
+        let local = target.features(self.inner().prefs.instant);
         send(
             session,
             &Offer {
-                id: ticket.id.clone(),
+                id: target.id.clone(),
                 grant: grant.clone(),
                 label: target.label(),
                 directory: target.directory(),
                 direction: ticket.direction,
+                features: Some(local),
             },
         )?;
         let guest: Accept = read(session)?;
+        ensure!(
+            !target.gitignore || guest.features.is_some(),
+            "相手の N2K を更新してから .gitignore を使用する"
+        );
         ensure!(
             is_hex(&guest.id, 32) && guest.grant == grant,
             "相手の登録内容が不正"
@@ -588,10 +660,13 @@ impl Engine {
             address: addr.map(|a| a.ip().to_string()).unwrap_or_default(),
             port: self.port,
             usb_key: ticket.usb_key.clone(),
+            remote_features: guest.features,
+            excluded: false,
             enabled: true,
             last: None,
         };
-        let pending = self.stage_registration(control, &target, binding, false)?;
+        let pending =
+            self.stage_registration(control, &target, binding, ticket.target.previous_filter)?;
         send(session, &guest.grant)?;
         session.finish()?;
         self.registered(control, pending, &session.peer)
@@ -600,7 +675,7 @@ impl Engine {
     fn guest_register<S: Read + Write>(
         &self,
         session: &mut Session<S>,
-        target: Option<Target>,
+        target: Option<PairTarget>,
         addr: Option<SocketAddrV4>,
         mobile: bool,
         control: &Control,
@@ -617,22 +692,47 @@ impl Engine {
             t.binding(&session.peer.id)
                 .is_some_and(|b| b.remote == offer.id)
         });
-        if let (Some(previous), Some(chosen)) = (&existing, &target) {
-            ensure!(
-                previous.id == chosen.id,
-                "この PC の同期先は別の項目に登録済み。先にその機器の登録を解除する"
-            );
-        }
-        let target = target.or(existing);
-        let new = target.is_none();
         if !offer.directory {
             n2k_sync::validate_file_name(&offer.label)?;
         }
-        let mut inbox = NewInbox::default();
-        let mut target = match target {
-            Some(t) => t,
-            None => self.inbox_target(&offer.label, &mut inbox)?,
+        let target = match (existing, target) {
+            (Some(previous), Some(chosen)) if previous.id != chosen.item.id => {
+                // Only an exact re-scan of the same single-file link may
+                // claim an existing selection through the folder picker.
+                ensure!(
+                    chosen.previous_filter.is_none()
+                        && previous.scope == chosen.item.scope
+                        && !offer.directory
+                        && previous.profile.selected.as_deref() == Some(offer.label.as_str()),
+                    "この PC の同期先は別の項目に登録済み。項目の詳細から保存先を変更する"
+                );
+                let mut pending = PairTarget::existing(previous);
+                pending.item.gitignore |= chosen.item.gitignore;
+                Some(pending)
+            }
+            (Some(previous), None) => Some(PairTarget::existing(previous)),
+            (_, chosen) => chosen,
         };
+        let mut inbox = NewInbox::default();
+        let PairTarget {
+            item: mut target,
+            previous_filter,
+        } = match target {
+            Some(t) => t,
+            None => PairTarget::new(self.inbox_target(&offer.label, &mut inbox)?),
+        };
+        #[cfg(any(target_os = "android", test))]
+        {
+            target.gitignore |= self
+                .inner()
+                .pair
+                .as_ref()
+                .is_some_and(|p| p.control.same(control) && p.inbox_filter);
+        }
+        ensure!(
+            !target.gitignore || offer.features.is_some(),
+            "相手の N2K を更新してから .gitignore を使用する"
+        );
         target.validate(&self.live_platform()?)?;
         ensure!(target.enabled, "同期対象が一時停止中");
         check_mapping(&target, &session.peer.id, &offer.id)?;
@@ -645,6 +745,7 @@ impl Engine {
             grant: offer.grant.clone(),
             mobile,
             file: (!target.directory()).then(|| target.label()),
+            features: Some(target.features(self.inner().prefs.instant)),
         };
         let binding = Binding {
             peer: session.peer.id.clone(),
@@ -658,10 +759,12 @@ impl Engine {
             address: addr.map(|a| a.ip().to_string()).unwrap_or_default(),
             port: addr.map(|a| a.port()).unwrap_or(self.port),
             usb_key: None,
+            remote_features: offer.features,
+            excluded: false,
             enabled: true,
             last: None,
         };
-        let pending = self.stage_registration(control, &target, binding, new)?;
+        let pending = self.stage_registration(control, &target, binding, previous_filter)?;
         send(session, &accept)?;
         let receipt: String = read(session)?;
         ensure!(receipt == accept.grant, "相手の登録が完了していない");
@@ -717,7 +820,7 @@ impl Engine {
         control: &Control,
         target: &Target,
         binding: Binding,
-        new: bool,
+        previous_filter: Option<bool>,
     ) -> Result<Registration> {
         let mut state = self.inner();
         let now = Instant::now();
@@ -740,25 +843,23 @@ impl Engine {
         let before = state.prefs.clone();
         drop(state);
         let mut prefs = before.clone();
-        if new {
-            for other in &prefs.targets {
-                ensure!(
-                    !other.contains_folder(&target.scope.resolved)?,
-                    "ほかの同期対象と保存先が重複している"
-                );
-            }
-            ensure!(
-                !prefs.targets.iter().any(|x| x.scope == target.scope),
-                "同じ場所が既に登録された"
-            );
+        // The final file restriction is now known. Re-check even for a
+        // previously added item, including one loaded from older settings.
+        prefs.check_destination(target, previous_filter.map(|_| target.id.as_str()))?;
+        if previous_filter.is_none() {
             prefs.targets.push(target.clone());
         }
         let current = prefs.target_mut(&target.id)?;
         ensure!(
-            current.enabled && current.scope == target.scope,
+            current.enabled
+                && current.scope == target.scope
+                && previous_filter.is_none_or(|previous| previous == current.gitignore)
+                && (current.profile.selected.is_none()
+                    || current.profile.selected == target.profile.selected),
             "同期対象の設定が変わった"
         );
         check_mapping(current, &binding.peer, &binding.remote)?;
+        current.gitignore = target.gitignore;
         if let Some(name) = &target.profile.selected {
             current.limit_to(name)?;
         }
@@ -785,6 +886,10 @@ impl Engine {
             next,
             staged,
         } = pending;
+        let updated = next.target(&id)?;
+        let filter_changed = before
+            .target(&id)
+            .is_ok_and(|t| t.gitignore != updated.gitignore);
         if before == data.prefs {
             staged.persist(self.platform.state.join("settings.json"))?;
             data.prefs = next;
@@ -797,25 +902,25 @@ impl Engine {
             );
             let mut prefs = data.prefs.clone();
             let updated = next.target(&id)?.clone();
+            prefs.check_destination(&updated, Some(&id))?;
             if let Ok(slot) = prefs.target_mut(&id) {
                 *slot = updated;
             } else {
-                for other in &prefs.targets {
-                    ensure!(
-                        !other.contains_folder(&updated.scope.resolved)?,
-                        "ほかの同期対象と保存先が重複している"
-                    );
-                }
                 prefs.targets.push(updated);
             }
             prefs.save(&self.platform.state)?;
             data.prefs = prefs;
+        }
+        if filter_changed {
+            data.mark_changed(Some(&id));
         }
         let key = (id.clone(), peer.id.clone());
         data.schedule
             .requested
             .insert(key.clone(), Instant::now() + REQUEST_LIFETIME);
         data.schedule.next.remove(&key);
+        data.schedule.dirty.remove(&key);
+        self.invalidate_watches();
         data.status.errors.remove(&key);
         data.status.waiting.remove(&key);
         data.last_usb_check = None;

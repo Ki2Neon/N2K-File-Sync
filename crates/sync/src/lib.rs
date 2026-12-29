@@ -5,6 +5,7 @@
 
 mod disk;
 mod documents;
+mod gitignore;
 mod history;
 mod manifest;
 mod names;
@@ -26,6 +27,7 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{disk::Root, history::History, plan::Plan, wire::Hello};
 pub use documents::{DocumentStage, DocumentTree};
+pub use gitignore::gitignore_ancestors;
 pub use names::component as validate_file_name;
 
 type Digest = [u8; 32];
@@ -54,6 +56,9 @@ pub struct Options {
     pub peer_id: String,
     pub is_host: bool,
     pub mode: Mode,
+    /// Limit both directions to paths allowed by both peers' .gitignore files.
+    /// Either peer can enable this. Both must understand filtered transfers.
+    pub gitignore: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +84,11 @@ pub struct Progress {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
+    /// A rule on either side excludes the selection itself (including a
+    /// single file). No manifest or file data was exchanged in this case.
+    pub excluded: bool,
+    /// A received rule file may change the set of approved paths on retry.
+    pub received_rules: bool,
     pub sent_files: u64,
     pub received_files: u64,
     pub skipped_files: u64,
@@ -101,6 +111,28 @@ struct Monitor<'a> {
 fn check(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "同期を中止した");
     Ok(())
+}
+
+struct Heartbeat<'a> {
+    last: Instant,
+    send: &'a mut dyn FnMut() -> Result<()>,
+}
+
+impl<'a> Heartbeat<'a> {
+    fn new(send: &'a mut dyn FnMut() -> Result<()>) -> Self {
+        Self {
+            last: Instant::now(),
+            send,
+        }
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        if self.last.elapsed() >= Duration::from_secs(15) {
+            (self.send)()?;
+            self.last = Instant::now();
+        }
+        Ok(())
+    }
 }
 
 impl<'a> Monitor<'a> {
@@ -226,17 +258,35 @@ fn run<S: Read + Write>(
         .context("相手と同期条件を交換できなかった")?;
     let selection = local.negotiate(&remote)?;
     let history = History::open(options, &local, &remote)?;
-    let mine = manifest::scan(&root, selection, &history, &mut monitor, || {
+    let filtered = local.gitignore || remote.gitignore;
+    let (approved, peer_approved, checks) = if filtered {
+        let Some((ours, theirs, checks)) =
+            gitignore::select(&mut stream, host, &root, selection, &mut monitor)?
+        else {
+            monitor.at(Phase::Finishing, "")?;
+            return Ok(Summary {
+                excluded: true,
+                ..Summary::default()
+            });
+        };
+        (Some(ours), Some(theirs), checks)
+    } else {
+        (None, None, gitignore::Checks::default())
+    };
+    let mine = manifest::scan(&root, selection, approved, &history, &mut monitor, || {
         wire::scan_status(&mut stream, host, false, cancel)
     })?;
     monitor.progress.completed_files = 0;
     monitor.at(Phase::Comparing, "")?;
+    checks.verify(&root, cancel, || {
+        wire::scan_status(&mut stream, host, false, cancel)
+    })?;
     wire::scan_status(&mut stream, host, true, cancel)?;
     let theirs = wire::exchange(
         &mut stream,
         host,
-        |w| wire::write_manifest(w, &mine, cancel),
-        |r| wire::read_manifest(r, selection, cancel),
+        |w| wire::write_manifest(w, &mine, filtered, cancel),
+        |r| wire::read_manifest(r, selection, peer_approved, cancel),
     )
     .context("ファイル一覧を交換できなかった")?;
     let (pc, guest) = if host {

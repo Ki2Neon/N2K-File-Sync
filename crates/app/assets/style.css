@@ -124,6 +124,20 @@ section>h2,.section-head{margin:0 2px 10px}
 .start p{margin:7px 0 0}
 .start button{margin-top:22px}
 .back{margin:-9px 0 14px -5px}
+.detail-nav{justify-content:space-between;margin:-8px 0 15px -5px}
+.open-folder{min-height:36px;padding-inline:14px;font-size:14px;color:var(--blue)}
+.open-folder .icon,.row-open .icon{width:17px;height:17px}
+.target-line{display:flex;align-items:center}
+.target-line .target{flex:1;min-width:0}
+.row-open{flex:none;margin:0 14px 0 0;gap:6px;padding:0 10px;font-size:13px}
+.target-settings .row{padding-block:15px}
+.new-path{margin:16px 0;padding:12px 14px;background:var(--inset);border-radius:11px;font-size:14px}
+.new-path .path{margin-top:4px}
+.pairing-path{margin-top:-5px}
+.pairing-path button{font-size:13px;min-height:28px}
+.pair-filter{border-top:1px solid var(--line);margin-top:20px;padding-top:15px;font-size:14px}
+.pair-filter .sub{font-size:12px}
+.receive-list{margin-top:18px}
 .title-block{gap:16px}
 .title-block .path{margin-top:4px}
 .controls{margin-top:22px}
@@ -191,6 +205,10 @@ dd{text-align:right;overflow-wrap:anywhere}
   .outline:not(:disabled):hover{border-color:var(--blue);color:var(--blue)}
 }
 @media(max-width:680px){
+  .row-open{display:none}
+  .detail-nav{margin-bottom:10px}
+  .open-folder{font-size:13px}
+  .target-settings+section,.target-settings{margin-top:16px}
   .wrap{padding-inline:18px}
   .bar{height:54px;gap:16px}
   .brand{font-size:17px;gap:7px}

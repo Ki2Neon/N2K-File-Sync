@@ -49,7 +49,8 @@ struct Selection {
     error: Option<String>,
 }
 
-pub fn take_folder_result() -> Result<Option<String>> {
+// None = no result yet, Some(None) = the user dismissed the system picker.
+pub fn take_folder_result() -> Result<Option<Option<String>>> {
     device(|env, app| {
         let result = env
             .call_method(app, "takeFolderResult", "()Ljava/lang/String;", &[])?
@@ -62,7 +63,7 @@ pub fn take_folder_result() -> Result<Option<String>> {
         if let Some(message) = error {
             bail!("{message}");
         }
-        Ok(uri)
+        Ok(Some(uri))
     })
 }
 
@@ -130,6 +131,20 @@ impl DocumentTree for AndroidTree {
                 .l()?;
             let json: String = env.get_string(&JString::from(value))?.into();
             Ok(serde_json::from_str(&json)?)
+        })
+    }
+
+    fn has_gitignore(&self, parent: &str) -> Result<bool> {
+        call(&self.0, |env, tree| {
+            let path = env.new_string(parent)?;
+            Ok(env
+                .call_method(
+                    tree,
+                    "hasGitignore",
+                    "(Ljava/lang/String;)Z",
+                    &[JValue::Object(&path)],
+                )?
+                .z()?)
         })
     }
 

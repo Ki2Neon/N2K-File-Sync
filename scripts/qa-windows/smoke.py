@@ -195,6 +195,141 @@ def picker(stack, directory):
     print("First folder, second file and native picker cancellation passed")
 
 
+def changes(stack, directory):
+    """Exercise the receiver path, not a pre-populated guest target."""
+    host = Device(stack, directory, "host", extra_targets=True)
+    receiver = Desktop(directory, "receiver")
+    stack.callback(receiver.dispose)
+    local = receiver.directory / "files"
+    one, two = local / "保存先 A", local / "保存先 B"
+    one.mkdir(parents=True)
+    two.mkdir()
+    # Keep the workspace's /target/ rule outside the receiver's test repository.
+    (local / ".git").mkdir()
+    config = receiver.directory / "state" / "settings.json"
+
+    def read():
+        return json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
+
+    def wait_for(check, message, timeout=9):
+        deadline = time.monotonic() + timeout
+        while not check():
+            if time.monotonic() >= deadline:
+                raise AssertionError(message)
+            time.sleep(0.08)
+
+    host_settings = json.loads(host.settings.read_text(encoding="utf-8"))
+    host_settings["interval"] = 900
+    host.settings.write_text(json.dumps(host_settings), encoding="utf-8")
+    (host.docs / ".git").mkdir()
+    (host.docs / ".gitignore").write_text("*.local\n!ok.local\n", encoding="utf-8")
+    (host.docs / "out.local").write_bytes(b"hidden")
+    (host.docs / "ok.local").write_bytes(b"delivered")
+    (one / "reverse.local").write_bytes(b"also hidden")
+
+    port = test_port()
+    host.start(port)
+    receiver.start(port)
+
+    def select(label):
+        receiver.ui("click", label)
+
+    host.click("設定", "変更時にすぐ同期")
+    assert json.loads(host.settings.read_text(encoding="utf-8"))["instant"]
+    host.click("同期", "作業資料", "機器を追加", "PC とコード", "コードを表示")
+    select("受信先を指定")
+    receiver.pick(two)
+    wait_for(lambda: receiver.ui("destination") == str(two), "receiver draft missing")
+    select("選び直す")
+    receiver.pick(one)
+    wait_for(lambda: receiver.ui("destination") == str(one), "receiver did not replace draft")
+    select("閉じる")
+    assert receiver.ui("home")["targets"] == 0 and not read().get("targets")
+    select("受信先を指定")
+    receiver.pick(one)
+    wait_for(lambda: receiver.ui("destination") == str(one), "new selection missing")
+    select(".gitignore を適用")
+    receiver.ui("enter", host.ui("code"))
+    wait_for(lambda: read().get("history"), "pairing or initial sync did not finish", 25)
+    current = read()["targets"][0]
+    assert current["gitignore"] and Path(current["profile"]["root"]) == one
+    grant = current["devices"][0]["grant"]
+    assert (one / "ok.local").read_bytes() == b"delivered"
+    assert not (one / "out.local").exists() and not (one / ".git").exists()
+    assert not (host.docs / "reverse.local").exists()
+    assert len(read()["targets"]) == 1
+    host.hide()
+    receiver.command("close")
+    receiver.expect_window(False)
+    (host.docs / "event.txt").write_bytes(b"live")
+    wait_for(lambda: (one / "event.txt").exists(), "missing host notification")
+    (one / "reply.txt").write_bytes(b"reply")
+    wait_for(lambda: (host.docs / "reply.txt").exists(), "missing receiver notification")
+    receiver.restore()
+    select(".gitignore を適用")
+    wait_for(lambda: (one / "out.local").exists(), "failed to turn off ignore")
+    wait_for(lambda: not host.bindings()[0]["remote_features"]["gitignore"], "peer still filtered")
+    select(".gitignore を適用")
+    wait_for(lambda: host.bindings()[0]["remote_features"]["gitignore"], "peer filter status")
+    select("保存先を変更")
+    receiver.pick(two)
+    select("キャンセル")
+    assert Path(read()["targets"][0]["profile"]["root"]) == one
+    select("保存先を変更")
+    receiver.pick(two)
+    receiver.ui("shot", "destination")
+    select("変更する")
+    wait_for(lambda: (two / "reply.txt").exists(), "new destination did not receive data")
+    changed = read()["targets"][0]
+    assert changed["gitignore"] and changed["devices"][0]["grant"] == grant
+    assert Path(changed["profile"]["root"]) == two
+    assert (one / "reply.txt").read_bytes() == (two / "reply.txt").read_bytes()
+    assert not (two / "out.local").exists()
+    (host.docs / "after.txt").write_bytes(b"after")
+    wait_for(lambda: (two / "after.txt").exists(), "new destination no longer monitored")
+    assert not (one / "after.txt").exists()
+    assert not receiver.ui("errors") and not host.ui("errors")
+    print("Destination selection, cancellation, instant updates, filters and relocation passed")
+
+
+def one_way(sender, receiver):
+    """A receiver can relax a local rule without writing to the sender."""
+    for device in (sender, receiver):
+        settings = json.loads(device.settings.read_text(encoding="utf-8"))
+        settings["interval"] = 900
+        device.settings.write_text(json.dumps(settings), encoding="utf-8")
+        (device.docs / ".git").mkdir()
+        (device.docs / "site").mkdir()
+    # The receiver's own ignore file must survive a one-way sync.
+    (receiver.docs / "site/.gitignore").write_text("/.gitignore\n*.local\n", encoding="utf-8")
+    (sender.docs / "site/build.local").write_bytes(b"initially ignored")
+    (sender.docs / "site/readme.md").write_bytes(b"initially visible")
+    port = test_port()
+    sender.start(port)
+    receiver.start(port)
+    sender.click("作業資料", "機器を追加", "PC とコード")
+    assert sender.ui("send-only") == "send"
+    sender.click("コードを表示")
+    receiver.click("設定", "変更時にすぐ同期", "同期", "作業資料", "機器を追加",
+                   "PC とコード", "接続する", ".gitignore を適用")
+    receiver.ui("enter", sender.ui("code"))
+    expect_copies(sender, receiver, ["site/readme.md", "a.bin"])
+    assert not (receiver.docs / "site/build.local").exists()
+    assert not (sender.docs / "b.bin").exists()
+    sender.hide()
+    receiver.hide()
+    # Move the entire directory outside the receiver. There may be no
+    # individual notification for the .gitignore inside.
+    (receiver.docs / "site").rename(receiver.directory / "moved")
+    expect_copies(sender, receiver, ["site/build.local", "site/readme.md"], timeout=9)
+    (receiver.docs / "private.txt").write_bytes(b"receiver-only")
+    (sender.docs / "site/next.md").write_bytes(b"one-way")
+    expect_copies(sender, receiver, ["site/next.md"], timeout=9)
+    assert not (sender.docs / "private.txt").exists()
+    assert (receiver.directory / "moved/.gitignore").exists()
+    print("Receive-only rule removal, immediate download and no reverse transfer passed")
+
+
 def bridge(a, b, c):
     port = test_port()
     a.start(port)
@@ -235,15 +370,22 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--bridge", action="store_true", help="run the three-device relay scenario")
     group.add_argument("--picker", action="store_true", help="exercise the Windows file dialogs")
+    group.add_argument("--changes", action="store_true", help="receive, filter, watch and change destinations")
+    group.add_argument("--one-way", action="store_true", help="change rules on a receive-only target")
     args = parser.parse_args()
     directory = workspace()
     with ExitStack() as stack:
+        if args.changes:
+            changes(stack, directory)
+            sys.exit(0)
         if args.picker:
             picker(stack, directory)
             sys.exit(0)
-        a = Device(stack, directory, "a", extra_targets=not args.bridge)
+        a = Device(stack, directory, "a", extra_targets=not args.bridge and not args.one_way)
         b = Device(stack, directory, "b")
         if args.bridge:
             bridge(a, b, Device(stack, directory, "c"))
+        elif args.one_way:
+            one_way(a, b)
         else:
             smoke(a, b)

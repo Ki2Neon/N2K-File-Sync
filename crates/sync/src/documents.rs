@@ -22,6 +22,14 @@ pub trait DocumentTree: Send + Sync {
     /// Return direct children as (display name, is directory). Bound the
     /// provider query itself before allocating very large listings.
     fn entries(&self, parent: &str) -> Result<Vec<(String, bool)>>;
+    /// Check the live provider rather than a cached listing. Providers that
+    /// cache child IDs must override this with a non-mutating query.
+    fn has_gitignore(&self, parent: &str) -> Result<bool> {
+        Ok(self
+            .entries(parent)?
+            .iter()
+            .any(|(name, dir)| name == ".gitignore" && !dir))
+    }
     /// Create an exact directory. Refuse a collision or an auto-renamed result.
     fn create_dir(&self, path: &str) -> Result<()>;
     /// Open a regular, seekable file at offset zero, with accurate metadata.
@@ -91,16 +99,20 @@ impl DocumentFolder {
         Ok(entries)
     }
 
-    pub fn selected(&self, name: &str) -> Result<bool> {
+    pub fn has_gitignore(&self) -> Result<bool> {
+        self.tree.has_gitignore(&self.parent)
+    }
+
+    pub fn selected(entries: &[(String, bool)], name: &str) -> Result<bool> {
         let key = names::key(name);
         let mut found = false;
-        for (entry, dir) in self.entries()? {
-            if names::key(&entry) == key {
+        for (entry, dir) in entries {
+            if names::key(entry) == key {
                 ensure!(
                     !found && entry == name,
                     "同じ名前と解釈される項目がある {name}"
                 );
-                ensure!(!dir, "同名のフォルダーがある {name}");
+                ensure!(!*dir, "同名のフォルダーがある {name}");
                 found = true;
             }
         }

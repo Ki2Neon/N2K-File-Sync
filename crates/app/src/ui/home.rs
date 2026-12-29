@@ -127,15 +127,29 @@ fn Empty() -> Element {
                     span { class:"grow", strong { "ファイルを選択" } span { class:"sub", "指定したファイルだけを同期" } }
                     {icon("right")}
                 }
-                if MOBILE {
-                    button { class:"row", disabled:(ui.busy)(), onclick:move |_| ui.connect(None),
-                        span { class:"tile mint", {icon("scan")} }
-                        span { class:"grow", strong { "PC の QR を読み取る" } span { class:"sub", "Sync 内に新しい保存先を作成" } }
-                        {icon("right")}
-                    }
-                }
+                ReceiveRow {}
             }
             if !MOBILE { p { class:"hint", "ここにドラッグ＆ドロップしても追加できる" } }
+        }
+    }
+}
+
+#[component]
+pub(super) fn ReceiveRow() -> Element {
+    let ui = use_context::<Ui>();
+    rsx! {
+        button { class:"row", disabled:(ui.busy)(), onclick:move |_| ui.connect(None),
+            span { class:"tile mint", {icon(if MOBILE {"scan"} else {"receive"})} }
+            span { class:"grow",
+                if MOBILE {
+                    strong { "QR で追加" }
+                    span { class:"sub", "受信先を選んで PC の QR を読み取る" }
+                } else {
+                    strong { "受信先を指定" }
+                    span { class:"sub", "フォルダーを選んで別の PC と接続" }
+                }
+            }
+            {icon("right")}
         }
     }
 }
@@ -170,6 +184,8 @@ fn TargetRow(target: Target) -> Element {
         ("warn", "要確認")
     } else if waiting || offline {
         ("", "接続待ち")
+    } else if target.devices.iter().any(|d| d.enabled && d.excluded) {
+        ("warn", "除外あり")
     } else if pending {
         ("", "待機中")
     } else {
@@ -185,7 +201,9 @@ fn TargetRow(target: Target) -> Element {
     };
     let label = target.label();
     let id = target.id.clone();
+    let open_id = id.clone();
     rsx! {
+        div { class: "target-line",
         button { class:"row target", onclick: move |_| ui.open(id.clone()),
             span { class: if target.directory() { "tile" } else { "tile file" },
                 {icon(if target.directory() {"folder"} else {"file"})}
@@ -207,6 +225,11 @@ fn TargetRow(target: Target) -> Element {
             span { class:"tag {tone}", "{caption}" }
             {icon("right")}
         }
+        button { class:"plain text-link row-open", title:"保存先のフォルダーを開く",
+            aria_label:"{label} の保存先を開く", onclick:move |_| ui.show_folder(open_id.clone()),
+            {icon("open")} "開く"
+        }
+        }
     }
 }
 
@@ -227,17 +250,37 @@ pub(super) fn Detail(target: Target) -> Element {
     let action_id = target.id.clone();
     let on = target.enabled;
     let detail_id = target.id.clone();
+    let folder_id = target.id.clone();
+    let filter_id = target.id.clone();
+    let filter = target.gitignore;
+    let filtered_elsewhere = target
+        .devices
+        .iter()
+        .any(|b| b.enabled && b.remote_features.is_some_and(|f| f.gitignore));
+    let instant_elsewhere = !ui.prefs.read().instant
+        && target
+            .devices
+            .iter()
+            .any(|b| b.enabled && b.remote_features.is_some_and(|f| f.instant));
+    let change_target = target.clone();
     let recent = ui
         .prefs
         .read()
         .history
         .iter()
         .find(|e| {
-            e.profile.root == target.profile.root && e.profile.tree_uri == target.profile.tree_uri
+            e.profile.root == target.profile.root
+                && e.profile.tree_uri == target.profile.tree_uri
+                && e.profile.selected == target.profile.selected
         })
         .cloned();
     rsx! {
-        button { class:"plain back", onclick: move |_| ui.back(), {icon("back")} "戻る" }
+        div { class:"line detail-nav",
+            button { class:"plain", onclick: move |_| ui.back(), {icon("back")} "戻る" }
+            button { class:"outline open-folder", title:"保存先のフォルダーを開く", onclick: move |_| ui.show_folder(folder_id.clone()),
+                {icon("open")} "開く"
+            }
+        }
         div { class:"title-block",
             span { class:if target.directory() { "tile big" } else { "tile big file" }, {icon(if target.directory() {"folder"} else {"file"})} }
             div { class:"grow", h1 { "{label}" } p { class:"path", "{path}" } }
@@ -267,6 +310,28 @@ pub(super) fn Detail(target: Target) -> Element {
                     }
                 }
             } else if waiting { p { class:"notice", "相手の端末が接続するのを待っている…" } }
+        }
+        section { class:"target-settings",
+            div { class:"section-head",
+                h2 { "同期設定" }
+                button { class:"plain text-link", disabled:active.is_some() || *ui.busy.read(),
+                    onclick:move |_| ui.pick_as(true, FolderAction::Relocate(Box::new(change_target.clone()))),
+                    {icon("edit")} "保存先を変更"
+                }
+            }
+            div { class:"list",
+                div { class:"row preference",
+                    {icon("filter")}
+                    div { class:"grow",
+                        strong { ".gitignore を適用" }
+                        p { class:"sub", "除外された項目と .git を送受信しない" }
+                    }
+                    button { class:"toggle", role:"switch", aria_label:".gitignore を適用", aria_checked:"{filter}", disabled:active.is_some(),
+                        onclick:move |_| { ui.set_filter(&filter_id,!filter); }, i {} }
+                }
+            }
+            if !filter && filtered_elsewhere { p { class:"hint", "相手側の設定で除外が有効。" } }
+            if instant_elsewhere { p { class:"hint", "相手側で即時同期がオンのため、この項目の変更を監視中。" } }
         }
         section {
             div { class:"section-head",
@@ -354,6 +419,8 @@ fn BindingRow(id: String, device: crate::data::Binding, enabled: bool) -> Elemen
             {usb_action}
             if enabled && on && let Some(message) = error {
                 p { class:"notice warn", "{message}" }
+            } else if enabled && on && device.excluded {
+                p { class:"notice warn", "この機器との同期は対象全体が除外された。両端末の .gitignore を確認する。" }
             }
         }
     }

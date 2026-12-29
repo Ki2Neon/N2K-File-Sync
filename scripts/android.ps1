@@ -20,7 +20,13 @@ try {
     if (!(Test-Path -LiteralPath "$bin\clang.exe")) { throw 'Set ANDROID_NDK_HOME to an Android NDK installation.' }
     $env:WRY_ANDROID_PACKAGE = 'dev.dioxus.main'
     $env:WRY_ANDROID_LIBRARY = 'n2k'
-    $env:WRY_ANDROID_KOTLIN_FILES_OUT_DIR = "$root\android\app\src\main\kotlin\dev\dioxus\main"
+    # A standalone clippy or test build can use upstream Wry. Keep its
+    # generated Activity separate from the patched one packaged in the APK.
+    $env:WRY_ANDROID_KOTLIN_FILES_OUT_DIR = if ($ToolchainOnly) {
+        "$root\target\android-check\kotlin"
+    } else {
+        "$root\android\app\src\main\kotlin\dev\dioxus\main"
+    }
     New-Item -ItemType Directory -Force -Path $env:WRY_ANDROID_KOTLIN_FILES_OUT_DIR | Out-Null
     $env:Path = "$bin;$env:Path"
     $abis = if ($Abi -eq 'all') { 'arm64-v8a', 'x86_64' } else { @($Abi) }

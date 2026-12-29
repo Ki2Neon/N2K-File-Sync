@@ -33,7 +33,7 @@ enum Modal {
     None,
     Add,
     #[cfg(not(target_os = "android"))]
-    Connect(String),
+    Connect(Box<service::PairTarget>, bool),
     #[cfg(not(target_os = "android"))]
     Usb(String, String),
     Remove(String, Option<String>),
@@ -43,7 +43,51 @@ enum Modal {
     Pair,
     #[cfg(target_os = "android")]
     Browse,
+    #[cfg(target_os = "android")]
+    Receive,
+    Relocate(Arc<Destination>),
     Error(String),
+}
+
+#[derive(Default)]
+enum FolderAction {
+    #[default]
+    Add,
+    Receive(bool),
+    Relocate(Box<Target>),
+}
+
+// The Android activity can be recreated while the platform picker is open.
+#[cfg(target_os = "android")]
+static PICKER: std::sync::Mutex<FolderAction> = std::sync::Mutex::new(FolderAction::Add);
+
+#[derive(PartialEq)]
+struct Destination {
+    before: Target,
+    profile: Profile,
+}
+
+// Hold the new SAF permission until the confirmation dialog is committed or
+// dismissed. Dropping the last view must not revoke an in-use folder.
+#[cfg(target_os = "android")]
+impl Drop for Destination {
+    fn drop(&mut self) {
+        if let Some(uri) = &self.profile.tree_uri {
+            let _ = platform::finish_folder(uri);
+            if let Ok(engine) = service::engine() {
+                let _ = engine.retain_folders();
+            }
+        }
+    }
+}
+
+enum Selection {
+    Added(String),
+    #[cfg(target_os = "android")]
+    Scanning,
+    #[cfg(not(target_os = "android"))]
+    Draft(Box<service::PairTarget>),
+    Confirm(Arc<Destination>),
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +119,9 @@ impl Ui {
     }
 
     fn back(mut self) {
+        if *self.busy.peek() {
+            return;
+        }
         let modal = self.modal.peek().clone();
         if modal != Modal::None {
             if modal == Modal::Pair {
@@ -118,28 +165,48 @@ impl Ui {
     fn choose(self, path: PathBuf) {
         let mut profile = Profile::new(&self.platform.peek());
         profile.root = path;
-        self.add(profile);
+        self.process_selection(profile, FolderAction::Add);
     }
 
-    fn add(mut self, mut profile: Profile) {
+    fn process_selection(mut self, mut profile: Profile, action: FolderAction) {
         if *self.busy.peek() {
             return;
         }
         self.busy.set(true);
-        // Publishing the first target unmounts Empty. The window owns the
-        // operation so that navigation cannot cancel the busy reset or detail.
+        // Adding a first target unmounts Empty. The window owns the operation.
         spawn_forever(async move {
-            let result = tokio::task::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(move || -> Result<Selection> {
                 #[cfg(target_os = "android")]
                 let selection = profile.tree_uri.clone();
                 let added = (|| {
                     if let Some(uri) = &profile.tree_uri {
                         profile.root = platform::tree_label(uri)?.into();
                     }
-                    self.engine.add(profile)
+                    Ok(match action {
+                        FolderAction::Add => Selection::Added(self.engine.add(profile)?),
+                        #[cfg(target_os = "android")]
+                        FolderAction::Receive(filter) => {
+                            let dest = self.engine.destination(profile, filter)?;
+                            self.engine
+                                .scan_target(Some(dest), false, selection.clone())?;
+                            Selection::Scanning
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        FolderAction::Receive(filter) => {
+                            Selection::Draft(Box::new(self.engine.destination(profile, filter)?))
+                        }
+                        FolderAction::Relocate(before) => {
+                            Selection::Confirm(Arc::new(Destination {
+                                before: *before,
+                                profile,
+                            }))
+                        }
+                    })
                 })();
                 #[cfg(target_os = "android")]
-                if let Some(uri) = selection {
+                if !matches!(added, Ok(Selection::Confirm(_) | Selection::Scanning))
+                    && let Some(uri) = selection
+                {
                     platform::finish_folder(&uri)?;
                 }
                 added
@@ -151,11 +218,19 @@ impl Ui {
                 let _ = self.engine.retain_folders();
             }
             match result {
-                Ok(Ok(id)) => {
+                Ok(Ok(Selection::Added(id))) => {
                     self.prefs.set(self.engine.settings());
                     self.page.set(Page::Home);
                     self.open(id);
                 }
+                #[cfg(target_os = "android")]
+                Ok(Ok(Selection::Scanning)) => {
+                    self.modal.set(Modal::Pair);
+                    self.refresh();
+                }
+                #[cfg(not(target_os = "android"))]
+                Ok(Ok(Selection::Draft(t))) => self.modal.set(Modal::Connect(t, true)),
+                Ok(Ok(Selection::Confirm(dest))) => self.modal.set(Modal::Relocate(dest)),
                 Ok(Err(e)) => self.error(e),
                 Err(e) => self.error(e),
             }
@@ -164,38 +239,113 @@ impl Ui {
         });
     }
 
-    fn pick(mut self, folder: bool) {
+    fn show_folder(self, id: String) {
+        spawn_forever(async move {
+            match tokio::task::spawn_blocking(move || self.engine.open_folder(&id)).await {
+                Ok(Ok(())) => (),
+                Ok(Err(e)) => self.error(e),
+                Err(e) => self.error(e),
+            }
+        });
+    }
+
+    fn relocate(mut self, destination: Arc<Destination>) {
+        self.modal.set(Modal::None);
+        self.busy.set(true);
+        spawn_forever(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                self.engine
+                    .relocate(&destination.before, destination.profile.clone())
+            })
+            .await;
+            self.busy.set(false);
+            match result {
+                Ok(Ok(())) => {
+                    self.prefs.set(self.engine.settings());
+                    self.notify("保存先を変更した。元のファイルはそのまま残る".into());
+                }
+                Ok(Err(e)) => self.error(e),
+                Err(e) => self.error(e),
+            }
+        });
+    }
+
+    fn set_filter(mut self, id: &str, enabled: bool) -> bool {
+        if self
+            .prefs
+            .peek()
+            .target(id)
+            .is_ok_and(|t| t.gitignore == enabled)
+        {
+            return true;
+        }
+        if let Err(e) = self.engine.set_gitignore(id, enabled) {
+            self.error(e);
+            return false;
+        }
+        self.prefs.set(self.engine.settings());
+        true
+    }
+
+    fn pick(self, folder: bool) {
+        self.pick_as(folder, FolderAction::Add);
+    }
+
+    fn pick_as(mut self, folder: bool, action: FolderAction) {
         if *self.busy.peek() {
             return;
         }
-        self.modal.set(Modal::None);
         #[cfg(not(target_os = "android"))]
         {
-            // The button can belong to the Add dialog that just closed.
+            if !matches!(*self.modal.peek(), Modal::Connect(..)) {
+                self.modal.set(Modal::None);
+            }
             self.busy.set(true);
             spawn_forever(async move {
                 let dialog = rfd::AsyncFileDialog::new();
                 let path = if folder {
-                    dialog
-                        .set_title("同期するフォルダーを選択")
-                        .pick_folder()
-                        .await
+                    let dialog = match &action {
+                        FolderAction::Add => dialog.set_title("同期するフォルダーを選択"),
+                        FolderAction::Receive(_) => {
+                            dialog.set_title("受信したファイルを保存するフォルダーを選択")
+                        }
+                        FolderAction::Relocate(old) => {
+                            let dialog = dialog.set_title("新しい保存先を選択");
+                            if let Ok((path, _)) = old.folder() {
+                                dialog.set_directory(path)
+                            } else {
+                                dialog
+                            }
+                        }
+                    };
+                    dialog.pick_folder().await
                 } else {
                     dialog.set_title("同期するファイルを選択").pick_file().await
                 };
                 self.busy.set(false);
                 if let Some(path) = path {
-                    self.choose(path.path().to_owned());
+                    let mut profile = Profile::new(&self.platform.peek());
+                    profile.root = path.path().to_owned();
+                    self.process_selection(profile, action);
                 }
             });
         }
         #[cfg(target_os = "android")]
-        if folder {
-            if let Err(e) = platform::choose_folder(None) {
-                self.error(e);
+        {
+            self.modal.set(Modal::None);
+            if folder {
+                let current = match &action {
+                    FolderAction::Relocate(t) => t.profile.tree_uri.clone(),
+                    _ => None,
+                };
+                *PICKER.lock().unwrap() = action;
+                if let Err(e) = platform::choose_folder(current.as_deref()) {
+                    *PICKER.lock().unwrap() = FolderAction::Add;
+                    self.error(e);
+                }
+            } else {
+                self.modal.set(Modal::Browse);
             }
-        } else {
-            self.modal.set(Modal::Browse);
         }
     }
 
@@ -204,14 +354,28 @@ impl Ui {
         if *self.busy.peek() {
             return;
         }
-        match platform::take_folder_result() {
-            Ok(Some(uri)) => {
+        let result = platform::take_folder_result();
+        if matches!(result, Ok(None)) {
+            return;
+        }
+        let action = std::mem::take(&mut *PICKER.lock().unwrap());
+        match result {
+            Ok(Some(Some(uri))) => {
                 let mut profile = Profile::new(&self.platform.peek());
                 profile.tree_uri = Some(uri);
-                self.add(profile);
+                self.process_selection(profile, action);
             }
-            Ok(None) => (),
+            Ok(_) => (),
             Err(e) => self.error(e),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn scan_inbox(mut self, filter: bool) {
+        if let Err(e) = self.engine.scan_with_filter(None, filter) {
+            self.error(e);
+        } else {
+            self.modal.set(Modal::Pair);
         }
     }
 
@@ -221,7 +385,9 @@ impl Ui {
         }
         #[cfg(target_os = "android")]
         {
-            if let Err(e) = self.engine.scan(target) {
+            if target.is_none() {
+                self.modal.set(Modal::Receive);
+            } else if let Err(e) = self.engine.scan(target) {
                 self.error(e);
             } else {
                 self.modal.set(Modal::Pair);
@@ -229,7 +395,15 @@ impl Ui {
         }
         #[cfg(not(target_os = "android"))]
         if let Some(target) = target {
-            self.modal.set(Modal::Connect(target));
+            match self.engine.settings().target(&target) {
+                Ok(t) => self.modal.set(Modal::Connect(
+                    Box::new(service::PairTarget::existing(t.clone())),
+                    false,
+                )),
+                Err(e) => self.error(e),
+            }
+        } else {
+            self.pick_as(true, FolderAction::Receive(false));
         }
     }
 
@@ -332,7 +506,9 @@ fn Shell() -> Element {
         ("on", "同期中")
     } else if !prefs.resident {
         ("off", "手動")
-    } else if !status.issue.is_empty() || (MOBILE && !ui.platform.read().resident_error.is_empty())
+    } else if !status.issue.is_empty()
+        || !status.watch_issue.is_empty()
+        || (MOBILE && !ui.platform.read().resident_error.is_empty())
     {
         ("warn", "要確認")
     } else {
@@ -357,6 +533,7 @@ fn Shell() -> Element {
                 main { key: "{current:?}-{detail}", class: "scroll",
                     div { class: "wrap content",
                         if !status.issue.is_empty() { p { class: "notice warn", role: "alert", "{status.issue}" } }
+                        if !status.watch_issue.is_empty() { p { class: "notice warn", role: "alert", "{status.watch_issue}" } }
                         if *ui.busy.read() { p { class: "notice", "保存場所を確認中…" } }
                         if let Some(target) = target { home::Detail { target } }
                         else {

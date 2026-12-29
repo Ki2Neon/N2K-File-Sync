@@ -282,6 +282,7 @@ fn encrypted_folder_sync_then_reconnect_on_same_cable_for_one_changed_block() ->
                 peer_id: n2k_secure::local_id(&root.join(peer).join("state"))?,
                 is_host: own == "pc",
                 mode: Mode::Both,
+                gitignore: false,
             })
         };
         let host = options("pc", "phone")?;

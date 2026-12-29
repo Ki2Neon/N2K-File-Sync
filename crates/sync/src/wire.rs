@@ -11,11 +11,15 @@ use anyhow::{Result, bail, ensure};
 use crate::{
     BUFFER, Digest, Mode, Options, check,
     disk::Root,
+    gitignore::Paths,
     manifest::{Budget, Entry, MAX_ENTRIES, Manifest, Record},
     names,
 };
 
 const MAGIC: &[u8; 8] = b"N2KFS\x01\r\n";
+// Old peers reject unknown modes before scanning. With the bit clear on both
+// sides, the entire exchange remains byte-compatible with protocol version 1.
+const GITIGNORE: u8 = 0x80;
 
 pub fn read<const N: usize>(r: &mut dyn Read) -> Result<[u8; N]> {
     let mut bytes = [0; N];
@@ -92,13 +96,13 @@ pub fn scan_status<S: Read + Write>(
     }
 }
 
-fn write_name(w: &mut dyn Write, name: &str) -> Result<()> {
+pub(super) fn write_name(w: &mut dyn Write, name: &str) -> Result<()> {
     w.write_all(&u16::try_from(name.len())?.to_le_bytes())?;
     w.write_all(name.as_bytes())?;
     Ok(())
 }
 
-fn read_name(r: &mut dyn Read) -> Result<String> {
+pub(super) fn read_name(r: &mut dyn Read) -> Result<String> {
     let n = u16::from_le_bytes(read(r)?) as usize;
     ensure!(n <= names::MAX_PATH, "同期パスが長すぎる");
     let mut bytes = vec![0u8; n];
@@ -111,6 +115,7 @@ pub struct Hello {
     host: bool,
     mode: Mode,
     selection: Option<String>,
+    pub gitignore: bool,
 }
 
 impl Hello {
@@ -120,12 +125,14 @@ impl Hello {
             host: options.is_host,
             mode: options.mode,
             selection: root.selection.clone(),
+            gitignore: options.gitignore,
         }
     }
 
     pub fn write(&self, w: &mut dyn Write) -> Result<()> {
         w.write_all(MAGIC)?;
-        w.write_all(&[u8::from(self.host), self.mode as u8])?;
+        let flags = if self.gitignore { GITIGNORE } else { 0 };
+        w.write_all(&[u8::from(self.host), self.mode as u8 | flags])?;
         w.write_all(&self.id)?;
         write_name(w, self.selection.as_deref().unwrap_or(""))
     }
@@ -137,7 +144,8 @@ impl Hello {
         );
         let [host, mode] = read(r)?;
         ensure!(host <= 1, "端末の役割が不正");
-        let mode = match mode {
+        let gitignore = mode & GITIGNORE != 0;
+        let mode = match mode & !GITIGNORE {
             0 => Mode::Both,
             1 => Mode::HostToGuest,
             2 => Mode::GuestToHost,
@@ -156,6 +164,7 @@ impl Hello {
             host: host == 1,
             mode,
             selection,
+            gitignore,
         })
     }
 
@@ -175,11 +184,18 @@ impl Hello {
     }
 }
 
-pub fn write_manifest(w: &mut dyn Write, manifest: &Manifest, cancel: &AtomicBool) -> Result<()> {
+pub fn write_manifest(
+    w: &mut dyn Write,
+    manifest: &Manifest,
+    preapproved: bool,
+    cancel: &AtomicBool,
+) -> Result<()> {
     w.write_all(&u32::try_from(manifest.len())?.to_le_bytes())?;
     for (name, entry) in manifest {
         check(cancel)?;
-        write_name(w, name)?;
+        if !preapproved {
+            write_name(w, name)?;
+        }
         match entry {
             Entry::Dir => w.write_all(&[0])?,
             Entry::File(file) => {
@@ -202,6 +218,7 @@ pub fn write_manifest(w: &mut dyn Write, manifest: &Manifest, cancel: &AtomicBoo
 pub fn read_manifest(
     r: &mut dyn Read,
     selected: Option<&str>,
+    approved: Option<Paths>,
     cancel: &AtomicBool,
 ) -> Result<Manifest> {
     let count = u32::from_le_bytes(read(r)?) as usize;
@@ -212,9 +229,23 @@ pub fn read_manifest(
     );
     let mut files = Manifest::new();
     let mut budget = Budget::default();
+    let mut approved = approved.map(Paths::into_iter);
+    ensure!(
+        approved.as_ref().is_none_or(|paths| paths.len() == count),
+        "除外設定とファイル一覧が一致しない"
+    );
     for _ in 0..count {
         check(cancel)?;
-        let name = read_name(r)?;
+        // Filtered mode already exchanged the ordered names. Never accept
+        // a new path here, even if the sender changes the file count or type.
+        let (name, directory) = if let Some(paths) = &mut approved {
+            let (name, directory) = paths
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("同期候補数が不正"))?;
+            (name, Some(directory))
+        } else {
+            (read_name(r)?, None)
+        };
         budget.name(&name)?;
         ensure!(
             selected.is_none_or(|s| s == name),
@@ -226,6 +257,10 @@ pub fn read_manifest(
             "親フォルダーが不正 {name}"
         );
         let [kind] = read(r)?;
+        ensure!(
+            directory.is_none_or(|d| d == (kind == 0)),
+            "同期対象の種類が変更された {name}"
+        );
         let entry = match kind {
             0 if selected.is_none() => Entry::Dir,
             1 | 2 => {
@@ -300,6 +335,48 @@ mod tests {
     }
 
     #[test]
+    fn filtering_is_explicit_and_keeps_unfiltered_hello_bytes() -> Result<()> {
+        let mut hello = Hello {
+            id: [7; 32],
+            host: true,
+            mode: Mode::GuestToHost,
+            selection: None,
+            gitignore: false,
+        };
+        let mut wire = Vec::new();
+        hello.write(&mut wire)?;
+        let mut original = b"N2KFS\x01\r\n\x01\x02".to_vec();
+        original.extend_from_slice(&[7; 32]);
+        original.extend_from_slice(&[0; 2]);
+        assert_eq!(wire, original);
+        hello.gitignore = true;
+        wire.clear();
+        hello.write(&mut wire)?;
+        let enabled = Hello::read(&mut wire.as_slice())?;
+        assert!(enabled.gitignore);
+        assert_eq!(enabled.mode, Mode::GuestToHost);
+        wire[9] |= 0x40;
+        assert!(Hello::read(&mut wire.as_slice()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_manifests_cannot_add_paths_or_change_types() -> Result<()> {
+        let cancel = AtomicBool::new(false);
+        let approved = || Some(Paths::from([("folder".to_owned(), true)]));
+        let mut data = 1u32.to_le_bytes().to_vec();
+        data.push(0);
+        let good = read_manifest(&mut data.as_slice(), None, approved(), &cancel)?;
+        assert!(matches!(good.get("folder"), Some(Entry::Dir)));
+        data[4] = 1;
+        data.extend_from_slice(&[0; 40]);
+        assert!(read_manifest(&mut data.as_slice(), None, approved(), &cancel).is_err());
+        data[0] = 2;
+        assert!(read_manifest(&mut data.as_slice(), None, approved(), &cancel).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn limits_untrusted_lists_before_allocating_or_writing() {
         let cancel = AtomicBool::new(false);
         let mut over = header(1, "file", 1);
@@ -315,10 +392,10 @@ mod tests {
             header(1, "file", 255),
             header(1, "partial", 1),
         ] {
-            assert!(read_manifest(&mut data.as_slice(), None, &cancel).is_err());
+            assert!(read_manifest(&mut data.as_slice(), None, None, &cancel).is_err());
         }
         let data = header(1, "injected", 0);
-        assert!(read_manifest(&mut data.as_slice(), Some("only"), &cancel).is_err());
-        assert!(read_manifest(&mut data.as_slice(), Some("injected"), &cancel).is_err());
+        assert!(read_manifest(&mut data.as_slice(), Some("only"), None, &cancel).is_err());
+        assert!(read_manifest(&mut data.as_slice(), Some("injected"), None, &cancel).is_err());
     }
 }

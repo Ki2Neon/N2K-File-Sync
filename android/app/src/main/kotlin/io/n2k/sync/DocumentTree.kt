@@ -42,6 +42,7 @@ class DocumentTree(context: Context, private val tree: Uri) {
         private val projection = arrayOf(
             Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE, Doc.COLUMN_FLAGS
         )
+        private val ruleColumns = arrayOf(Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE)
 
         // The Android local provider returns seekable files, unique names and
         // collision-safe renames. Cloud providers may return pipes or duplicate names.
@@ -112,20 +113,33 @@ class DocumentTree(context: Context, private val tree: Uri) {
         checkNotNull(dirs[parent]) { "指定されたフォルダーを開けない。" }
     private fun child(parent: String, name: String) = if (parent.isEmpty()) name else "$parent/$name"
 
-    private fun children(parentId: String, each: (Node) -> Unit) {
+    private inline fun queryChildren(parentId: String, columns: Array<String>, each: (android.database.Cursor) -> Unit) {
         val children = Docs.buildChildDocumentsUriUsingTree(tree, parentId)
-        val cursor = resolver.query(children, projection, null, null, null)
+        val cursor = resolver.query(children, columns, null, null, null)
             ?: throw FileNotFoundException("フォルダー内を確認できない。")
         cursor.use {
             check(it.count <= MAX_ITEMS && !it.extras.getBoolean(Docs.EXTRA_LOADING) &&
                 it.extras.getString(Docs.EXTRA_ERROR) == null) { "フォルダー内の全項目を取得できない。" }
             var count = 0
             while (it.moveToNext()) {
-                each(node(it))
+                each(it)
                 count++
             }
             check(count == it.count) { "フォルダー内の一覧が途中で変わった。" }
         }
+    }
+
+    private fun children(parentId: String, each: (Node) -> Unit) {
+        queryChildren(parentId, projection) { each(node(it)) }
+    }
+
+    // Query only names and types in an already granted, previously enumerated
+    // directory. Do not add duplicate child IDs to the transfer's lookup maps.
+    fun hasGitignore(parent: String): Boolean {
+        queryChildren(directory(parent), ruleColumns) {
+            if (checkNotNull(it.getString(0)) == ".gitignore" && it.getString(1) != Doc.MIME_TYPE_DIR) return true
+        }
+        return false
     }
 
     // Called once per directory during the scan. No query per sibling on subsequent opens.

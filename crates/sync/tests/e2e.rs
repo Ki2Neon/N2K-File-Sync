@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use n2k_sync::{Mode, Options, Phase, Progress, Summary, sync, sync_selected};
 
 mod documents;
+mod gitignore;
 
 const MIB: usize = 1024 * 1024;
 type Outcome = Result<Summary>;
@@ -45,6 +46,7 @@ impl Pair {
                 },
                 mode: Mode::Both,
                 is_host,
+                gitignore: false,
             })
         };
         Ok(Self {

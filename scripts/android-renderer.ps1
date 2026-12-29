@@ -1,5 +1,5 @@
-# The service outlives the Activity. Reuse Tao's process looper and close
-# Dioxus's per-window edit socket on each Android window destruction.
+# The service outlives the Activity. Reuse Tao's process looper, hand Wry
+# the new Activity and close Dioxus's edit socket for the destroyed window.
 # Keep Cargo's registry, manifests and lockfile intact. Recheck these patches
 # against upstream before changing the pinned versions or source digests.
 
@@ -23,6 +23,64 @@ function Edit-N2kRendererSource([string]$Path, [string]$Source) {
       env.delete_local_ref(metrics).unwrap();
       PhysicalSize::new(width as u32, height as u32)
 '@)
+        }
+        'src\android\mod.rs' {
+            # Android can recreate the Activity before the main looper reads
+            # Wry's queued OnDestroy. Registering another callback on the same
+            # pipe would leak the old one and let OnDestroy remove the new one.
+            $Source = $Source.Replace('  let mut main_pipe = MainPipe {', @'
+  use std::{cell::RefCell, collections::VecDeque, rc::{Rc, Weak}};
+  type Replacements = RefCell<VecDeque<(GlobalRef, GlobalRef)>>;
+  thread_local! {
+    static PENDING: RefCell<Weak<Replacements>> = Default::default();
+  }
+  if let Some(queue) = PENDING.with_borrow(Weak::upgrade) {
+    queue.borrow_mut().push_back((activity, webchrome_client));
+    return;
+  }
+
+  let queue = Rc::<Replacements>::default();
+  PENDING.replace(Rc::downgrade(&queue));
+  let mut main_pipe = MainPipe {
+'@)
+            return $Source.Replace('        // unregister itself on errors or destroy event', @'
+        if matches!(res, Ok(MainPipeState::Destroyed)) {
+          if let Some((activity, webchrome_client)) = queue.borrow_mut().pop_front() {
+            main_pipe.activity = activity;
+            main_pipe.webchrome_client = webchrome_client;
+            main_pipe.webview = None;
+            return true;
+          }
+        }
+'@)
+        }
+        'src\android\kotlin\WryActivity.kt' {
+            # Clearing the Android task may create its replacement before the
+            # old Activity's onDestroy. Tao owns a single process-wide NDK
+            # context. Retire it on the UI thread before create, and never
+            # forward the old Activity's late callbacks to the new renderer.
+            $Source = $Source.Replace('    companion object {', @'
+    companion object {
+        private var owner: java.lang.ref.WeakReference<WryActivity>? = null
+'@)
+            $Source = $Source.Replace('        create(this)', @'
+        owner?.get()?.detachRenderer()
+        owner = java.lang.ref.WeakReference(this)
+        create(this)
+'@)
+            $Source = $Source.Replace('        destroy()', @'
+        detachRenderer()
+    }
+
+    private fun detachRenderer() {
+        if (owner?.get() !== this) return
+        owner = null
+        destroy()
+'@)
+            foreach ($event in 'start()', 'resume()', 'pause()', 'stop()', 'focus(hasFocus)', 'save()', 'memory()') {
+                $Source = $Source.Replace("        $event", "        if (owner?.get() === this) $event")
+            }
+            return $Source
         }
         'src\app.rs' {
             $window = '    pub fn window_destroyed(&mut self, id: WindowId) {'
@@ -122,6 +180,10 @@ function Get-N2kAndroidRendererConfig([string]$Workspace, [switch]$Offline) {
         'tao-0.34.8' = @{
             'src\platform_impl\android\ndk_glue.rs' = '0187E0A7EE421368AA293847D9D6706E4EF86FAD8A46FE0D075A80CEE65943D2'
             'src\platform_impl\android\mod.rs' = 'F1F06B1B600CBB75A0146540043D61EF49ECCFEDEA8B8524EF2F758AF176CED9'
+        }
+        'wry-0.53.5' = @{
+            'src\android\mod.rs' = '7B2B74E89194D413CDFC7D10C38459E192404B020EBF84EAD3F1D38E511DC84C'
+            'src\android\kotlin\WryActivity.kt' = 'B44BA80FC99D1D9FC11C3DDADB506B707CE8C14330EA6F52EAE865479E4E01CA'
         }
         'dioxus-desktop-0.7.10' = @{
             'src\app.rs' = '429E9E6A1DB4C5570B914E0E3FF4406B40BEF9F8E2015EE51A3ED903BB7F3633'

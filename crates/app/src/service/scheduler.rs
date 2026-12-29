@@ -16,11 +16,24 @@ enum Action {
     Probe(Key, Binding),
 }
 
+impl Schedule {
+    /// Preserve the age of a queued request across successive edits.
+    /// Missing deadlines are reserved for new and explicit requests.
+    pub(super) fn wake(&mut self, key: &Key, now: Instant) {
+        self.next
+            .entry(key.clone())
+            .and_modify(|t| *t = (*t).min(now))
+            .or_insert(now);
+    }
+}
+
 impl Engine {
     pub(super) fn start(self: &Arc<Self>) {
+        self.start_monitor();
         let weak = Arc::downgrade(self);
         thread::spawn(move || {
             let mut listener = None;
+            let mut subscriptions = lan::Subscriptions::default();
             let mut retry = Instant::now();
             while let Some(engine) = weak.upgrade() {
                 if engine.stopping() {
@@ -28,7 +41,7 @@ impl Engine {
                 }
                 engine.workers[0].get_or_init(thread::current);
                 engine.expire();
-                let sleep = engine.listen(&mut listener, &mut retry);
+                let sleep = engine.listen(&mut listener, &mut subscriptions, &mut retry);
                 drop(engine);
                 thread::park_timeout(sleep);
             }
@@ -74,7 +87,7 @@ impl Engine {
         });
     }
 
-    fn stopping(&self) -> bool {
+    pub(super) fn stopping(&self) -> bool {
         #[cfg(test)]
         if self.stopped.load(Ordering::Acquire) {
             return true;
@@ -85,6 +98,7 @@ impl Engine {
     fn listen(
         self: &Arc<Self>,
         listener: &mut Option<lan::Listener>,
+        subscriptions: &mut lan::Subscriptions,
         retry: &mut Instant,
     ) -> Duration {
         let mut data = self.inner();
@@ -100,6 +114,7 @@ impl Engine {
             .and_then(|p| p.offer.as_ref())
             .filter(|t| t.link == Link::Lan);
         let mut wanted = false;
+        let mut grants = HashMap::new();
         let mut listen = offer.is_some();
         for t in data.prefs.targets.iter().filter(|t| t.enabled) {
             for b in t
@@ -107,11 +122,19 @@ impl Engine {
                 .iter()
                 .filter(|b| b.host && b.enabled && b.link == Link::Lan)
             {
-                wanted |= data
-                    .schedule
-                    .requested
-                    .contains_key(&(t.id.clone(), b.peer.clone()));
-                listen |= data.prefs.resident || wanted;
+                let key = (t.id.clone(), b.peer.clone());
+                let manual = data.schedule.requested.contains_key(&key);
+                let changed = data.prefs.resident && data.schedule.dirty.contains(&key);
+                if data.prefs.resident || manual {
+                    listen = true;
+                    let notify =
+                        (manual || changed) && data.task.as_ref().is_none_or(|(id, _)| *id != key);
+                    if b.remote_features.is_some() {
+                        grants.insert(b.grant.clone(), notify);
+                    } else {
+                        wanted |= notify;
+                    }
+                }
             }
         }
         if !listen {
@@ -161,11 +184,13 @@ impl Engine {
                 }
             }
         }
-        match listener
-            .as_ref()
-            .unwrap()
-            .poll(&self.id, handle.as_deref(), wanted)
-        {
+        match listener.as_ref().unwrap().poll_with_changes(
+            &self.id,
+            handle.as_deref(),
+            wanted,
+            &grants,
+            subscriptions,
+        ) {
             Ok(Some((stream, addr))) if self.handshakes.load(Ordering::Acquire) < 6 => {
                 let engine = self.clone();
                 self.handshakes.fetch_add(1, Ordering::AcqRel);
@@ -196,6 +221,11 @@ impl Engine {
         let mut probe = None;
         for target in data.prefs.targets.iter().filter(|t| t.enabled) {
             for b in target.devices.iter().filter(|b| b.enabled && !b.host) {
+                // An Android change query can reuse its USB session for a
+                // due transfer. Do not claim the same route or fd twice.
+                if b.link == Link::Usb && data.usb.is_some() {
+                    continue;
+                }
                 let key = (target.id.clone(), b.peer.clone());
                 let requested = data.schedule.requested.contains_key(&key);
                 if !data.prefs.resident && !requested {
@@ -205,6 +235,7 @@ impl Engine {
                 if when.is_none_or(|t| t <= now) {
                     due.push((!requested, when, key, b));
                 } else if b.link == Link::Lan
+                    && b.remote_features.is_none()
                     && data
                         .schedule
                         .probe
@@ -369,9 +400,6 @@ impl Engine {
             self.publish();
         }
     }
-
-    #[cfg(target_os = "android")]
-    fn usb_check(&self) {}
 
     #[cfg(not(target_os = "android"))]
     pub fn select_usb(&self, id: &str, peer: &str, attachment: String) -> Result<()> {
@@ -713,6 +741,8 @@ mod tests {
             host,
             remote: "remote".into(),
             grant: "grant".into(),
+            remote_features: None,
+            excluded: false,
             direction: Direction::Both,
             link: Link::Usb,
             address: String::new(),
@@ -721,6 +751,32 @@ mod tests {
             enabled: true,
             last: None,
         }
+    }
+
+    #[test]
+    fn repeated_edits_keep_the_oldest_pending_transfer_first() {
+        let home = tempdir().unwrap();
+        let engine = test_engine(home.path());
+        let id = engine.add(Profile::new(&engine.platform)).unwrap();
+        let hot = (id.clone(), "hot".to_string());
+        let ready = (id.clone(), "ready".to_string());
+        {
+            let mut data = engine.inner();
+            let t = data.prefs.target_mut(&id).unwrap();
+            for peer in ["hot", "ready"] {
+                let mut b = binding(peer, false);
+                b.link = Link::Lan;
+                t.devices.push(b);
+            }
+            let now = Instant::now();
+            data.schedule.next.insert(hot.clone(), now + SECOND * 300);
+            data.schedule.next.insert(ready.clone(), now + SECOND * 300);
+            data.schedule.wake(&ready, now - SECOND);
+            data.schedule.wake(&hot, now);
+            data.schedule.wake(&ready, now);
+        }
+        assert!(matches!(engine.next_action(), Some(Action::Connect(k, _)) if k == ready));
+        assert!(matches!(engine.next_action(), Some(Action::Connect(k, _)) if k == hot));
     }
 
     #[test]

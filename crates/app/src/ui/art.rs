@@ -6,6 +6,9 @@ pub fn logo() -> Element {
 }
 pub fn icon(name: &str) -> Element {
     let path = match name {
+        "open" => "M13 4h7v7m0-7L10 14m0-9H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5",
+        "receive" => "M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
+        "filter" => "M3 5h18M6 12h12M10 19h4",
         "sync" => "M20 10a8.1 8.1 0 0 0-14-3L3 10m0-5v5h5m-4 4a8.1 8.1 0 0 0 14 3l3-3m0 5v-5h-5",
         "clock" => "M3 11a9 9 0 1 1 2 7m-2-7V5m0 6h5m4-4v5l3 2",
         "sliders" => {

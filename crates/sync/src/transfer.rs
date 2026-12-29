@@ -44,6 +44,11 @@ pub fn execute<S: Read + Write>(
         read_batch(stream, root, receive, monitor, &mut buf)?;
     }
     Ok(Summary {
+        excluded: false,
+        received_rules: receive
+            .jobs
+            .iter()
+            .any(|job| names::split(&job.target).1 == ".gitignore"),
         sent_files: send.jobs.len() as u64,
         received_files: receive.jobs.len() as u64,
         skipped_files: plan.skipped,

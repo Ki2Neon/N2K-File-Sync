@@ -9,6 +9,10 @@ use std::{
 use tempfile::tempdir;
 
 use crate::lan::test_port as port;
+#[path = "tests/destinations.rs"]
+mod destinations;
+#[path = "tests/new_features.rs"]
+mod new_features;
 
 fn device(dir: &Path, name: &str, port: u16) -> Arc<Engine> {
     let home = dir.join(name);

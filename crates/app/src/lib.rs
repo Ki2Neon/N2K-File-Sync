@@ -30,47 +30,46 @@ fn options() -> dioxus_desktop::Config {
 // start an additional Rust event loop the next time a window is requested.
 #[cfg(target_os = "android")]
 mod mobile {
-    use dioxus::prelude::{Element, VirtualDom};
+    use dioxus::core::{ScopeId, VirtualDom, try_consume_context};
     use dioxus_desktop::{
         DesktopContext,
         tao::event::{Event, WindowEvent},
     };
     use std::{
-        cell::RefCell,
+        rc::Rc,
         sync::atomic::{AtomicBool, Ordering},
     };
 
-    type Slot = std::rc::Rc<RefCell<Option<DesktopContext>>>;
-
-    fn app(slot: Slot) -> Element {
-        *slot.borrow_mut() = Some(dioxus_desktop::window());
-        super::ui::app()
-    }
-
-    #[unsafe(no_mangle)]
+    // Android loads this symbol directly. The Rust test harness supplies its own main.
+    #[cfg_attr(not(test), unsafe(no_mangle))]
     pub extern "C" fn main() {
         static STARTED: AtomicBool = AtomicBool::new(false);
         if STARTED.swap(true, Ordering::AcqRel) {
             return;
         }
         super::platform::init_looper();
-        let slot = Slot::default();
-        let dom = VirtualDom::new_with_props(app, slot.clone());
-        let mut detached = false;
+        let dom = VirtualDom::new(super::ui::app);
+        let mut current = Rc::downgrade(&dom.runtime());
+        let mut detached = None;
         let options = super::options()
             .with_exits_when_last_window_closes(false)
             .with_custom_event_handler(move |event, _| match event {
                 Event::WindowEvent {
                     event: WindowEvent::Destroyed,
                     ..
-                } => detached = true,
-                Event::Resumed if detached => {
-                    detached = false;
-                    if let Some(w) = slot.borrow_mut().take() {
-                        drop(w.new_window(
-                            VirtualDom::new_with_props(app, slot.clone()),
-                            super::options(),
-                        ));
+                } => {
+                    // Dioxus provides this context before the WebView's JS starts.
+                    // The root component may never render if Android recreates the
+                    // Activity during launch. Capture it before Dioxus drops the DOM.
+                    detached = current.upgrade().and_then(|runtime| {
+                        runtime.in_scope(ScopeId::ROOT, try_consume_context::<DesktopContext>)
+                    });
+                }
+                Event::Resumed => {
+                    if let Some(window) = detached.take() {
+                        let next = VirtualDom::new(super::ui::app);
+                        current = Rc::downgrade(&next.runtime());
+                        drop(window.new_window(next, super::options()));
                     }
                 }
                 _ => {}

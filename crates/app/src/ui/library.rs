@@ -1,5 +1,15 @@
 use super::*;
 
+pub(super) fn registration_origin(target: &Target, device: &crate::data::Binding) -> String {
+    match &device.via {
+        None => "手動登録".into(),
+        Some(via) => match via.introducer(target) {
+            Some(phone) => format!("紹介元　{}", phone.name),
+            None => "紹介元のスマホは登録解除済み".into(),
+        },
+    }
+}
+
 #[component]
 pub(super) fn Devices() -> Element {
     let mut ui = use_context::<Ui>();
@@ -77,12 +87,14 @@ fn DeviceItem(target: Target, peer: String) -> Element {
     let ui = use_context::<Ui>();
     let device = target.binding(&peer).unwrap();
     let desc = device.direction.label(device.host);
+    let origin = registration_origin(&target, device);
     let id = target.id.clone();
     rsx! {
         button { class:"row compact", onclick:move |_| ui.open(id.clone()),
             {icon(if target.directory() {"folder"} else {"file"})}
             span { class:"grow", strong { "{target.label()}" }
                 span { class:"meta", span { "{device.link.label()}" } span { "{desc}" } }
+                span { class:"sub cut", title:origin.clone(), "{origin}" }
             }
             if !target.enabled || !device.enabled { span { class:"tag", "停止中" } }
             {icon("right")}

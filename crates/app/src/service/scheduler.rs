@@ -234,7 +234,7 @@ impl Engine {
             for b in t
                 .devices
                 .iter()
-                .filter(|b| b.host && b.enabled && b.link == Link::Lan)
+                .filter(|b| b.host && b.available() && b.link == Link::Lan)
             {
                 let key = (t.id.clone(), b.peer.clone());
                 let manual = data.schedule.requested.contains_key(&key);
@@ -253,6 +253,7 @@ impl Engine {
         }
         if !listen {
             *listener = None;
+            subscriptions.suspend();
             if data.status.issue.starts_with("LAN 待受") {
                 data.status.issue.clear();
                 self.publish();
@@ -305,16 +306,20 @@ impl Engine {
             &grants,
             subscriptions,
         ) {
-            Ok(Some((stream, addr))) if self.handshakes.load(Ordering::Acquire) < 6 => {
-                let engine = self.clone();
-                self.handshakes.fetch_add(1, Ordering::AcqRel);
-                thread::spawn(move || {
-                    let ctl = Control::default();
-                    if ctl.attach(&stream).is_ok() {
-                        let _ = engine.incoming(stream, Some(addr), &ctl, None);
-                    }
-                    engine.handshakes.fetch_sub(1, Ordering::AcqRel);
-                });
+            Ok(Some((stream, addr))) => {
+                if let Some(permit) = self.connections.admit(*addr.ip(), Instant::now()) {
+                    let engine = self.clone();
+                    let _ = thread::Builder::new().spawn(move || {
+                        let ctl = Control {
+                            admission: Some(permit.clone()),
+                            ..Control::default()
+                        };
+                        if ctl.attach(&stream).is_ok() {
+                            let stream = admission::Incoming::new(stream, permit);
+                            let _ = engine.incoming(stream, Some(addr), &ctl, None);
+                        }
+                    });
+                }
             }
             Err(_) => {
                 *listener = None;
@@ -428,7 +433,7 @@ impl Engine {
         id: &str,
         wifi: bool,
         control: &Control,
-    ) -> Result<(n2k_secure::Session<TcpStream>, SocketAddrV4)> {
+    ) -> Result<(n2k_secure::PendingSession<TcpStream>, SocketAddrV4)> {
         // A saved IP or a QR hint may now belong to another N2K device.
         // Do not send a pairing handle or a resume request to a candidate.
         let mut failure =
@@ -481,7 +486,7 @@ impl Engine {
                     .collect();
                 let wifi = self.inner().prefs.wifi_only;
                 let (session, addr) = self.dial(&endpoints, b.port, &b.peer, wifi, control)?;
-                self.resume(session, Some(addr), key, control)
+                self.resume(session.authenticate(&b.peer)?, Some(addr), key, control)
             }
             Link::Usb => {
                 #[cfg(target_os = "android")]
@@ -750,7 +755,8 @@ mod tests {
 
     // Distinct loopback ports stand in for machines on distinct LAN addresses.
     // Each accepts the TCP connection and presents its own device identity.
-    fn endpoint() -> (SocketAddrV4, String, thread::JoinHandle<Option<u8>>) {
+    fn endpoint(guest_id: &str) -> (SocketAddrV4, String, thread::JoinHandle<Option<u8>>) {
+        let guest_id = guest_id.to_owned();
         let state = tempdir().unwrap();
         let id = n2k_secure::local_id(state.path()).unwrap();
         let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, lan::test_port());
@@ -767,8 +773,10 @@ mod tests {
             };
             let control = Control::default();
             control.attach(&stream).unwrap();
-            let mut session =
-                n2k_secure::establish(stream, true, state.path(), "host", |_| true).ok()?;
+            let mut session = n2k_secure::establish(stream, true, state.path(), "host", |_| true)
+                .ok()?
+                .authenticate(&guest_id)
+                .ok()?;
             let mut byte = [0];
             session.read_exact(&mut byte).ok()?;
             Some(byte[0])
@@ -800,8 +808,8 @@ mod tests {
     fn check_address_change(discover: bool) {
         let home = tempdir().unwrap();
         let guest = test_engine(home.path());
-        let (stale, _, wrong) = endpoint();
-        let (current, id, right) = endpoint();
+        let (stale, _, wrong) = endpoint(&guest.id);
+        let (current, id, right) = endpoint(&guest.id);
         let mut hints = vec![stale];
         if !discover {
             hints.push(current);
@@ -813,9 +821,10 @@ mod tests {
             stale.port()
         };
         let control = Control::default();
-        let (mut session, addr) = guest.dial(&hints, port, &id, false, &control).unwrap();
+        let (session, addr) = guest.dial(&hints, port, &id, false, &control).unwrap();
+        let mut session = session.authenticate(&id).unwrap();
         assert_eq!(addr, current);
-        assert_eq!(session.peer.id, id);
+        assert_eq!(session.peer().id, id);
         session.write_all(&[42]).unwrap();
         session.flush().unwrap();
         assert_eq!(wrong.join().unwrap(), None);

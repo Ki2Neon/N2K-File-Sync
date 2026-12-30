@@ -1,5 +1,6 @@
 use super::*;
 use dioxus::html::HasFileData;
+use n2k_secure::CODE_LENGTH;
 
 fn list_location(profile: &Profile, platform: &Platform) -> String {
     let root = &profile.root;
@@ -171,7 +172,7 @@ pub(super) fn Choices() -> Element {
             (
                 Method::Code,
                 "PC から受け取る",
-                "相手の PC に表示された 4 文字を入力",
+                "相手の PC に表示されたコードを入力",
                 "code",
             ),
         ]
@@ -418,7 +419,7 @@ pub(super) fn Detail(target: Target) -> Element {
             if has_devices {
                 div { class:"list",
                     for b in target.devices.iter().cloned() {
-                        BindingRow { key:"{b.grant}", id:detail_id.clone(), device:b, enabled:on, folder:target.directory() }
+                        BindingRow { key:"{b.grant}", id:detail_id.clone(), origin:library::registration_origin(&target, &b), device:b, enabled:on, folder:target.directory() }
                     }
                 }
                 if MOBILE {
@@ -429,7 +430,7 @@ pub(super) fn Detail(target: Target) -> Element {
                     span { class:"tile subtle", {icon("devices")} }
                     h3 { "機器を追加して同期を開始" }
                     if MOBILE { p { "PC に表示される 2 枚の QR を続けて読み取る。" } }
-                    else { p { "スマホとは QR コード、PC 同士は 4 文字のコードで接続。" } }
+                    else { p { "スマホとは QR コード、PC 同士は {CODE_LENGTH} 文字のコードで接続。" } }
                     button { class:"primary", onclick:move |_| ui.connect(&detail_id),
                         {icon(if MOBILE {"scan"} else {"plus"})}
                         if MOBILE { "QR を読み取る" } else { "機器を追加" }
@@ -449,7 +450,13 @@ pub(super) fn Detail(target: Target) -> Element {
 }
 
 #[component]
-fn BindingRow(id: String, device: crate::data::Binding, enabled: bool, folder: bool) -> Element {
+fn BindingRow(
+    id: String,
+    origin: String,
+    device: crate::data::Binding,
+    enabled: bool,
+    folder: bool,
+) -> Element {
     let mut ui = use_context::<Ui>();
     let direction = device.direction.label(device.host);
     let status = ui.status.read();
@@ -485,6 +492,15 @@ fn BindingRow(id: String, device: crate::data::Binding, enabled: bool, folder: b
                 button { class:"toggle", role:"switch", aria_label:"{device.name} との同期", aria_checked: "{on}", disabled:!enabled,
                     onclick:move |_| { if let Err(e)=ui.engine.toggle(&toggle_id,Some(&peer),!on){ui.error(e);} },
                     i {}
+                }
+            }
+            details { class:"registration sub",
+                summary { "{origin} ・ 鍵の識別子を確認" }
+                p { "相手の端末" }
+                p { class:"fingerprint", "{device.peer}" }
+                if let Some(via) = &device.via {
+                    p { "紹介元のスマホ" }
+                    p { class:"fingerprint", "{via.peer}" }
                 }
             }
             if folder && device.direction != crate::data::Direction::Both && device.via.is_none() {

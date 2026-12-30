@@ -1,7 +1,7 @@
 //! Bounded messages inside the authenticated channel. A resume is valid
 //! only for an exact pair of reciprocal targets and the current grant.
 use super::*;
-use n2k_secure::Session;
+use n2k_secure::{Incoming, PendingSession, Session};
 use serde::de::DeserializeOwned;
 
 #[path = "usb_watch.rs"]
@@ -15,11 +15,6 @@ const CONTROL_MAX: usize = 8192;
 pub(super) enum Hello {
     Lane {
         ticket: String,
-    },
-    Pair {
-        handle: String,
-        #[serde(default)]
-        can_offer: bool,
     },
     UsbWatch {
         grants: Vec<String>,
@@ -44,7 +39,8 @@ enum Reply {
 }
 
 pub(super) fn send<S: Write + ?Sized, T: Serialize>(stream: &mut S, value: &T) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(CONTROL_MAX));
+    serde_json::to_writer(&mut *bytes, value)?;
     ensure!(bytes.len() <= CONTROL_MAX, "登録情報が大きすぎる");
     stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
     stream.write_all(&bytes)?;
@@ -57,7 +53,7 @@ pub(super) fn read<S: Read + ?Sized, T: DeserializeOwned>(stream: &mut S) -> Res
     stream.read_exact(&mut header)?;
     let size = u32::from_be_bytes(header) as usize;
     ensure!((1..=CONTROL_MAX).contains(&size), "接続情報の長さが不正");
-    let mut data = vec![0; size];
+    let mut data = zeroize::Zeroizing::new(vec![0; size]);
     stream.read_exact(&mut data)?;
     Ok(serde_json::from_slice(&data)?)
 }
@@ -242,30 +238,64 @@ impl Engine {
     ) -> Result<()> {
         let name = self.inner().prefs.name.clone();
         let transport = link(addr);
-        let mut session = n2k_secure::establish(stream, true, &self.platform.state, &name, |p| {
-            if p.id == self.id || control.check().is_err() {
-                return false;
-            }
-            if let Some(key) = selected_usb {
-                return transport == Link::Usb
-                    && p.id == key.1
-                    && self.authorized(key, true, transport).is_some();
-            }
-            let data = self.inner();
-            let offer = data.pair.as_ref().is_some_and(|p| {
-                !p.busy
-                    && p.expires > Instant::now()
-                    && p.offer.as_ref().is_some_and(|t| t.link == transport)
-            });
-            offer
-                || data.prefs.targets.iter().any(|t| {
-                    t.enabled
-                        && t.binding(&p.id)
-                            .is_some_and(|b| b.enabled && b.host && b.link == transport)
-                })
-        })?;
+        let pending = n2k_secure::establish_with(
+            stream,
+            true,
+            &self.platform.state,
+            &name,
+            |id| {
+                control.routing()?;
+                Ok(selected_usb.is_none_or(|key| key.1 == id)
+                    && self.registered_peer(id, true, transport).is_some())
+            },
+            |p| {
+                if p.id == self.id || control.check().is_err() {
+                    return false;
+                }
+                if let Some(key) = selected_usb {
+                    return transport == Link::Usb
+                        && p.id == key.1
+                        && self.authorized(key, true, transport).is_some();
+                }
+                let offer = self.inner().pair.as_ref().is_some_and(|p| {
+                    !p.busy
+                        && p.expires > Instant::now()
+                        && p.offer.as_ref().is_some_and(|t| t.link == transport)
+                });
+                offer || self.registered_peer(&p.id, true, transport).is_some()
+            },
+        )?;
         control.check()?;
-        let mut hello: Hello = read(&mut session)?;
+        let pin = self.registered_peer(&pending.peer().id, true, transport);
+        let (mut session, mut hello) = match pending.receive(pin.as_deref())? {
+            Incoming::LegacyPair { handle } => {
+                let mut data = self.inner();
+                if data.pair.as_ref().is_some_and(|p| {
+                    !p.busy
+                        && p.expires > Instant::now()
+                        && p.offer
+                            .as_ref()
+                            .is_some_and(|o| o.link == transport && o.handle == handle)
+                }) && let PairView::Show { legacy, .. } = &mut data.status.pair
+                    && !*legacy
+                {
+                    *legacy = true;
+                    self.publish();
+                }
+                bail!("新しく機器を登録するには、両方の端末で N2K の更新が必要。");
+            }
+            Incoming::Pair {
+                enrollment,
+                handle,
+                can_offer,
+            } => {
+                ensure!(selected_usb.is_none(), "登録済みの USB 端末を選択する");
+                return self.host_pair(enrollment, &handle, can_offer, addr, control);
+            }
+            Incoming::Registered(session, bytes) => {
+                (session, serde_json::from_slice::<Hello>(&bytes)?)
+            }
+        };
         if let Hello::UsbWatch { grants } = hello {
             ensure!(
                 transport == Link::Usb,
@@ -292,10 +322,6 @@ impl Engine {
                     &ticket,
                 );
             }
-            Hello::Pair { handle, can_offer } => {
-                ensure!(selected_usb.is_none(), "登録済みの USB 端末を選択する");
-                return self.host_pair(&mut session, &handle, can_offer, addr, control);
-            }
             Hello::UsbWatch { .. } | Hello::UsbDone => bail!("USB 変更照会の順序が不正"),
             Hello::Resume {
                 host,
@@ -305,7 +331,7 @@ impl Engine {
                 features,
             } => (host, guest, grant, direction, features),
         };
-        let key = (id, session.peer.id.clone());
+        let key = (id, session.peer().id.clone());
         let Some((target, device)) = self
             .authorized(&key, true, transport)
             .filter(|_| selected_usb.is_none_or(|selected| selected == &key))
@@ -315,6 +341,7 @@ impl Engine {
             send(&mut session, &Reply::Unavailable)?;
             bail!("この機器と同期対象の組み合わせは許可されていない");
         };
+        control.authorize()?;
         let Ok(_gate) = self.transfer.try_lock() else {
             send(&mut session, &Reply::Busy)?;
             bail!("ほかの対象を同期中");
@@ -357,29 +384,45 @@ impl Engine {
             .then(|| (t.clone(), b.clone()))
     }
 
+    fn registered_peer(&self, id: &str, host: bool, transport: Link) -> Option<String> {
+        self.inner()
+            .prefs
+            .targets
+            .iter()
+            .filter(|t| t.enabled)
+            .filter_map(|t| t.binding(id))
+            .find(|b| b.available() && b.host == host && b.link == transport)
+            .map(|b| b.peer.clone())
+    }
+
     pub(super) fn connect_peer<S: Read + Write>(
         &self,
         stream: S,
         transport: Link,
         expected_id: &str,
         control: &Control,
-    ) -> Result<Session<S>> {
+    ) -> Result<PendingSession<S>> {
         let name = self.inner().prefs.name.clone();
-        n2k_secure::establish(stream, false, &self.platform.state, &name, |p| {
-            if control.check().is_err() || p.id == self.id {
-                return false;
-            }
-            if transport == Link::Usb {
-                let data = self.inner();
-                data.prefs.targets.iter().any(|t| {
-                    t.enabled
-                        && t.binding(&p.id)
-                            .is_some_and(|b| b.enabled && !b.host && b.link == Link::Usb)
-                })
-            } else {
-                p.id == expected_id
-            }
-        })
+        n2k_secure::establish_with(
+            stream,
+            false,
+            &self.platform.state,
+            &name,
+            |id| {
+                Ok((transport == Link::Usb || id == expected_id)
+                    && self.registered_peer(id, false, transport).is_some())
+            },
+            |p| {
+                if control.check().is_err() || p.id == self.id {
+                    return false;
+                }
+                if transport == Link::Usb {
+                    self.registered_peer(&p.id, false, transport).is_some()
+                } else {
+                    p.id == expected_id
+                }
+            },
+        )
     }
 
     #[cfg(target_os = "android")]
@@ -390,15 +433,16 @@ impl Engine {
         control: &Control,
     ) -> Result<()> {
         let session = self.connect_peer(stream, Link::Usb, &expected.1, control)?;
-        self.note_usb_peer(&session.peer.id);
+        self.note_usb_peer(&session.peer().id);
         let Some(key) = usb_route(
             &mut self.inner(),
             expected,
-            &session.peer.id,
+            &session.peer().id,
             Instant::now(),
         ) else {
             return Ok(());
         };
+        let session = session.authenticate(&key.1)?;
         if let Err(e) = self.resume(session, None, &key, control) {
             self.connection_error(key, e);
         }
@@ -414,7 +458,7 @@ impl Engine {
     ) -> Result<()> {
         control.check()?;
         let transport = link(addr);
-        ensure!(session.peer.id == key.1, "接続先の端末が異なる");
+        ensure!(session.peer().id == key.1, "接続先の端末が異なる");
         let (target, binding) = self
             .authorized(key, false, transport)
             .context("同期設定が変更された")?;
@@ -499,7 +543,7 @@ impl Engine {
             data.schedule.dirty.remove(&key);
             request = data.schedule.take_manual(&key);
             data.task = Some((key.clone(), control.clone()));
-            data.status.active = Some(Active::new(key.0.clone(), &session.peer.name));
+            data.status.active = Some(Active::new(key.0.clone(), &session.peer().name));
             self.publish();
             data.schedule.priority.recent(&target, &device, started)
         };
@@ -714,7 +758,7 @@ impl Engine {
         let entry = Entry {
             at: Entry::time(),
             profile,
-            peer: session.peer.name.clone(),
+            peer: session.peer().name.clone(),
             duration_ms: started.elapsed().as_millis() as u64,
             totals,
             error,

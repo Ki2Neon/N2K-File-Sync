@@ -268,7 +268,8 @@ fn secure_session_over_packet_io_with_blocking_host_writes() -> anyhow::Result<(
     let guest = thread::spawn(move || -> anyhow::Result<String> {
         let mut session = n2k_secure::establish(phone, false, &guest_dir, "Android", |peer| {
             peer.id == host_id
-        })?;
+        })?
+        .authenticate(&host_id)?;
         session.enable_usb_batching();
         // A short write must return while the phone has not yet read the
         // packet. A drain after every TLS write would deadlock this turn.
@@ -279,10 +280,11 @@ fn secure_session_over_packet_io_with_blocking_host_writes() -> anyhow::Result<(
         session.write_all(&data)?;
         session.flush()?;
         session.finish()?;
-        Ok(session.peer.code)
+        Ok(session.peer().code.clone())
     });
     let mut server =
-        n2k_secure::establish(host, true, &host_dir, "PC", |peer| peer.id == guest_id)?;
+        n2k_secure::establish(host, true, &host_dir, "PC", |peer| peer.id == guest_id)?
+            .authenticate(&guest_id)?;
     server.enable_usb_batching();
     let mut sent: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
     server.write_all(&sent[..4096])?;
@@ -294,7 +296,7 @@ fn secure_session_over_packet_io_with_blocking_host_writes() -> anyhow::Result<(
     server.finish()?;
     sent.reverse();
     assert!(sent == echoed);
-    assert_eq!(guest.join().unwrap()?, server.peer.code);
+    assert_eq!(guest.join().unwrap()?, server.peer().code);
     Ok(())
 }
 
@@ -323,7 +325,8 @@ fn encrypted_folder_sync_then_reconnect_on_same_cable_for_one_changed_block() ->
         let mut session =
             n2k_secure::establish(stream, opts.is_host, &opts.state_dir, name, |peer| {
                 peer.id == opts.peer_id
-            })?;
+            })?
+            .authenticate(&opts.peer_id)?;
         session.enable_usb_batching();
         let cancel = AtomicBool::new(false);
         let summary = if fast {
@@ -347,7 +350,7 @@ fn encrypted_folder_sync_then_reconnect_on_same_cable_for_one_changed_block() ->
             n2k_sync::sync(&mut session, &opts, |_| {}, &cancel)?
         };
         session.finish()?;
-        Ok((summary, session.peer.code))
+        Ok((summary, session.peer().code.clone()))
     }
 
     let reconnect = cable();

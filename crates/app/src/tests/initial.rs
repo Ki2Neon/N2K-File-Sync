@@ -101,6 +101,10 @@ fn receiving_only_asks_for_a_folder_after_authentication_on_all_routes() {
             }
             let (expires, detected, shown, rules) = pending_destination(receiver);
             assert_eq!((detected, shown, rules), (kind, label, expected));
+            assert!(matches!(
+                receiver.snapshot().1.pair,
+                PairView::Destination { peer, .. } if peer == sender.settings().name
+            ));
             assert!(sender.settings().targets.is_empty() && receiver.settings().targets.is_empty());
             assert!(!receiver.platform.inbox.join(name).exists());
             let choice = SaveTo::Folder {
@@ -109,6 +113,8 @@ fn receiving_only_asks_for_a_folder_after_authentication_on_all_routes() {
             receiver.choose_destination(expires, choice, true);
             let sent = registered(sender, receiver);
             let received = registered(receiver, sender);
+            assert_eq!(sent.devices[0].name, receiver.settings().name);
+            assert_eq!(received.devices[0].name, sender.settings().name);
             assert_eq!(sent.devices[0].host, !mobile_source);
             assert_eq!(received.devices[0].host, mobile_source);
             assert_eq!(sent.devices[0].source, Some(true));
@@ -357,6 +363,8 @@ fn old_wire_stops_before_transfer_and_upgraded_grants_resume_without_pairing_aga
         let mut session = n2k_secure::establish(stream, false, &mobile.state, "phone", |peer| {
             peer.id == pc.id
         })
+        .unwrap()
+        .authenticate(&pc.id)
         .unwrap();
         let old = serde_json::json!({"Resume":{
             "host":id, "guest":other, "grant":saved.grant, "direction":"Both", "features":features,

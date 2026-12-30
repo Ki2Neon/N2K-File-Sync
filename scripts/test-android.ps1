@@ -27,7 +27,7 @@ try {
         throw 'Missing native test executables.'
     }
     $scratch = '/data/local/tmp/n2k-' + [guid]::NewGuid().ToString('N')
-    Invoke-N2kAdb shell mkdir $scratch
+    Invoke-N2kAdb shell mkdir -m 700 $scratch
     try {
         foreach ($artifact in $artifacts) {
             $testName = $artifact.target.name
@@ -37,11 +37,13 @@ try {
             Invoke-N2kAdb push $artifact.executable $binary
             try {
                 Invoke-N2kAdb shell chmod 700 $binary
-                Invoke-N2kAdb shell "TMPDIR=$scratch $binary --test-threads=2"
+                # adb shell can default to 000. Use the app's private permissions
+                # so test state directories and lock files aren't world-writable.
+                Invoke-N2kAdb shell "umask 077 && TMPDIR=$scratch $binary --test-threads=2"
                 if ($testName -eq 'e2e') {
                     # Shared storage forbids symlinks. Test link protection on internal storage above.
                     Write-Output 'Testing shared storage'
-                    Invoke-N2kAdb shell "TMPDIR=$scratch N2K_TEST_DATA_DIR=/sdcard/Download $binary --test-threads=2 --skip linked_directory_is_not_exported"
+                    Invoke-N2kAdb shell "umask 077 && TMPDIR=$scratch N2K_TEST_DATA_DIR=/sdcard/Download $binary --test-threads=2 --skip linked_directory_is_not_exported"
                 }
             } finally {
                 Invoke-N2kAdb shell unlink $binary

@@ -18,6 +18,7 @@ use tokio::sync::broadcast;
 use super::Platform;
 
 mod folders;
+mod keystore;
 pub use folders::{FolderMonitor, open_folder};
 mod tree;
 pub use tree::{
@@ -57,6 +58,7 @@ fn init_device(env: &mut JNIEnv, owner: &JObject) -> jni::errors::Result<()> {
             &[JValue::Object(&app)],
         )?;
         let _ = VM.set(env.get_java_vm()?);
+        n2k_secure::install_android_keystore(keystore::transform);
         let _ = DEVICE.set(env.new_global_ref(device)?);
     }
     Ok(())

@@ -13,7 +13,8 @@ const COMPARE: &[u8] = b"EXPERIMENTAL-N2K-v1-display-code";
 const MAX_NAME: usize = 128;
 const NONCE: usize = 32;
 
-pub(super) fn check_name(name: &str) -> Result<()> {
+/// Validate a display name, including a name learned after registration.
+pub fn check_name(name: &str) -> Result<()> {
     ensure!(
         !name.trim().is_empty()
             && name.len() <= MAX_NAME

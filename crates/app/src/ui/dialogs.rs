@@ -1,4 +1,5 @@
 use super::*;
+use n2k_secure::CODE_LENGTH;
 
 #[component]
 pub(super) fn Overlay() -> Element {
@@ -87,6 +88,17 @@ fn RoleChoice(mut source: Signal<bool>) -> Element {
     }
 }
 
+// Group only the displayed value. The service and SPAKE2 use eight ASCII
+// characters without a separator.
+fn grouped_code(code: &str) -> String {
+    let mut display = String::with_capacity(CODE_LENGTH + 1);
+    display.push_str(code);
+    if code.len() > CODE_LENGTH / 2 {
+        display.insert(CODE_LENGTH / 2, ' ');
+    }
+    display
+}
+
 #[cfg(not(target_os = "android"))]
 #[component]
 fn ConnectionFields(
@@ -94,7 +106,7 @@ fn ConnectionFields(
     joining: bool,
     mut link: Signal<Link>,
     selected: Signal<String>,
-    mut code: Signal<String>,
+    mut code: Signal<service::Secret>,
 ) -> Element {
     let wired = !pc && link() == Link::Usb;
     rsx! {
@@ -113,8 +125,16 @@ fn ConnectionFields(
         }
         if joining {
             h3 { "相手の PC に表示されたコード" }
-            input { class:"code", aria_label:"4 文字のコード", maxlength:4, placeholder:"AB12", autocomplete:"off", spellcheck:false,
-                value:"{code}", oninput:move |e| code.set(e.value().chars().filter(|c| c.is_ascii_alphanumeric()).take(4).collect::<String>().to_ascii_uppercase()) }
+            input { class:"code", aria_label:"{CODE_LENGTH} 文字のコード", maxlength:"{CODE_LENGTH + 1}", placeholder:"AB12 CD34", autocomplete:"off", spellcheck:false,
+                value:grouped_code(&code.read()),
+                oninput:move |e| {
+                    let mut input = e.value();
+                    input.retain(|c| c.is_ascii_alphanumeric());
+                    input.truncate(CODE_LENGTH);
+                    input.make_ascii_uppercase();
+                    code.set(input.into());
+                }
+            }
         }
     }
 }
@@ -125,11 +145,11 @@ fn Receive(method: Method) -> Element {
     let ui = use_context::<Ui>();
     let link = use_signal(|| Link::Lan);
     let selected = use_signal(String::new);
-    let code = use_signal(String::new);
+    let code = use_signal(service::Secret::default);
     let pc = method == Method::Code;
     let wired = !pc && link() == Link::Usb;
     let disabled = if pc {
-        code.read().len() != 4
+        code.read().len() != CODE_LENGTH
     } else {
         wired && selected.read().is_empty()
     };
@@ -142,7 +162,7 @@ fn Receive(method: Method) -> Element {
             ConnectionFields { pc, joining:pc, link, selected, code }
             button { class:"primary full", disabled:*ui.busy.read() || disabled, onclick:move |_| {
                 let result = if pc {
-                    ui.engine.join_target(None,code())
+                    ui.engine.join_target(None,code.read().to_string())
                 } else {
                     ui.engine.receive_from_phone(if wired { Some(selected()) } else { None })
                 };
@@ -380,7 +400,7 @@ fn Connect(dest: service::PairTarget) -> Element {
     #[cfg(not(target_os = "android"))]
     let link = use_signal(|| Link::Lan);
     #[cfg(not(target_os = "android"))]
-    let code = use_signal(String::new);
+    let code = use_signal(service::Secret::default);
     #[cfg(not(target_os = "android"))]
     let selected = use_signal(String::new);
     #[cfg(not(target_os = "android"))]
@@ -390,7 +410,8 @@ fn Connect(dest: service::PairTarget) -> Element {
     #[cfg(not(target_os = "android"))]
     let wired = !pc && link() == Link::Usb;
     #[cfg(not(target_os = "android"))]
-    let disabled = (joining && code.read().len() != 4) || (wired && selected.read().is_empty());
+    let disabled =
+        (joining && code.read().len() != CODE_LENGTH) || (wired && selected.read().is_empty());
     #[cfg(target_os = "android")]
     let disabled = false;
     #[cfg(not(target_os = "android"))]
@@ -473,7 +494,7 @@ fn Connect(dest: service::PairTarget) -> Element {
                 }
                 #[cfg(not(target_os="android"))]
                 let result = if joining {
-                    ui.engine.join_target(Some(candidate),code())
+                    ui.engine.join_target(Some(candidate),code.read().to_string())
                 } else {
                     ui.engine.offer_target(candidate,method(),if wired {Some(selected())} else {None})
                 };
@@ -556,7 +577,7 @@ fn Pair() -> Element {
     let status = ui.status.read();
     rsx! {
         match &status.pair {
-            PairView::Show { method, value, second, expires, tries } => {
+            PairView::Show { method, value, second, legacy, expires, tries } => {
                 let qr=*method==Method::Qr;
                 rsx! {
                     h2 { id:"dialog-title", if qr { "スマホを登録" } else { "PC を登録" } }
@@ -571,10 +592,11 @@ fn Pair() -> Element {
                             if *second { p { "そのまま 2 枚目を読み取り、受け取る端末で保存先を選ぶ。" } }
                             else { p { "スマホの N2K で QR を読み取り、次の QR が表示されるまでカメラを向けたままにする。" } }
                         } else {
-                            div { class:"code output", "{value}" }
-                            p { "もう一方の PC で「PC から受け取る」を選び、このコードを入力する。" }
+                            div { class:"code output", {grouped_code(value)} }
+                            p { "もう一方の PC で「PC から受け取る」を選び、8 文字を続けて入力する。" }
                             if *tries>0 { p { class:"warn", "コードが一致しない。あと {3-tries} 回" } }
                         }
+                        if *legacy { p { class:"warn", "相手の N2K が旧版のため登録できない。両方の端末で N2K を更新してから、もう一度登録する。" } }
                         Countdown { expires:*expires }
                     }
                 }
@@ -612,7 +634,7 @@ fn Pair() -> Element {
 }
 
 #[component]
-fn Qr(payload: String) -> Element {
+fn Qr(payload: service::Secret) -> Element {
     // Only the QR encoder's numeric coordinates and fixed SVG markup enter
     // innerHTML. The source string is never included as SVG text.
     let svg = use_memo(use_reactive((&payload,), |(payload,)| {

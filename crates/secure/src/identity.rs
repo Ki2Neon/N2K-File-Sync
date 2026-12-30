@@ -1,7 +1,7 @@
-//! Per-device identities. Never overwrite an existing key, even on decode error.
+//! Per-device identities. A verified one-way migration preserves the original
+//! identity. Decode errors must never cause replacement or regeneration.
 
 use std::{
-    fs::{self, File},
     io::{ErrorKind, Read, Write},
     path::Path,
     sync::Arc,
@@ -18,13 +18,16 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     sign::CertifiedKey,
 };
-use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
+use crate::storage::StateDir;
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod android;
 #[cfg(windows)]
 mod dpapi;
 
-const KEY_FILE: &str = "n2k-identity-v1.key";
+pub(super) const KEY_FILE: &str = "n2k-identity-v1.key";
 const MAX_KEY_SIZE: u64 = 16 * 1024;
 
 pub(super) type Id = [u8; 32];
@@ -54,8 +57,7 @@ fn decode(pkcs8: &[u8]) -> Result<Identity> {
     Ok(Identity { key, id })
 }
 
-fn create(state_dir: &Path, path: &Path) -> Result<()> {
-    fs::create_dir_all(state_dir)?;
+fn generate() -> Result<Zeroizing<Vec<u8>>> {
     let key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)?;
     let pkcs8 = key.to_pkcs8v1()?;
     let identity = decode(pkcs8.as_ref())?;
@@ -64,10 +66,17 @@ fn create(state_dir: &Path, path: &Path) -> Result<()> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(32 + pkcs8.as_ref().len()));
     bytes.extend_from_slice(&identity.id);
     bytes.extend_from_slice(pkcs8.as_ref());
+    Ok(bytes)
+}
+
+fn create(state_dir: &StateDir<'_>, path: &Path) -> Result<()> {
+    let bytes = generate()?;
     #[cfg(windows)]
     let bytes = dpapi::protect(&bytes)?;
+    #[cfg(target_os = "android")]
+    let bytes = android::seal(&bytes, android::keystore()?)?;
 
-    let mut file = NamedTempFile::new_in(state_dir)?;
+    let mut file = state_dir.temporary()?;
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
     // Concurrent first use can race. Both callers load the winning file.
@@ -80,27 +89,34 @@ fn create(state_dir: &Path, path: &Path) -> Result<()> {
 
 pub(super) fn load(state_dir: &Path) -> Result<Identity> {
     let path = state_dir.join(KEY_FILE);
-    let metadata = match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            create(state_dir, &path).context("端末鍵の保存に失敗")?;
-            fs::symlink_metadata(&path)?
+    let dir = StateDir::open(state_dir)?;
+    let file = match dir.key()? {
+        None => {
+            create(&dir, &path).context("端末鍵の保存に失敗")?;
+            dir.key()?.context("作成した端末鍵が見つからない")?
         }
-        other => other?,
+        Some(file) => file,
     };
-    ensure!(metadata.is_file(), "端末鍵の保存先が通常ファイルではない");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(metadata.mode() & 0o077 == 0, "端末鍵のアクセス権が広すぎる");
-    }
-
-    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_KEY_SIZE as usize + 1));
-    File::open(path)?
-        .take(MAX_KEY_SIZE + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_KEY_SIZE, "端末鍵のサイズが不正");
+    let bytes = read_key(file)?;
     #[cfg(windows)]
     let bytes = dpapi::unprotect(&bytes)?;
+    #[cfg(target_os = "android")]
+    {
+        android::restore_or_migrate(&dir, &path, &bytes, android::keystore()?)
+            .context("Android の端末鍵の読み込みまたは暗号化に失敗した")
+    }
+    #[cfg(not(target_os = "android"))]
+    parse(&bytes)
+}
+
+fn read_key(file: std::fs::File) -> Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_KEY_SIZE as usize + 1));
+    file.take(MAX_KEY_SIZE + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_KEY_SIZE, "端末鍵のサイズが不正");
+    Ok(bytes)
+}
+
+fn parse(bytes: &[u8]) -> Result<Identity> {
     let (id, pkcs8) = bytes.split_at_checked(32).context("端末鍵が破損している")?;
     let identity = decode(pkcs8).context("端末鍵が破損している")?;
     ensure!(identity.id == id, "端末鍵と公開鍵の指紋が一致しない");

@@ -67,7 +67,7 @@ fn stop(e: Arc<Engine>) {
 
 fn code(e: &Engine) -> String {
     match e.snapshot().1.pair {
-        PairView::Show { value, .. } => value,
+        PairView::Show { value, .. } => value.to_string(),
         _ => panic!("no active invitation"),
     }
 }
@@ -244,23 +244,37 @@ fn authenticated_lanes_transfer_both_directions_and_close_with_primary() -> Resu
     assert!(fs::read(guest.platform.inbox.join("a"))? == a);
     assert!(fs::read(host.platform.inbox.join("b"))? == b);
     wait("all auxiliary sessions closed", || {
-        host.handshakes.load(Ordering::Acquire) == 0
+        host.connections.counts() == (0, 0)
     });
 
-    // Leave only one listener slot. The primary gets it and the first
-    // auxiliary handshake fails. Both peers must agree to one stream.
-    host.handshakes.store(5, Ordering::Release);
+    // Leave one authorized slot for the primary. Further handshakes may
+    // start, but no lane can be promoted. Both peers must use one stream.
+    let occupied = (0..5)
+        .map(|i| {
+            let control = Control {
+                admission: Some(
+                    host.connections
+                        .admit(Ipv4Addr::new(127, 0, 1, i), Instant::now())
+                        .unwrap(),
+                ),
+                ..Control::default()
+            };
+            control.routing().unwrap();
+            control.authorize().unwrap();
+            control
+        })
+        .collect::<Vec<_>>();
     fs::write(host.platform.inbox.join("fallback"), b"fallback")?;
     host.request(&h)?;
     guest.request(&g)?;
     wait("fallback to the primary stream", || {
-        host.handshakes.load(Ordering::Acquire) == 5
+        host.connections.counts() == (0, 5)
             && guest.platform.inbox.join("fallback").is_file()
             && [&host, &guest].iter().all(|e| {
                 e.lane_test.opened.load(Ordering::Relaxed) == 0 && e.inner().task.is_none()
             })
     });
-    host.handshakes.store(0, Ordering::Release);
+    drop(occupied);
     assert_eq!(
         fs::read(guest.platform.inbox.join("fallback"))?,
         b"fallback"
@@ -363,11 +377,17 @@ fn code_roles_pause_exact_grants_and_automatic_local_discovery() {
     host.offer(&id, Method::Code, Direction::Phone, None)
         .unwrap();
     let password = code(&host);
-    assert_eq!(password.len(), 4);
+    assert_eq!(password.len(), 8);
     assert!(password.bytes().all(|b| b.is_ascii_alphanumeric()));
     fs::write(host.platform.inbox.join("sent"), "ok").unwrap();
     fs::write(guest.platform.inbox.join("private"), "local").unwrap();
-    guest.join(&local, password.to_lowercase()).unwrap();
+    assert!(guest.join(&local, password[..4].to_owned()).is_err());
+    assert!(guest.join(&local, "ABC DEF12".into()).is_err());
+    assert!(guest.join(&local, "ABCDEF123".into()).is_err());
+    assert!(guest.inner().pair.is_none());
+    let mut grouped = password.to_lowercase();
+    grouped.insert(4, ' ');
+    guest.join(&local, grouped).unwrap();
     wait("pc enrollment", || {
         guest
             .settings()
@@ -430,6 +450,100 @@ fn code_roles_pause_exact_grants_and_automatic_local_discovery() {
 }
 
 #[test]
+fn unknown_peers_only_see_the_placeholder_while_an_invitation_is_open() -> Result<()> {
+    let root = tempdir()?;
+    let host = device(root.path(), "private-host", port());
+    let guest = device(root.path(), "private-guest", port());
+    let id = add(&host);
+    host.offer(&id, Method::Qr, Direction::Both, None)?;
+    let handle = host
+        .inner()
+        .pair
+        .as_ref()
+        .unwrap()
+        .offer
+        .as_ref()
+        .unwrap()
+        .handle
+        .clone();
+    let mut wrong = handle.clone();
+    wrong.replace_range(..1, if handle.starts_with('a') { "b" } else { "a" });
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    for (request, expected_legacy) in [
+        (serde_json::json!("UsbDone"), false),
+        (
+            serde_json::json!({"Pair":{"handle":wrong,"can_offer":true}}),
+            false,
+        ),
+        (
+            serde_json::json!({"Pair":{"handle":handle,"can_offer":true}}),
+            true,
+        ),
+    ] {
+        let stream = TcpStream::connect(listener.local_addr()?)?;
+        let (server, _) = listener.accept()?;
+        thread::scope(|scope| -> Result<()> {
+            let check = scope.spawn(|| {
+                let ctl = Control::default();
+                ctl.attach(&server)?;
+                host.incoming(
+                    server,
+                    Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port)),
+                    &ctl,
+                    None,
+                )
+            });
+            let ctl = Control::default();
+            ctl.attach(&stream)?;
+            let pending = guest.connect_peer(stream, Link::Lan, &host.id, &ctl)?;
+            assert_eq!(pending.peer().name, "N2K");
+            // Knowing the listener ID does not give the guest a registration.
+            let mut session = pending.authenticate(&host.id)?;
+            protocol::send(&mut session, &request)?;
+            assert!(check.join().unwrap().is_err());
+            Ok(())
+        })?;
+        assert!(host.settings().target(&id)?.devices.is_empty());
+        assert!(matches!(
+            host.snapshot().1.pair,
+            PairView::Show { tries: 0, legacy, second: false, .. } if legacy == expected_legacy
+        ));
+    }
+    stop(guest);
+    stop(host);
+    Ok(())
+}
+
+#[test]
+fn invitation_snapshots_share_one_buffer_and_release_it_on_cancel() {
+    let root = tempdir().unwrap();
+    let host = device(root.path(), "host", port());
+    let id = add(&host);
+    for method in [Method::Code, Method::Qr] {
+        host.offer(&id, method, Direction::Both, None).unwrap();
+        let PairView::Show { value, .. } = host.snapshot().1.pair else {
+            panic!()
+        };
+        let (secret, display) = {
+            let data = host.inner();
+            let t = data.pair.as_ref().unwrap().offer.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&t.display.0, &value.0));
+            assert_eq!(
+                Arc::ptr_eq(&t.display.0, &t.secret.0),
+                method == Method::Code
+            );
+            (Arc::downgrade(&t.secret.0), Arc::downgrade(&t.display.0))
+        };
+        host.cancel_pair();
+        drop(value);
+        wait("release invitation", || {
+            secret.strong_count() == 0 && display.strong_count() == 0
+        });
+    }
+    stop(host);
+}
+
+#[test]
 fn bad_code_expires_after_three_tries_without_persisting_a_peer() {
     let root = tempdir().unwrap();
     let p = port();
@@ -439,9 +553,11 @@ fn bad_code_expires_after_three_tries_without_persisting_a_peer() {
     let local = add(&b);
     fs::write(a.platform.inbox.join("private"), "only me").unwrap();
     a.offer(&id, Method::Code, Direction::Both, None).unwrap();
-    let wrong = if code(&a) == "2345" { "A123" } else { "2345" };
+    let mut wrong = code(&a);
+    let replacement = if wrong.starts_with('A') { "B" } else { "A" };
+    wrong.replace_range(..1, replacement);
     for _ in 0..3 {
-        b.join(&local, wrong.to_owned()).unwrap();
+        b.join(&local, wrong.clone()).unwrap();
         wait("wrong code rejected", || {
             matches!(b.snapshot().1.pair, PairView::Failed(_))
         });

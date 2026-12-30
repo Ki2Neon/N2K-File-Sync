@@ -240,6 +240,8 @@ fn notification_cannot_bypass_resume_or_change_its_authorized_direction() {
         ctl.attach(&client).unwrap();
         let mut session = phone
             .connect_peer(client, Link::Usb, &host.id, &ctl)
+            .unwrap()
+            .authenticate(&host.id)
             .unwrap();
         let target = &phone.settings().targets[0];
         let b = &target.devices[0];

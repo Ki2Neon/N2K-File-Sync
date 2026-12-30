@@ -8,7 +8,7 @@ use aws_lc_rs::{hmac, rand};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use zeroize::Zeroizing;
 
-use crate::{Session, State, identity::Id, pairing::send, tls::Channel};
+use crate::{Enrollment, Session, identity::Id, pairing::send, tls::Channel};
 
 const CODE: &[u8] = b"EXPERIMENTAL-N2K-v1-code";
 const INVITE: &[u8] = b"EXPERIMENTAL-N2K-v1-qr-invite";
@@ -19,18 +19,21 @@ const PREFIX: &str = "N2K2:";
 // fixed size. Even mismatched methods will not wait for a longer frame.
 const FRAME: usize = 33;
 
-/// Verify a single-use, random four-character PC code (`[A-Z0-9]{4}`) using
+/// Number of uppercase ASCII letters or digits in a PC invitation.
+pub const CODE_LENGTH: usize = 8;
+
+/// Verify a single-use, random eight-character PC code (`[A-Z0-9]{8}`) using
 /// SPAKE2 with TLS-bound key confirmation. The caller must bound the lifetime
 /// and total attempts of each invitation, including across connections.
 /// Drop the session on any error. Never use the code as a persistent key.
-pub fn verify_code<S: Read + Write>(session: &mut Session<S>, code: &str) -> Result<()> {
+pub fn verify_code<S: Read + Write>(session: Enrollment<S>, code: &str) -> Result<Session<S>> {
     register(session, |registration| {
         ensure!(
-            code.len() == 4
+            code.len() == CODE_LENGTH
                 && code
                     .bytes()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()),
-            "コードは半角の英大文字と数字で 4 文字入力する"
+            "コードは半角の英大文字と数字で {CODE_LENGTH} 文字入力する"
         );
         let password = Password::new(code.as_bytes());
         let guest = Identity::new(&registration.ids[1]);
@@ -56,7 +59,7 @@ pub fn verify_code<S: Read + Write>(session: &mut Session<S>, code: &str) -> Res
         let key = hmac::Key::new(hmac::HMAC_SHA256, &shared);
         registration
             .prove(&key, CODE, b'C')
-            .context("4 文字のコードが一致しないか接続が切れた")
+            .context("登録コードが一致しないか接続が切れた")
     })
 }
 
@@ -69,10 +72,10 @@ pub fn verify_code<S: Read + Write>(session: &mut Session<S>, code: &str) -> Res
 /// guest passes an empty string and expects the scanned payload in return.
 /// Bound both callback and transport timeouts. Drop the session on error.
 pub fn confirm_qr<S: Read + Write>(
-    session: &mut Session<S>,
+    session: Enrollment<S>,
     invitation: &str,
     show_or_scan: impl FnOnce(&str) -> Result<String>,
-) -> Result<()> {
+) -> Result<Session<S>> {
     register(session, |registration| {
         let first = decode_hex(invitation)?;
         let key = hmac::Key::new(hmac::HMAC_SHA256, &first[..]);
@@ -85,12 +88,12 @@ pub fn confirm_qr<S: Read + Write>(
             rand::fill(&mut secret[..])?;
             let input = image_input(binding, &secret);
             let tag = hmac::sign(&key, &input[..]);
-            let qr = Zeroizing::new(format!(
-                "{PREFIX}{}:{}",
-                hex::encode(&secret[..]),
-                hex::encode(tag)
-            ));
-            show_or_scan(&qr)?;
+            let mut qr = Zeroizing::new([0u8; 134]);
+            qr[..5].copy_from_slice(PREFIX.as_bytes());
+            hex::encode_to_slice(&secret[..], &mut qr[5..69])?;
+            qr[69] = b':';
+            hex::encode_to_slice(tag, &mut qr[70..])?;
+            let _ignored = Zeroizing::new(show_or_scan(std::str::from_utf8(&qr[..])?)?);
             secret
         } else {
             let qr = Zeroizing::new(show_or_scan("")?);
@@ -139,12 +142,10 @@ struct Registration<'a, S> {
 }
 
 fn register<S: Read + Write>(
-    session: &mut Session<S>,
+    session: Enrollment<S>,
     check: impl FnOnce(&mut Registration<'_, S>) -> Result<()>,
-) -> Result<()> {
-    // Never allow a failed or cancelled enrollment to become a sync channel.
-    let prior = std::mem::replace(&mut session.state, State::Rejected);
-    ensure!(prior == State::Open, "同じ接続で再登録できない");
+) -> Result<Session<S>> {
+    let Enrollment(mut session) = session;
     let ids = if session.is_host {
         [session.local_id, session.channel.peer_id]
     } else {
@@ -155,8 +156,7 @@ fn register<S: Read + Write>(
         is_host: session.is_host,
         ids,
     })?;
-    session.state = State::Registered;
-    Ok(())
+    Ok(session.authenticated())
 }
 
 impl<S: Read + Write> Registration<'_, S> {

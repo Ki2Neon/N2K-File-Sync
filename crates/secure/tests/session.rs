@@ -12,8 +12,19 @@ use std::{
     time::Duration,
 };
 
-use n2k_secure::{Peer, Session, establish, local_id};
+use n2k_secure::{Peer, PendingSession, Session, establish, local_id};
+#[cfg(not(target_os = "android"))]
 use tempfile::tempdir;
+
+#[cfg(target_os = "android")]
+#[path = "support/keystore.rs"]
+mod test_store;
+
+#[cfg(target_os = "android")]
+fn tempdir() -> io::Result<tempfile::TempDir> {
+    n2k_secure::install_android_keystore(test_store::transform);
+    tempfile::tempdir()
+}
 
 #[path = "session/registration.rs"]
 mod registration;
@@ -40,8 +51,8 @@ fn connect(
     host_approve: impl FnOnce(&Peer) -> bool + Send,
     guest_approve: impl FnOnce(&Peer) -> bool,
 ) -> (
-    anyhow::Result<Session<TcpStream>>,
-    anyhow::Result<Session<TcpStream>>,
+    anyhow::Result<PendingSession<TcpStream>>,
+    anyhow::Result<PendingSession<TcpStream>>,
 ) {
     let (a, b) = sockets();
     thread::scope(|s| {
@@ -60,21 +71,23 @@ fn both_see_same_code_and_can_reconnect_by_pinned_fingerprints() {
     assert_ne!(host_id, guest_id);
     assert_eq!(host_id.len(), 64);
     let (host, guest) = connect(a.path(), b.path(), |_| true, |_| true);
-    let mut host = host.unwrap();
-    let mut guest = guest.unwrap();
-    assert_eq!(host.peer.id, guest_id);
-    assert_eq!(guest.peer.id, host_id);
-    assert_eq!(host.peer.name, "スマートフォン");
-    assert_eq!(guest.peer.name, "PC");
-    assert_eq!(host.peer.code, guest.peer.code);
-    let groups: Vec<_> = host.peer.code.split(' ').collect();
+    let mut host = host.unwrap().authenticate(&guest_id).unwrap();
+    let mut guest = guest.unwrap().authenticate(&host_id).unwrap();
+    assert_eq!(host.peer().id, guest_id);
+    assert_eq!(guest.peer().id, host_id);
+    assert_eq!(host.peer().name, "N2K");
+    assert_eq!(host.local_name(), "PC");
+    assert_eq!(guest.peer().name, "N2K");
+    assert_eq!(guest.local_name(), "スマートフォン");
+    assert_eq!(host.peer().code, guest.peer().code);
+    let groups: Vec<_> = host.peer().code.split(' ').collect();
     assert_eq!(groups.len(), 3);
     assert!(
         groups
             .iter()
             .all(|g| g.len() == 4 && g.bytes().all(|b| b.is_ascii_digit()))
     );
-    let old_code = host.peer.code.clone();
+    let old_code = host.peer().code.clone();
 
     thread::scope(|s| {
         let payload = vec![0xA5; 3 * 1024 * 1024 + 71];
@@ -108,8 +121,8 @@ fn both_see_same_code_and_can_reconnect_by_pinned_fingerprints() {
     );
     let host = host.unwrap();
     let guest = guest.unwrap();
-    assert_eq!(host.peer.code, guest.peer.code);
-    assert_ne!(host.peer.code, old_code);
+    assert_eq!(host.peer().code, guest.peer().code);
+    assert_ne!(host.peer().code, old_code);
 }
 
 #[test]
@@ -133,7 +146,7 @@ fn another_device_using_the_same_name_cannot_claim_a_trusted_id() {
         a.path(),
         c.path(),
         |p| {
-            assert_eq!(p.name, "スマートフォン");
+            assert_eq!(p.name, "N2K");
             p.id == trusted
         },
         |_| true,
@@ -201,7 +214,10 @@ fn missing_close_notify_is_not_success() {
     let a = tempdir().unwrap();
     let b = tempdir().unwrap();
     let (host, guest) = connect(a.path(), b.path(), |_| true, |_| true);
-    let mut host = host.unwrap();
+    let mut host = host
+        .unwrap()
+        .authenticate(&local_id(b.path()).unwrap())
+        .unwrap();
     drop(guest.unwrap());
     let err = host.finish().unwrap_err();
     assert!(matches!(
@@ -240,6 +256,8 @@ impl Write for Fragmented {
 fn fragmented_transport_works_and_tampered_ciphertext_does_not_reach_sync() {
     let a = tempdir().unwrap();
     let b = tempdir().unwrap();
+    let guest_id = local_id(b.path()).unwrap();
+    let host_id = local_id(a.path()).unwrap();
     let (socket, guest_socket) = sockets();
     let flag = Arc::new(AtomicBool::new(false));
     let stream = Fragmented {
@@ -252,7 +270,10 @@ fn fragmented_transport_works_and_tampered_ciphertext_does_not_reach_sync() {
     let (received, ready) = mpsc::channel();
     thread::scope(|s| {
         let h = s.spawn(move || {
-            let mut host = establish(stream, true, a.path(), "PC", |_| true).unwrap();
+            let mut host = establish(stream, true, a.path(), "PC", |_| true)
+                .unwrap()
+                .authenticate(&guest_id)
+                .unwrap();
             host.write_all(b"ok").unwrap();
             host.flush().unwrap();
             ready.recv_timeout(Duration::from_secs(8)).unwrap();
@@ -262,7 +283,10 @@ fn fragmented_transport_works_and_tampered_ciphertext_does_not_reach_sync() {
             assert!(!flag.load(Ordering::SeqCst));
             let _ = host.read(&mut [0]);
         });
-        let mut guest = establish(guest_socket, false, b.path(), "Mobile", |_| true).unwrap();
+        let mut guest = establish(guest_socket, false, b.path(), "Mobile", |_| true)
+            .unwrap()
+            .authenticate(&host_id)
+            .unwrap();
         let mut ok = [0; 2];
         guest.read_exact(&mut ok).unwrap();
         assert_eq!(&ok, b"ok");
@@ -338,16 +362,21 @@ impl Write for Rendezvous {
 fn pairing_and_shutdown_work_with_blocking_half_duplex_transfers() {
     let a = tempdir().unwrap();
     let b = tempdir().unwrap();
+    let guest_id = local_id(b.path()).unwrap();
+    let host_id = local_id(a.path()).unwrap();
     for (host_ok, guest_ok) in [(true, true), (false, false), (false, true), (true, false)] {
         let (host, guest) = Rendezvous::pair();
         thread::scope(|s| {
             let host_dir = a.path();
+            let guest_id = &guest_id;
             let task = s.spawn(move || {
-                let mut session = establish(host, true, host_dir, "PC", |_| host_ok)?;
+                let mut session =
+                    establish(host, true, host_dir, "PC", |_| host_ok)?.authenticate(guest_id)?;
                 session.finish()?;
                 anyhow::Ok(())
             });
             let guest_result = establish(guest, false, b.path(), "Phone", |_| guest_ok)
+                .and_then(|session| session.authenticate(&host_id))
                 .and_then(|mut session| Ok(session.finish()?));
             for result in [task.join().unwrap(), guest_result] {
                 if host_ok && guest_ok {

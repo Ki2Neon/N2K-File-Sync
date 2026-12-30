@@ -1,6 +1,109 @@
 use super::*;
 use anyhow::Result;
-use n2k_secure::{confirm_qr, verify_code};
+use n2k_secure::{Enrollment, Incoming, confirm_qr, verify_code};
+const HANDLE: &str = "1234567890abcdef1234567890abcdef";
+
+fn receive<S: Read + Write>(host: PendingSession<S>) -> Result<Enrollment<S>> {
+    let Incoming::Pair {
+        enrollment,
+        handle,
+        can_offer,
+    } = host.receive(None)?
+    else {
+        panic!("unexpected access before registration")
+    };
+    assert_eq!(handle, HANDLE);
+    assert!(!can_offer);
+    Ok(enrollment)
+}
+
+fn start(a: &Path, b: &Path) -> (Enrollment<TcpStream>, Enrollment<TcpStream>) {
+    let (host, guest) = connect(a, b, |_| true, |_| true);
+    thread::scope(|scope| {
+        let h = scope.spawn(move || receive(host.unwrap()).unwrap());
+        let guest = guest.unwrap().request_pairing(HANDLE, false).unwrap();
+        (h.join().unwrap(), guest)
+    })
+}
+
+#[test]
+fn an_open_invitation_does_not_allow_other_control_frames() {
+    let a = tempdir().unwrap();
+    let b = tempdir().unwrap();
+    let id = local_id(a.path()).unwrap();
+    for bytes in [
+        b"\"UsbDone\"".as_slice(),
+        br#"{"Lane":{"ticket":"x"}}"#,
+        br#"{"PairV2":{"handle":"x","can_offer":true}}"#,
+        br#"{"PairV2":{"handle":"1234567890abcdef1234567890abcdef","can_offer":false,"path":"private"}}"#,
+        br#"{"Pair":{"handle":"x"}}"#,
+        br#"{"Pair":{"handle":"1234567890abcdef1234567890abcdef","path":"private"}}"#,
+    ] {
+        let (host, guest) = connect(a.path(), b.path(), |_| true, |_| true);
+        let mut guest = guest.unwrap().authenticate(&id).unwrap();
+        guest
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .unwrap();
+        guest.write_all(bytes).unwrap();
+        guest.flush().unwrap();
+        assert!(host.unwrap().receive(None).is_err());
+    }
+    let (host, guest) = connect(a.path(), b.path(), |_| true, |_| true);
+    assert!(host.unwrap().authenticate(&id).is_err());
+    assert!(guest.unwrap().request_pairing("bad", true).is_err());
+}
+
+#[test]
+fn legacy_requests_never_yield_a_session_or_proof_even_for_a_pinned_device() -> Result<()> {
+    let a = tempdir()?;
+    let b = tempdir()?;
+    let host_id = local_id(a.path())?;
+    let guest_id = local_id(b.path())?;
+    for pin in [None, Some(guest_id.as_str())] {
+        let (host, guest) = connect(a.path(), b.path(), |_| true, |_| true);
+        let mut guest = guest?.authenticate(&host_id)?;
+        let frame = br#"{"Pair":{"handle":"1234567890abcdef1234567890abcdef","can_offer":true}}"#;
+        guest.write_all(&(frame.len() as u32).to_be_bytes())?;
+        guest.write_all(frame)?;
+        guest.flush()?;
+        assert!(matches!(host?.receive(pin)?, Incoming::LegacyPair { handle } if handle == HANDLE));
+        assert!(!matches!(guest.read(&mut [0]), Ok(n) if n > 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn guest_requires_an_explicit_upgrade_ack_before_sending_proofs() -> Result<()> {
+    let a = tempdir()?;
+    let b = tempdir()?;
+    let guest_id = local_id(b.path())?;
+    for reject in [false, true] {
+        let (host, guest) = connect(a.path(), b.path(), |_| true, |_| true);
+        let mut host = host?.authenticate(&guest_id)?;
+        assert_eq!(host.peer().name, "N2K");
+        thread::scope(|scope| -> Result<()> {
+            let guest = scope.spawn(move || guest?.request_pairing(HANDLE, true));
+            let mut length = [0; 4];
+            host.read_exact(&mut length)?;
+            let mut bytes = vec![0; u32::from_be_bytes(length) as usize];
+            host.read_exact(&mut bytes)?;
+            assert_eq!(
+                bytes,
+                br#"{"PairV2":{"handle":"1234567890abcdef1234567890abcdef","can_offer":true}}"#
+            );
+            if reject {
+                host.write_all(b"obsolete")?;
+                host.flush()?;
+            } else {
+                drop(host);
+            }
+            let error = guest.join().unwrap().err().unwrap();
+            assert!(error.to_string().contains("更新"));
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
 
 const INVITE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -8,13 +111,13 @@ const INVITE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789
 fn enroll(
     host_dir: &Path,
     guest_dir: &Path,
-    host_action: impl FnOnce(&mut Session<TcpStream>) -> Result<()> + Send,
-    guest_action: impl FnOnce(&mut Session<TcpStream>) -> Result<()>,
+    host_action: impl FnOnce(Enrollment<TcpStream>) -> Result<Session<TcpStream>> + Send,
+    guest_action: impl FnOnce(Enrollment<TcpStream>) -> Result<Session<TcpStream>>,
 ) -> (Result<()>, Result<()>) {
-    let (host, guest) = connect(host_dir, guest_dir, |_| true, |_| true);
+    let (host, guest) = start(host_dir, guest_dir);
     thread::scope(|s| {
-        let h = s.spawn(move || host_action(&mut host.unwrap()));
-        let g = guest_action(&mut guest.unwrap());
+        let h = s.spawn(move || host_action(host).map(drop));
+        let g = guest_action(guest).map(drop);
         (h.join().unwrap(), g)
     })
 }
@@ -30,37 +133,32 @@ fn both_methods_allow_data_on_blocking_half_duplex_after_registration() {
         thread::scope(|s| {
             let host_dir = a.path();
             let h = s.spawn(move || -> Result<()> {
-                let mut host = establish(host, true, host_dir, "PC", |_| true)?;
-                let mut handle = [0; 6];
-                host.read_exact(&mut handle)?;
-                assert_eq!(&handle, b"public");
-                if qr {
-                    confirm_qr(&mut host, INVITE, |image| {
+                let host = receive(establish(host, true, host_dir, "PC", |_| true)?)?;
+                let mut host = if qr {
+                    confirm_qr(host, INVITE, |image| {
                         assert!(image.is_ascii() && image.starts_with("N2K2:"));
                         assert_eq!(image.len(), 134);
                         display.send(image.to_owned())?;
                         Ok("ignored".to_owned())
-                    })?;
+                    })?
                 } else {
-                    verify_code(&mut host, "AZ09")?;
-                }
+                    verify_code(host, "AZ09Q3K7")?
+                };
                 host.write_all(b"private")?;
                 host.flush()?;
                 Ok(host.finish()?)
             });
-            let mut guest =
-                establish(guest, false, b.path(), "Guest", |p| p.id == host_id).unwrap();
-            guest.write_all(b"public").unwrap();
-            guest.flush().unwrap();
-            if qr {
-                confirm_qr(&mut guest, INVITE, |prompt| {
+            let guest = establish(guest, false, b.path(), "Guest", |p| p.id == host_id).unwrap();
+            let guest = guest.request_pairing(HANDLE, false).unwrap();
+            let mut guest = if qr {
+                confirm_qr(guest, INVITE, |prompt| {
                     assert!(prompt.is_empty());
                     Ok(camera.recv_timeout(Duration::from_secs(3))?)
                 })
-                .unwrap();
+                .unwrap()
             } else {
-                verify_code(&mut guest, "AZ09").unwrap();
-            }
+                verify_code(guest, "AZ09Q3K7").unwrap()
+            };
             let mut data = [0; 7];
             guest.read_exact(&mut data).unwrap();
             assert_eq!(&data, b"private");
@@ -70,34 +168,15 @@ fn both_methods_allow_data_on_blocking_half_duplex_after_registration() {
     }
 }
 
-fn assert_closed(session: &mut Session<TcpStream>) {
-    assert_eq!(
-        session.read(&mut [0]).unwrap_err().kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(
-        session.write(&[0]).unwrap_err().kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    assert!(session.flush().is_err());
-    assert!(verify_code(session, "ABCD").is_err());
-    assert!(session.finish().is_err());
-}
-
 #[test]
 fn incorrect_code_rejects_both_peers_and_blocks_sync() {
     let a = tempdir().unwrap();
     let b = tempdir().unwrap();
-    let attempt = |session: &mut Session<TcpStream>, code: &str| {
-        let result = verify_code(session, code);
-        assert_closed(session);
-        result
-    };
     let (host, guest) = enroll(
         a.path(),
         b.path(),
-        |s| attempt(s, "B579"),
-        |s| attempt(s, "B57Q"),
+        |s| verify_code(s, "AB12B579"),
+        |s| verify_code(s, "AB12B57Q"),
     );
     assert!(host.is_err() && guest.is_err());
 }
@@ -106,25 +185,31 @@ fn incorrect_code_rejects_both_peers_and_blocks_sync() {
 fn invalid_codes_and_invitations_fail_before_exchange() {
     let a = tempdir().unwrap();
     let b = tempdir().unwrap();
-    for code in ["", "ABC", "ABCDE", "aBCD", "AB#D", "１A", "A 01"] {
-        let (host, guest) = connect(a.path(), b.path(), |_| true, |_| true);
-        let mut host = host.unwrap();
-        let error = verify_code(&mut host, code).unwrap_err();
+    for code in [
+        "",
+        "AB12",
+        "AB12CDE",
+        "AB12CDE34",
+        "aB12CD34",
+        "AB#2CD34",
+        "１ABC12",
+        "AB12 CD34",
+        "AB12 CD3",
+    ] {
+        let (host, _guest) = start(a.path(), b.path());
+        let error = verify_code(host, code).err().unwrap();
         assert!(error.to_string().contains("半角"));
-        assert_closed(&mut host);
-        drop(guest.unwrap());
     }
     for value in [
         INVITE.to_uppercase(),
         INVITE[..63].to_owned(),
         "g".repeat(64),
     ] {
-        let (host, guest) = connect(a.path(), b.path(), |_| true, |_| true);
-        let mut host = host.unwrap();
-        let error = confirm_qr(&mut host, &value, |_| panic!("unexpected display")).unwrap_err();
+        let (host, _guest) = start(a.path(), b.path());
+        let error = confirm_qr(host, &value, |_| panic!("unexpected display"))
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("形式"));
-        assert_closed(&mut host);
-        drop(guest.unwrap());
     }
 }
 
@@ -132,8 +217,8 @@ fn invalid_codes_and_invitations_fail_before_exchange() {
 fn wrong_first_qr_or_different_methods_never_open_second_scan() {
     let a = tempdir().unwrap();
     let b = tempdir().unwrap();
-    let qr = |s: &mut Session<TcpStream>| confirm_qr(s, INVITE, |_| panic!("unexpected QR step"));
-    let code = |s: &mut Session<TcpStream>| verify_code(s, "1A2B");
+    let qr = |s: Enrollment<TcpStream>| confirm_qr(s, INVITE, |_| panic!("unexpected QR step"));
+    let code = |s: Enrollment<TcpStream>| verify_code(s, "1A2B3C4D");
     for (host, guest) in [
         enroll(a.path(), b.path(), qr, |s| {
             confirm_qr(s, &"1".repeat(64), |_| panic!("unexpected camera"))

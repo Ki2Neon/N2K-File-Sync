@@ -1,5 +1,6 @@
 //! One engine per state directory. There is no WebView or foreground-Activity
 //! lifetime dependency in the scheduler, transport or sync worker.
+mod admission;
 mod direct;
 mod index;
 mod lanes;
@@ -7,6 +8,9 @@ mod pairing;
 mod progress;
 mod protocol;
 mod scheduler;
+#[cfg(all(test, target_os = "android"))]
+#[path = "../../secure/tests/support/keystore.rs"]
+mod test_store;
 #[cfg(all(test, not(target_os = "android")))]
 #[path = "tests.rs"]
 mod tests;
@@ -46,14 +50,33 @@ pub enum Method {
     Qr,
 }
 
+/// Invitation data can outlive a UI refresh. All snapshots share one buffer,
+/// erased on the last drop. Avoid implicit logging via Debug or Display.
+#[derive(Clone, Default, PartialEq)]
+pub struct Secret(Arc<zeroize::Zeroizing<String>>);
+
+impl From<String> for Secret {
+    fn from(value: String) -> Self {
+        Self(Arc::new(zeroize::Zeroizing::new(value)))
+    }
+}
+
+impl std::ops::Deref for Secret {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Default)]
 pub enum PairView {
     #[default]
     None,
     Show {
         method: Method,
-        value: String,
+        value: Secret,
         second: bool,
+        legacy: bool,
         expires: Instant,
         tries: u8,
     },
@@ -108,6 +131,7 @@ impl Status {
 
 #[derive(Clone, Default)]
 struct Control {
+    admission: Option<Arc<admission::Permit>>,
     stop: Arc<AtomicBool>,
     #[cfg(target_os = "android")]
     usb_read_ahead: Arc<AtomicBool>,
@@ -290,10 +314,10 @@ struct Ticket {
     // An Android source supplies the target only after both QR challenges.
     target: Option<PairTarget>,
     handle: String,
-    secret: String,
+    secret: Secret,
     method: Method,
     link: Link,
-    display: String,
+    display: Secret,
     #[cfg(not(target_os = "android"))]
     usb_id: Option<String>,
     usb_key: Option<String>,
@@ -324,7 +348,7 @@ struct Pairing {
     #[cfg(any(target_os = "android", test))]
     folder_choice: Option<std::sync::mpsc::SyncSender<bool>>,
     #[cfg(any(target_os = "android", test))]
-    scans: Option<std::sync::mpsc::SyncSender<String>>,
+    scans: Option<std::sync::mpsc::SyncSender<zeroize::Zeroizing<String>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -415,7 +439,7 @@ pub struct Engine {
     watch_flush: watch::Flush,
     patrol: OnceLock<std::sync::mpsc::SyncSender<()>>,
     power_revision: AtomicUsize,
-    handshakes: AtomicUsize,
+    connections: admission::Pool,
     #[cfg(test)]
     stopped: AtomicBool,
 }
@@ -460,12 +484,9 @@ pub fn already_running() -> bool {
 
 impl Engine {
     fn new(platform: Platform, port: u16) -> Result<Arc<Self>> {
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(platform.state.join("instance.lock"))?;
+        #[cfg(all(test, target_os = "android"))]
+        n2k_secure::install_android_keystore(test_store::transform);
+        let lock = n2k_secure::storage::StateDir::open(&platform.state)?.instance_lock()?;
         #[cfg(not(target_os = "android"))]
         lock.try_lock()
             .context("同じ保存場所を使う N2K が既に起動中")?;
@@ -490,7 +511,7 @@ impl Engine {
             lanes: Mutex::new(None),
             #[cfg(all(test, not(target_os = "android")))]
             lane_test: Default::default(),
-            handshakes: AtomicUsize::new(0),
+            connections: admission::Pool::default(),
             inner: Mutex::new(Inner {
                 prefs,
                 status: Status::default(),

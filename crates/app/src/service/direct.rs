@@ -465,9 +465,7 @@ impl Exchange {
 
 pub(super) fn baseline(target: &Target, b: &Binding) -> Option<n2k_sync::Relay> {
     let via = b.via.as_ref()?;
-    let phone = target
-        .binding(&via.peer)
-        .filter(|p| p.mobile && p.grant == via.grant && p.enabled)?;
+    let phone = via.introducer(target).filter(|p| p.enabled)?;
     Some(n2k_sync::Relay {
         peer_id: format!("{}:{}", phone.peer, phone.grant),
         item_id: format!("{}:{}", phone.peer, phone.remote),

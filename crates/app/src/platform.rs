@@ -221,6 +221,6 @@ pub fn tree_label(_: &str) -> Result<String> {
 
 pub fn init() -> Result<Platform> {
     let info = info()?;
-    std::fs::create_dir_all(&info.state).context("設定の保存場所を作成できない")?;
+    n2k_secure::storage::StateDir::open(&info.state).context("設定の保存場所を開けない")?;
     Ok(info)
 }

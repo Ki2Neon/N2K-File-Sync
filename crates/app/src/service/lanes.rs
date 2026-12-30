@@ -117,11 +117,12 @@ impl Engine {
             socket.peer_addr()? == std::net::SocketAddr::V4(addr),
             "追加接続先が異なる"
         );
-        connection.timeout(1800)?;
         let mut pending = self.lanes.lock().unwrap();
         let pending = pending.as_mut().context("追加接続の受付は終了した")?;
-        let slot = pending.claim(&session.peer.id, ticket)?;
+        let slot = pending.claim(&session.peer().id, ticket)?;
         let socket = pending.control.track_lane(socket)?;
+        connection.authorize()?;
+        connection.timeout(1800)?;
         let lane = Auxiliary {
             session,
             control: pending.control.clone(),
@@ -228,9 +229,10 @@ impl Setup<'_> {
         socket.set_read_timeout(Some(SECOND * 4))?;
         socket.set_write_timeout(Some(SECOND * 4))?;
         let handle = self.control.track_lane(socket.try_clone()?)?;
-        let mut session =
-            self.engine
-                .connect_peer(socket, Link::Lan, &self.device.peer, self.control)?;
+        let mut session = self
+            .engine
+            .connect_peer(socket, Link::Lan, &self.device.peer, self.control)?
+            .authenticate(&self.device.peer)?;
         send(&mut session, &Hello::Lane { ticket })?;
         handle.set_read_timeout(Some(SECOND * 1800))?;
         handle.set_write_timeout(Some(SECOND * 1800))?;
@@ -247,40 +249,40 @@ impl Setup<'_> {
         addr: SocketAddrV4,
         limit: usize,
     ) -> Result<Vec<Stream>> {
-        let tickets = read::<_, Vec<String>>(primary)?;
+        let mut tickets = read::<_, Vec<String>>(primary)?;
         ensure!(
             tickets.len() <= MAX_EXTRA && tickets.iter().all(|t| t.len() == 64),
             "追加接続の指定が不正"
         );
         // Drop all extras on a failed dial. Both ends still have the same
         // primary byte stream, with no file data in flight.
-        let mut lanes = if tickets.len().min(limit) <= 1 {
-            tickets
-                .into_iter()
-                .take(limit)
-                .map(|t| self.dial(addr, t))
-                .collect::<Result<Vec<_>>>()
-        } else {
-            // The tickets are independent. Open them concurrently and keep
-            // their negotiated order regardless of which handshake finishes first.
-            thread::scope(|scope| -> Result<Vec<Stream>> {
+        // Keep ticket order while respecting the listener's per-IP limit.
+        tickets.truncate(limit);
+        let mut lanes = thread::scope(|scope| -> Result<Vec<Stream>> {
+            let mut opened = Vec::new();
+            for batch in tickets.chunks_mut(admission::PER_IP) {
+                if let [single] = batch {
+                    opened.push(self.dial(addr, std::mem::take(single))?);
+                    continue;
+                }
                 let mut dials = Vec::new();
-                for ticket in tickets.into_iter().take(limit) {
+                for ticket in batch {
+                    let ticket = std::mem::take(ticket);
                     dials.push(
                         thread::Builder::new()
                             .name("n2k-lan-connect".into())
                             .spawn_scoped(scope, move || self.dial(addr, ticket))?,
                     );
                 }
-                dials
-                    .into_iter()
-                    .map(|dial| {
+                for dial in dials {
+                    opened.push(
                         dial.join()
-                            .map_err(|_| anyhow::anyhow!("追加接続のワーカーが停止した"))?
-                    })
-                    .collect()
-            })
-        }
+                            .map_err(|_| anyhow::anyhow!("追加接続のワーカーが停止した"))??,
+                    );
+                }
+            }
+            Ok(opened)
+        })
         .unwrap_or_default();
         self.control.check()?;
         send(primary, &lanes.len())?;

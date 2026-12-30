@@ -1,5 +1,5 @@
 //! IPv4 LAN discovery. A reply suggests where to try authenticated TLS.
-//! Neither the four-character code nor the persistent host ID goes on UDP.
+//! Neither the invitation code nor the persistent host ID goes on UDP.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -478,7 +478,7 @@ fn search(
     Ok(result.into_values().collect())
 }
 
-/// None finds hosts currently displaying a four-character code. With an ID,
+/// None finds hosts currently displaying a PC invitation code. With an ID,
 /// only the named host answers and no pairing ticket is sent.
 pub fn discover(port: u16, wifi_only: bool, host_id: Option<&str>) -> Result<Vec<Found>> {
     search(port, wifi_only, host_id, None, Duration::from_secs(1))

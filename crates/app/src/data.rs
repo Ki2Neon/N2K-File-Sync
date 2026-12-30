@@ -1,15 +1,17 @@
 //! Settings and recent runs are kept in the app's private directory, separate
 //! from both transferable files and the sync engine's comparison history.
 use std::{
-    fs::{self, File},
-    io::Write,
+    fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
+use n2k_secure::storage::StateDir;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use time::OffsetDateTime;
+use zeroize::Zeroizing;
 
 use crate::{lan, platform::Platform};
 
@@ -202,9 +204,14 @@ impl Theme {
 }
 
 pub fn random_hex(bytes: usize) -> Result<String> {
-    let mut buf = vec![0; bytes];
+    let mut buf = zeroize::Zeroizing::new(vec![0; bytes]);
     getrandom::fill(&mut buf).map_err(|_| anyhow::anyhow!("乱数を生成できない"))?;
-    Ok(buf.iter().map(|byte| format!("{byte:02x}")).collect())
+    let mut encoded = String::with_capacity(bytes * 2);
+    for byte in buf.iter() {
+        use std::fmt::Write;
+        write!(&mut encoded, "{byte:02x}")?;
+    }
+    Ok(encoded)
 }
 
 /// Item policy set by the device that provided the original selection.
@@ -329,16 +336,20 @@ pub struct Bridge {
 }
 
 impl Bridge {
+    /// A later registration with the same phone key is a different grant.
+    pub(crate) fn introducer<'a>(&self, target: &'a Target) -> Option<&'a Binding> {
+        target
+            .binding(&self.peer)
+            .filter(|phone| phone.mobile && phone.via.is_none() && phone.grant == self.grant)
+    }
+
     /// Two upgraded 0.3 listeners may both have supplied the same phone.
     /// A direct connection alone must not take either PC's settings away.
     pub(crate) fn has_local_source(&self, target: &Target) -> bool {
         self.check_policy
-            && target.binding(&self.peer).is_some_and(|phone| {
-                phone.mobile
-                    && phone.via.is_none()
-                    && phone.grant == self.grant
-                    && phone.source == Some(true)
-            })
+            && self
+                .introducer(target)
+                .is_some_and(|phone| phone.source == Some(true))
     }
 }
 
@@ -842,10 +853,9 @@ impl Settings {
     }
 
     pub fn load(platform: &Platform) -> Result<Self> {
-        let path = platform.state.join("settings.json");
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let file = match StateDir::open(&platform.state)?.settings()? {
+            Some(file) => file,
+            None => {
                 return Ok(Self {
                     name: platform.device.chars().take(32).collect(),
                     wifi_only: false,
@@ -860,14 +870,18 @@ impl Settings {
                     history: Vec::new(),
                 });
             }
-            Err(e) => return Err(e.into()),
         };
+        let len = file.metadata()?.len();
+        ensure!(len <= 16 * 1024 * 1024, "設定ファイルが大きすぎる");
+        let mut encoded = Zeroizing::new(Vec::with_capacity(len as usize + 1));
+        file.take(len + 1).read_to_end(&mut encoded)?;
         ensure!(
-            file.metadata()?.len() <= 16 * 1024 * 1024,
-            "設定ファイルが大きすぎる"
+            encoded.len() as u64 == len,
+            "読み込み中に設定ファイルが変更された"
         );
-        let mut settings: Self = serde_json::from_reader(file)
+        let mut settings: Self = serde_json::from_slice(&encoded)
             .context("設定を読み込めない。settings.json の内容を確認")?;
+        drop(encoded);
         // v1 had no reciprocal target IDs. Preserve local selections, but
         // never infer authority to expose a folder to a newly paired peer.
         if let Some(last) = settings.last.take() {
@@ -932,8 +946,10 @@ impl Settings {
     /// Dropping the handle abandons an interrupted enrollment.
     pub fn stage(&self, state: &Path) -> Result<NamedTempFile> {
         self.validate()?;
-        let mut tmp = NamedTempFile::new_in(state)?;
-        let bytes = serde_json::to_vec_pretty(self)?;
+        let directory = StateDir::open(state)?;
+        directory.settings()?;
+        let mut tmp = directory.temporary()?;
+        let bytes = Zeroizing::new(serde_json::to_vec_pretty(self)?);
         ensure!(bytes.len() <= 16 * 1024 * 1024, "設定ファイルが大きすぎる");
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;

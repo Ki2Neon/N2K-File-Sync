@@ -119,16 +119,20 @@ fn legacy_local_authority_stays_bound_to_the_exact_introducing_registration() {
     let via = direct.via.as_ref().unwrap();
     assert!(via.check_policy && !direct.host);
     let mut item = target(&b.remote, vec![mobile, direct.clone()]);
+    assert_eq!(via.introducer(&item), Some(&item.devices[0]));
     assert!(via.has_local_source(&item));
     assert!(item.upstream().is_none());
     item.devices[0].enabled = false;
+    assert!(via.introducer(&item).is_some());
     assert!(via.has_local_source(&item));
     item.devices[0].grant = random_hex(16).unwrap();
+    assert!(via.introducer(&item).is_none());
     assert!(!via.has_local_source(&item));
     item.devices[0].grant = via.grant.clone();
     item.devices[0].source = Some(false);
     assert!(!via.has_local_source(&item));
     item.devices.remove(0);
+    assert!(via.introducer(&item).is_none());
     assert!(!via.has_local_source(&item));
     assert_eq!(item.upstream().unwrap().peer, a.peer);
 }

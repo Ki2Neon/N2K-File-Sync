@@ -112,7 +112,7 @@ def enroll(host, guest, check_qr=False):
         host.click("キャンセル", "機器を追加")
     host.click("PC とコード", "コードを表示")
     code = host.ui("code")
-    assert re.fullmatch("[A-Z0-9]{4}", code)
+    assert re.fullmatch("[A-Z0-9]{4} [A-Z0-9]{4}", code)
     guest.click("作業資料", "機器を追加", "相手から受け取る", "PC とコード")
     assert not guest.ui("setup")["filters"] and guest.ui("setup")["direction"] is None
     guest.ui("enter", code)
@@ -298,7 +298,7 @@ def changes(stack, directory):
     host.click("同期", "作業資料", "機器を追加", "PC とコード", ".gitignore を適用", ".git を除外", "コードを表示")
     select("PC から受け取る")
     assert not receiver.ui("setup")["filters"]
-    receiver.ui("enter", host.ui("code"))
+    receiver.ui("enter", host.ui("code").replace(" ", ""))
     wait_for(lambda: "保存先を選ぶ" in (receiver.ui("detail") or ""), "no authenticated folder prompt")
     assert "作業資料" in receiver.ui("detail") and "フォルダー" in receiver.ui("detail")
     select("保存先を指定")

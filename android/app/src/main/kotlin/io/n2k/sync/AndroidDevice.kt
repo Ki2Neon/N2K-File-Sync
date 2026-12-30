@@ -41,6 +41,9 @@ internal class AndroidDevice(private val app: Context) {
 
     fun isCharging(): Boolean = app.getSystemService(BatteryManager::class.java).isCharging
 
+    fun transformIdentity(input: ByteArray, encrypt: Boolean): ByteArray =
+        IdentityStore.transform(input, encrypt)
+
     @Suppress("DEPRECATION")
     fun platformInfo(): String {
         val shared = Environment.getExternalStorageDirectory()

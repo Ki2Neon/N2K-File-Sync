@@ -1,28 +1,31 @@
 //! Pairing is a short-lived rendezvous. No file list, path or grant leaves
 //! the host until mutual proof of the code or both optical scans succeeds.
 use super::*;
-use n2k_secure::{Peer, Session};
-use protocol::{Hello, read, send};
+#[cfg(not(target_os = "android"))]
+use n2k_secure::CODE_LENGTH;
+use n2k_secure::{Enrollment, Peer, Session};
+use protocol::{read, send};
 use std::sync::mpsc;
 #[cfg(any(target_os = "android", test))]
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use zeroize::Zeroizing;
 
 #[cfg(not(target_os = "android"))]
 fn make_code() -> Result<String> {
     // 7 * 36 fits in one byte. Reject the four excess values.
-    let mut result = String::new();
-    while result.len() < 4 {
-        let mut bytes = [0; 8];
-        getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("コードを生成できない"))?;
-        for b in bytes.into_iter().filter(|&b| b < 252) {
+    let mut result = Zeroizing::new(String::with_capacity(CODE_LENGTH));
+    while result.len() < CODE_LENGTH {
+        let mut bytes = Zeroizing::new([0; 8]);
+        getrandom::fill(&mut bytes[..]).map_err(|_| anyhow::anyhow!("コードを生成できない"))?;
+        for b in bytes.iter().copied().filter(|&b| b < 252) {
             result.push(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[usize::from(b % 36)] as char);
-            if result.len() == 4 {
+            if result.len() == CODE_LENGTH {
                 break;
             }
         }
     }
 
-    Ok(result)
+    Ok(std::mem::take(&mut *result))
 }
 
 #[derive(Debug)]
@@ -68,17 +71,23 @@ fn qr1(id: &str, handle: &str, secret: &str, link: Link, port: u16) -> String {
             ips.push("127.0.0.1".into());
         }
     }
-    format!(
+    // Avoid reallocating a partially formatted invitation.
+    use std::fmt::Write as _;
+    let mut code = String::with_capacity(512);
+    write!(
+        code,
         "N2K1:{kind}:{id}:{handle}:{secret}:{port}:{}",
         ips.join(",")
     )
+    .expect("writing to a String");
+    code
 }
 
 #[cfg(any(target_os = "android", test))]
 pub(super) struct Invite {
     pub id: String,
     pub handle: String,
-    pub secret: String,
+    pub secret: Secret,
     pub link: Link,
     pub port: u16,
     pub endpoints: Vec<SocketAddrV4>,
@@ -113,7 +122,7 @@ impl Invite {
         Ok(Self {
             id: id.to_string(),
             handle: handle.to_string(),
-            secret: secret.to_string(),
+            secret: secret.to_string().into(),
             link,
             port,
             endpoints,
@@ -121,13 +130,12 @@ impl Invite {
     }
 }
 
-// A normal first message keeps its original wire format. Only a PC waiting
-// for a phone's source asks the peer to send the offer instead.
+// Only a PC waiting for a phone's source asks the peer to send the offer.
 #[derive(Serialize, Deserialize)]
 enum First {
     RequestSource,
     #[serde(untagged)]
-    Offer(Offer),
+    Offer(Box<Offer>),
 }
 
 // The TCP listener / USB host stays the PC even when the phone sends Offer.
@@ -140,6 +148,7 @@ struct Route {
 
 #[derive(Serialize, Deserialize)]
 struct Offer {
+    name: String,
     id: String,
     grant: String,
     label: String,
@@ -151,6 +160,7 @@ struct Offer {
 }
 #[derive(Serialize, Deserialize)]
 struct Accept {
+    name: String,
     id: String,
     // A receiver may have picked the parent again before it knew which
     // filename to expect. Only the exact previously paired item can resume.
@@ -163,6 +173,50 @@ struct Accept {
     prefer_source: bool,
     direction: Direction,
     features: Features,
+}
+
+// Only a proven invitation can supply this name. Always retain the key ID
+// that was verified during the TLS handshake.
+fn enrollment_peer(peer: &Peer, name: &str) -> Result<Peer> {
+    n2k_secure::check_name(name)?;
+    ensure!(name.chars().count() <= 32, "相手の端末名は 32 文字まで");
+    Ok(Peer {
+        name: name.to_owned(),
+        ..peer.clone()
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn registration_requires_a_post_proof_name_and_retains_the_verified_id() -> Result<()> {
+    let peer = Peer {
+        id: "a".repeat(64),
+        name: "previous".into(),
+        code: "0000 1111 2222".into(),
+    };
+    for mut message in [
+        serde_json::json!({"id":"h","grant":"g","label":"docs","kind":"Folder","source":true,
+            "prefer_source":true,"direction":"Both","features":Features::default()}),
+        serde_json::json!({"id":"g","grant":"g","mobile":true,"source":false,
+            "prefer_source":true,"direction":"Both","features":Features::default()}),
+    ] {
+        if message.get("label").is_some() {
+            assert!(serde_json::from_value::<Offer>(message.clone()).is_err());
+            message["name"] = serde_json::json!("sender");
+            assert_eq!(serde_json::from_value::<Offer>(message)?.name, "sender");
+        } else {
+            assert!(serde_json::from_value::<Accept>(message.clone()).is_err());
+            message["name"] = serde_json::json!("receiver");
+            assert_eq!(serde_json::from_value::<Accept>(message)?.name, "receiver");
+        }
+    }
+    let updated = enrollment_peer(&peer, "phone")?;
+    assert_eq!(updated.id, peer.id);
+    assert_eq!(updated.name, "phone");
+    for invalid in ["", "phone\u{202e}", &"a".repeat(33)] {
+        assert!(enrollment_peer(&peer, invalid).is_err());
+    }
+    Ok(())
 }
 
 impl PairTarget {
@@ -332,14 +386,14 @@ impl Engine {
             None
         };
         let handle = random_hex(16)?;
-        let secret = if method == Method::Code {
+        let secret = Secret::from(if method == Method::Code {
             make_code()?
         } else {
             random_hex(32)?
-        };
+        });
         let display = match method {
             Method::Code => secret.clone(),
-            Method::Qr => qr1(&self.id, &handle, &secret, link, self.port),
+            Method::Qr => qr1(&self.id, &handle, &secret, link, self.port).into(),
         };
         let ticket = Ticket {
             target,
@@ -358,6 +412,7 @@ impl Engine {
                 method,
                 value: display,
                 second: false,
+                legacy: false,
                 expires: Instant::now() + INVITE_LIFETIME,
                 tries: 0,
             },
@@ -378,14 +433,19 @@ impl Engine {
         mut target: Option<PairTarget>,
         code: String,
     ) -> Result<()> {
+        let mut code = Zeroizing::new(code);
         if let Some(t) = &mut target {
             t.finalize_selection()?;
             ensure!(t.item.enabled, "一時停止中の同期対象");
         }
-        let code = code.to_ascii_uppercase();
+        // Accept a pasted copy of the displayed code as well as plain input.
+        if code.len() == CODE_LENGTH + 1 && code.as_bytes()[CODE_LENGTH / 2] == b' ' {
+            code.remove(CODE_LENGTH / 2);
+        }
+        code.make_ascii_uppercase();
         ensure!(
-            code.len() == 4 && code.bytes().all(|b| b.is_ascii_alphanumeric()),
-            "半角英数字 4 文字を入力"
+            code.len() == CODE_LENGTH && code.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "コードは半角英数字で {CODE_LENGTH} 文字入力する"
         );
         let control = self.begin(None, PairView::Joining("同じ LAN 上の PC を検索中…".into()))?;
         let engine = self.clone();
@@ -399,7 +459,12 @@ impl Engine {
     }
 
     #[cfg(not(target_os = "android"))]
-    fn join_code(&self, target: Option<PairTarget>, code: String, control: &Control) -> Result<()> {
+    fn join_code(
+        &self,
+        target: Option<PairTarget>,
+        code: Zeroizing<String>,
+        control: &Control,
+    ) -> Result<()> {
         if let Some(t) = &target {
             t.item.validate(&self.live_platform()?)?;
         }
@@ -427,21 +492,16 @@ impl Engine {
             bail!("IPv4 が必要")
         };
         control.attach(&stream)?;
-        let mut session = n2k_secure::establish(
+        let pending = n2k_secure::establish(
             stream,
             false,
             &self.platform.state,
             &self.settings().name,
             |p| p.id != self.id,
         )?;
-        send(
-            &mut session,
-            &Hello::Pair {
-                handle: found[0].ticket.clone(),
-                can_offer: false,
-            },
-        )?;
-        n2k_secure::verify_code(&mut session, &code)?;
+        let enrollment = pending.request_pairing(&found[0].ticket, false)?;
+        let mut session = n2k_secure::verify_code(enrollment, &code)?;
+        drop(code);
         self.guest_register(&mut session, target, Some(addr), false, control)
     }
 
@@ -505,6 +565,7 @@ impl Engine {
 
     #[cfg(any(target_os = "android", test))]
     pub fn scanned(&self, text: String) {
+        let text = Zeroizing::new(text);
         if text.is_empty() {
             self.cancel_pair();
             return;
@@ -521,7 +582,7 @@ impl Engine {
         &self,
         target: Option<PairTarget>,
         control: &Control,
-        rx: Receiver<String>,
+        rx: Receiver<Zeroizing<String>>,
     ) -> Result<()> {
         let scan = || loop {
             control.check()?;
@@ -539,7 +600,7 @@ impl Engine {
         let confirm = || {
             #[cfg(target_os = "android")]
             platform::scan_state(2, "")?;
-            scan()
+            Ok(std::mem::take(&mut *scan()?))
         };
         match invite.link {
             Link::Lan => {
@@ -548,17 +609,13 @@ impl Engine {
                     "設定でローカルネットワークの利用を許可する"
                 );
                 let wifi = self.settings().wifi_only;
-                let (mut session, addr) =
+                let (pending, addr) =
                     self.dial(&invite.endpoints, invite.port, &invite.id, wifi, control)?;
                 control.timeout(180)?;
-                send(
-                    &mut session,
-                    &Hello::Pair {
-                        handle: invite.handle,
-                        can_offer: true,
-                    },
-                )?;
-                n2k_secure::confirm_qr(&mut session, &invite.secret, |_| confirm())?;
+                let enrollment = pending.request_pairing(&invite.handle, true)?;
+                let mut session =
+                    n2k_secure::confirm_qr(enrollment, &invite.secret, |_| confirm())?;
+                drop(invite.secret);
                 self.guest_register(&mut session, target, Some(addr), true, control)
             }
             Link::Usb => {
@@ -566,18 +623,14 @@ impl Engine {
                 {
                     let name = self.settings().name;
                     let stream = platform::open_usb(control.stop.clone())?;
-                    let mut session =
+                    let pending =
                         n2k_secure::establish(stream, false, &self.platform.state, &name, |p| {
                             p.id == invite.id
                         })?;
-                    send(
-                        &mut session,
-                        &Hello::Pair {
-                            handle: invite.handle,
-                            can_offer: true,
-                        },
-                    )?;
-                    n2k_secure::confirm_qr(&mut session, &invite.secret, |_| confirm())?;
+                    let enrollment = pending.request_pairing(&invite.handle, true)?;
+                    let mut session =
+                        n2k_secure::confirm_qr(enrollment, &invite.secret, |_| confirm())?;
+                    drop(invite.secret);
                     self.guest_register(&mut session, target, None, true, control)
                 }
                 #[cfg(not(target_os = "android"))]
@@ -631,7 +684,7 @@ impl Engine {
 
     pub(super) fn host_pair<S: Read + Write>(
         &self,
-        session: &mut Session<S>,
+        session: Enrollment<S>,
         handle: &str,
         can_offer: bool,
         addr: Option<SocketAddrV4>,
@@ -652,13 +705,15 @@ impl Engine {
             pair.control = control.clone();
             ticket.clone()
         };
-        let result = self.prove_host(session, &ticket, can_offer, addr, control);
+        let method = ticket.method;
+        let tries = ticket.tries;
+        let result = self.prove_host(session, ticket, can_offer, addr, control);
         if let Err(e) = &result {
             let mut data = self.inner();
             if let Some(pair) = data.pair.as_mut().filter(|p| p.control.same(control)) {
-                if ticket.method == Method::Code
+                if method == Method::Code
                     && e.is::<InvalidCode>()
-                    && ticket.tries < 2
+                    && tries < 2
                     && let Some(t) = &mut pair.offer
                 {
                     t.tries += 1;
@@ -667,6 +722,7 @@ impl Engine {
                     data.status.pair = PairView::Show {
                         method: t.method,
                         value: t.display.clone(),
+                        legacy: false,
                         tries: t.tries,
                         expires: pair.expires,
                         second: false,
@@ -683,47 +739,65 @@ impl Engine {
 
     fn prove_host<S: Read + Write>(
         &self,
-        session: &mut Session<S>,
-        ticket: &Ticket,
+        session: Enrollment<S>,
+        ticket: Ticket,
         can_offer: bool,
         addr: Option<SocketAddrV4>,
         control: &Control,
     ) -> Result<()> {
-        match ticket.method {
+        let mut session = match ticket.method {
             Method::Code => {
-                n2k_secure::verify_code(session, &ticket.secret).context(InvalidCode)?
+                let session =
+                    n2k_secure::verify_code(session, &ticket.secret).context(InvalidCode)?;
+                control.authorize()?;
+                session
             }
-            Method::Qr => {
+            Method::Qr => n2k_secure::confirm_qr(session, &ticket.secret, |image| {
+                control.authorize()?;
                 control.timeout(180)?;
-                n2k_secure::confirm_qr(session, &ticket.secret, |image| {
-                    let mut state = self.inner();
-                    let pair = state
-                        .pair
-                        .as_ref()
-                        .filter(|p| p.control.same(control))
-                        .context("接続を中止した")?;
-                    state.status.pair = PairView::Show {
-                        method: Method::Qr,
-                        value: image.into(),
-                        second: true,
-                        expires: pair.expires,
-                        tries: 0,
-                    };
-                    self.publish();
-                    Ok(String::new())
-                })?;
-            }
+                let mut state = self.inner();
+                let pair = state
+                    .pair
+                    .as_ref()
+                    .filter(|p| p.control.same(control))
+                    .context("接続を中止した")?;
+                state.status.pair = PairView::Show {
+                    method: Method::Qr,
+                    value: image.to_owned().into(),
+                    second: true,
+                    legacy: false,
+                    expires: pair.expires,
+                    tries: 0,
+                };
+                self.publish();
+                Ok(String::new())
+            })?,
+        };
+        // The invitation cannot be retried once the proof succeeded.
+        {
+            let mut data = self.inner();
+            let pair = data
+                .pair
+                .as_mut()
+                .filter(|p| p.control.same(control))
+                .context("登録が中止された")?;
+            ensure!(Instant::now() < pair.expires, "登録の有効期限が切れた");
+            pair.offer = None;
+            data.status.pair = PairView::Joining("登録情報を確認中…".into());
+            self.publish();
         }
+        drop((ticket.secret, ticket.display));
+        let session = &mut session;
         control.check()?;
         control.timeout(180)?;
         let route = Route {
             host: true,
             qr: ticket.method == Method::Qr,
             addr,
-            usb_key: ticket.usb_key.clone(),
+            usb_key: ticket.usb_key,
         };
-        if let Some(target) = &ticket.target {
-            return self.send_offer(session, target.clone(), route, control);
+        if let Some(target) = ticket.target {
+            return self.send_offer(session, target, route, control);
         }
         ensure!(route.qr && can_offer, "スマホの N2K を更新してから登録する");
         send(session, &First::RequestSource)?;
@@ -742,9 +816,11 @@ impl Engine {
         local.validate_selection()?;
         local.item.validate(&self.live_platform()?)?;
         let grant = random_hex(16)?;
+        let name = session.local_name().to_owned();
         send(
             session,
             &Offer {
+                name,
                 id: local.item.id.clone(),
                 grant: grant.clone(),
                 // A receiving folder is a local decision, never a remote filename.
@@ -775,6 +851,7 @@ impl Engine {
         }
         let guest: Accept =
             read(session).context("相手の登録を確認できない。同じ版の N2K でやり直す")?;
+        let peer = enrollment_peer(session.peer(), &guest.name)?;
         ensure!(
             guest.mobile == (route.host && route.qr),
             "登録方法と接続した機器の種類が一致しない"
@@ -795,7 +872,7 @@ impl Engine {
                     && previous.profile.selected.is_some()
                     && previous.profile.selected == guest.file
                     && previous
-                        .binding(&session.peer.id)
+                        .binding(&peer.id)
                         .is_some_and(|b| b.remote == guest.id),
                 "このファイルは別の場所に登録済み。項目の詳細から保存先を変更する"
             );
@@ -813,12 +890,12 @@ impl Engine {
             local.item.limit_to(file)?;
         }
         if !local.source {
-            self.confirm_rules(&mut local, &session.peer, control)?;
+            self.confirm_rules(&mut local, &peer, control)?;
         }
         let addr = route.addr;
         let binding = Binding {
-            peer: session.peer.id.clone(),
-            name: session.peer.name.clone(),
+            peer: peer.id.clone(),
+            name: peer.name.clone(),
             mobile: guest.mobile,
             via: None,
             peer_root: None,
@@ -847,7 +924,7 @@ impl Engine {
         let pending = self.stage_registration(control, &local.item, binding, local.previous)?;
         send(session, &guest.grant)?;
         session.finish()?;
-        self.registered(control, pending, &session.peer)
+        self.registered(control, pending, &peer)
     }
 
     fn guest_register<S: Read + Write>(
@@ -875,7 +952,7 @@ impl Engine {
                 platform::scan_state(7, "")?;
                 self.send_offer(session, source, route, control)
             }
-            First::Offer(offer) => self.accept_offer(session, offer, target, route, control),
+            First::Offer(offer) => self.accept_offer(session, *offer, target, route, control),
         }
     }
 
@@ -887,6 +964,7 @@ impl Engine {
         route: Route,
         control: &Control,
     ) -> Result<()> {
+        let peer = enrollment_peer(session.peer(), &offer.name)?;
         ensure!(
             is_hex(&offer.id, 32) && is_hex(&offer.grant, 32) && offer.label.len() <= 1024,
             "相手の登録内容が不正"
@@ -906,10 +984,11 @@ impl Engine {
         }
         // Re-scanning an existing pair should never create a second inbox
         // or silently move a grant from a different local location.
-        let existing = self.settings().targets.into_iter().find(|t| {
-            t.binding(&session.peer.id)
-                .is_some_and(|b| b.remote == offer.id)
-        });
+        let existing = self
+            .settings()
+            .targets
+            .into_iter()
+            .find(|t| t.binding(&peer.id).is_some_and(|b| b.remote == offer.id));
         let mut inbox = NewInbox::default();
         let ask = target.is_none() && existing.is_none();
         let mut local = match (existing, target) {
@@ -934,15 +1013,13 @@ impl Engine {
                 pending.source = false;
                 pending
             }
-            (None, None) => {
-                self.destination(&offer, &session.peer, route.host, control, &mut inbox)?
-            }
+            (None, None) => self.destination(&offer, &peer, route.host, control, &mut inbox)?,
         };
         local.validate_selection()?;
         ensure!(offer.kind == local.kind, "登録済みの項目と種類が異なる");
         let direction = local.agree(route.host, offer.source, offer.direction, offer.features)?;
         if !ask && !local.source {
-            self.confirm_rules(&mut local, &session.peer, control)?;
+            self.confirm_rules(&mut local, &peer, control)?;
         }
         let prefer_source = if local.source {
             local.prefer_source
@@ -963,19 +1040,20 @@ impl Engine {
         ensure!(target.enabled, "同期対象が一時停止中");
         let previous_host = if source && offer.kind == Kind::File {
             target
-                .binding(&session.peer.id)
+                .binding(&peer.id)
                 .filter(|b| b.remote != offer.id)
                 .map(|b| b.remote.clone())
         } else {
             None
         };
         let remote = previous_host.as_ref().unwrap_or(&offer.id).clone();
-        check_mapping(&target, &session.peer.id, &remote)?;
+        check_mapping(&target, &peer.id, &remote)?;
         if offer.kind == Kind::File && offer.source {
             target.limit_to(&offer.label)?;
         }
         control.check()?;
         let accept = Accept {
+            name: session.local_name().to_owned(),
             id: target.id.clone(),
             previous_host,
             grant: offer.grant.clone(),
@@ -990,8 +1068,8 @@ impl Engine {
         };
         let addr = route.addr;
         let binding = Binding {
-            peer: session.peer.id.clone(),
-            name: session.peer.name.clone(),
+            peer: peer.id.clone(),
+            name: peer.name.clone(),
             mobile: route.host && route.qr,
             via: None,
             peer_root: None,
@@ -1022,7 +1100,7 @@ impl Engine {
         let receipt: String = read(session)?;
         ensure!(receipt == accept.grant, "相手の登録が完了していない");
         session.finish()?;
-        self.registered(control, pending, &session.peer)?;
+        self.registered(control, pending, &peer)?;
         inbox.0 = None;
         Ok(())
     }
@@ -1370,8 +1448,10 @@ impl Engine {
     fn registered(&self, control: &Control, pending: Registration, peer: &Peer) -> Result<()> {
         let mut data = self.inner();
         ensure!(
-            data.pair.as_ref().is_some_and(|p| p.control.same(control)),
-            "登録を中止した"
+            data.pair
+                .as_ref()
+                .is_some_and(|p| p.control.same(control) && p.expires > Instant::now()),
+            "登録を中止したか、有効期限が切れた"
         );
         control.check()?;
         let Registration {

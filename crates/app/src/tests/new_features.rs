@@ -397,7 +397,10 @@ fn pre_delta_040_resume_uses_original_wire_then_modern_peers_reconcile_in_full()
         let stream = lan::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port), false)?;
         let control = Control::default();
         control.attach(&stream)?;
-        let mut session = guest.connect_peer(stream, Link::Lan, &host.id, &control)?;
+        let mut session = guest
+            .connect_peer(stream, Link::Lan, &host.id, &control)?
+            .authenticate(&host.id)?;
+        assert_eq!(session.peer().name, host.settings().name);
         let target = guest.settings().target(&g)?.clone();
         // Use the 0.4.0 JSON shape verbatim. In particular, delta is absent
         // despite the newer capabilities cached by both ends at registration.
@@ -442,7 +445,7 @@ fn pre_delta_040_resume_uses_original_wire_then_modern_peers_reconcile_in_full()
         assert_eq!((stats.sent_files, stats.skipped_files), (1, 1));
     }
     wait("legacy capabilities recorded", || {
-        !host_supports_delta() && host.handshakes.load(Ordering::Acquire) == 0
+        !host_supports_delta() && host.connections.counts() == (0, 0)
     });
     assert_eq!(fs::read(host.platform.inbox.join("legacy"))?, b"from 0.4.0");
 

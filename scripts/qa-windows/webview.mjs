@@ -195,8 +195,22 @@ async function execute() {
     })));
     case "code": return evaluate(() => document.querySelector(".code.output")?.innerText.trim());
     case "enter":
-      await click("4 文字のコード");
-      await send("Input.insertText", { text: value.toLowerCase() });
+      await click("8 文字のコード");
+      if (value.includes(" ")) {
+        await send("Input.insertText", { text: value.toLowerCase() });
+      } else {
+        for (const text of value.toLowerCase()) {
+          await send("Input.insertText", { text });
+          await delay(65);
+        }
+      }
+      await delay(200);
+      if (!await evaluate(expected => {
+        const input = document.querySelector("input.code");
+        return input?.value === expected && input.scrollWidth <= input.clientWidth + 1;
+      }, value.replace(" ", "").replace(/^(.{4})/, "$1 "))) {
+        throw Error("Registration input must show two groups of four characters");
+      }
       return click("接続");
     case "qr":
       return evaluate(() => {

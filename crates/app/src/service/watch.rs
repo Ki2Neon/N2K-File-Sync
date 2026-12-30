@@ -79,7 +79,7 @@ fn watch_locations(target: &Target, sends: bool, locations: &mut Vec<Location>) 
         || target
             .devices
             .iter()
-            .any(|b| b.enabled && b.remote_features.is_some_and(|f| f.gitignore))
+            .any(|b| b.available() && b.remote_features.is_some_and(|f| f.gitignore))
     {
         // A single-file watch otherwise misses the edit that un-ignores that
         // file. Repository-level rules can likewise re-enable a subfolder.
@@ -100,7 +100,7 @@ fn watch_locations(target: &Target, sends: bool, locations: &mut Vec<Location>) 
 
 impl Inner {
     fn watch_enabled(&self, target: &Target) -> bool {
-        self.prefs.resident && target.enabled && target.devices.iter().any(|b| b.enabled)
+        self.prefs.resident && target.enabled && target.devices.iter().any(|b| b.available())
     }
 
     pub(super) fn mark_changed(&mut self, id: Option<&str>) {
@@ -118,7 +118,7 @@ impl Inner {
             .filter(|t| t.enabled && id.is_none_or(|s| s == t.id))
         {
             for b in t.devices.iter().filter(|b| {
-                b.enabled
+                b.available()
                     && peer.is_none_or(|p| p == b.peer)
                     && (!watched_only || b.watches(self.prefs.instant, t.gitignore))
             }) {
@@ -212,7 +212,7 @@ impl Engine {
                             .filter(|t| data.prefs.resident && t.enabled)
                             .flat_map(|t| &t.devices)
                             .filter(|b| {
-                                b.enabled
+                                b.available()
                                     && !b.host
                                     && b.link == Link::Lan
                                     && b.remote_features.is_some()
@@ -350,7 +350,7 @@ impl Engine {
                                     .filter(|t| t.enabled)
                                     .find_map(|t| {
                                         let b = t.devices.iter().find(|b| {
-                                            b.enabled
+                                            b.available()
                                                 && !b.host
                                                 && b.link == Link::Lan
                                                 && b.grant == grant

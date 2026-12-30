@@ -83,13 +83,12 @@ impl Engine {
                         .all(|g| { g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit()) }),
                 "USB 変更照会の登録情報が不正"
             );
-            let notice = notices(&self.inner(), &session.peer.id, &grants, selected);
+            let notice = notices(&self.inner(), &session.peer().id, &grants, selected);
             send(session, &notice)?;
             match read(session)? {
                 Hello::UsbWatch { grants: next } => grants = next,
                 Hello::UsbDone => return Ok(None),
                 resume @ Hello::Resume { .. } => return Ok(Some(resume)),
-                Hello::Pair { .. } => bail!("USB 変更照会中は機器を追加できない"),
                 Hello::Lane { .. } => bail!("USB では追加接続できない"),
             }
         }
@@ -258,8 +257,11 @@ mod phone {
             stream: S,
             control: &Control,
         ) -> Result<()> {
-            let mut session = self.connect_peer(stream, Link::Usb, "", control)?;
-            let peer = session.peer.id.clone();
+            let pending = self.connect_peer(stream, Link::Usb, "", control)?;
+            let peer = self
+                .registered_peer(&pending.peer().id, false, Link::Usb)
+                .context("USB 端末の登録が解除された")?;
+            let mut session = pending.authenticate(&peer)?;
             self.note_usb_peer(&peer);
             let started = Instant::now();
             for round in 0..ROUNDS {

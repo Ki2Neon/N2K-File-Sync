@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -47,7 +46,7 @@ class SyncService : Service() {
 
     private fun promote(resident: Boolean) {
         val manager = getSystemService(NotificationManager::class.java)
-        ensureChannel(manager)
+        Notices.ensureChannels(manager)
         manager.cancel(TEMPORARY)
         val notification = notification(this, resident)
         startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
@@ -62,6 +61,7 @@ class SyncService : Service() {
             remember(this, false)
             System.loadLibrary("n2k")
             nativeStop()
+            Notices.reset(this)
             transfer = null
             idle = null
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -124,7 +124,6 @@ class SyncService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
-        private const val CHANNEL = "sync"
         private const val NOTIFICATION = 1
         private const val TEMPORARY = 2
         private const val NOTIFICATION_ERROR = "通知を更新できない。アプリの設定から自動同期を再度オンにする"
@@ -138,17 +137,10 @@ class SyncService : Service() {
         private var notificationHidden = false
         private val main = Handler(Looper.getMainLooper())
         private const val COUNTS = "転送中(0)・接続中(0)・中断中(0)"
-        private const val CLIP = 3
         @Volatile private var generation = 0L
         private data class Progress(val title: String, val text: String, val percent: Int, val live: Boolean, val clipboard: Boolean)
         private var idle: Progress? = null
         private var transfer: Progress? = null
-
-        private fun ensureChannel(manager: NotificationManager) {
-            manager.createNotificationChannel(
-                NotificationChannel(CHANNEL, "同期", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
 
         private fun notification(context: Context, resident: Boolean, foreground: Boolean = true): Notification {
             val open = PendingIntent.getActivity(
@@ -156,12 +148,20 @@ class SyncService : Service() {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }, PendingIntent.FLAG_IMMUTABLE
             )
-            val current = transfer
-            val state = current ?: idle
-            return Notification.Builder(context, CHANNEL)
+            val manager = context.getSystemService(NotificationManager::class.java)
+            val state = transfer ?: idle
+            val counts = Notices.enabled(context, Notices.CONNECTIONS) &&
+                !Notices.blocked(manager, Notices.SYNC_CHANNEL)
+            val progress = Notices.enabled(context, Notices.TRANSFER) &&
+                !Notices.blocked(manager, Notices.PROGRESS_CHANNEL)
+            // The service lifetime follows the real transfer, independent
+            // of which details the user wants to see in the notification.
+            val current = transfer?.takeIf { progress }
+            val channel = if (current == null) Notices.SYNC_CHANNEL else Notices.PROGRESS_CHANNEL
+            return Notification.Builder(context, channel)
                 .setSmallIcon(R.drawable.ic_sync_notification)
-                .setContentTitle(state?.title ?: COUNTS)
-                .setContentText(state?.text ?: "自動同期を待機中")
+                .setContentTitle(if (counts) state?.title ?: COUNTS else "N2K")
+                .setContentText(current?.text ?: if (transfer != null) "同期中" else "自動同期を待機中")
                 .setContentIntent(open)
                 .setCategory(if (current == null) Notification.CATEGORY_SERVICE else Notification.CATEGORY_PROGRESS)
                 .setOngoing(true)
@@ -178,7 +178,7 @@ class SyncService : Service() {
                             setShortCriticalText(current.percent.toString() + "%")
                         }
                     }
-                    if (state?.clipboard == true) {
+                    if ((counts || progress) && state?.clipboard == true && Notices.enabled(context, Notices.RECEIPT)) {
                         addAction(Notification.Action.Builder(null, "クリップボード", open).build())
                     }
                     if (resident) {
@@ -233,7 +233,7 @@ class SyncService : Service() {
                         return@post
                     }
                     if (foreground && previous == state && !notificationHidden) return@post
-                    if (!foreground) ensureChannel(manager)
+                    if (!foreground) Notices.ensureChannels(manager)
                     manager.notify(if (foreground) NOTIFICATION else TEMPORARY, notification(context, running, foreground))
                     notificationHidden = !manager.areNotificationsEnabled()
                 } catch (_: RuntimeException) {
@@ -243,24 +243,15 @@ class SyncService : Service() {
             }
         }
 
-        fun clipNotice(context: Context, message: String) {
+        fun refreshDisplay(context: Context) {
+            if (!running && !temporary) return
+            val manager = context.getSystemService(NotificationManager::class.java)
             if (Build.VERSION.SDK_INT >= 33 &&
                 context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
-            val manager = context.getSystemService(NotificationManager::class.java)
             runCatching {
-                if (message.isEmpty()) {
-                    manager.cancel(CLIP)
-                    return
-                }
-                manager.createNotificationChannel(NotificationChannel("clipboard", "クリップボード", NotificationManager.IMPORTANCE_DEFAULT))
-                val open = PendingIntent.getActivity(context, 3, Intent(context, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
-                manager.notify(CLIP, Notification.Builder(context, "clipboard")
-                    .setSmallIcon(R.drawable.ic_sync_notification)
-                    .setContentTitle("N2K · クリップボード").setContentText(message)
-                    .setOnlyAlertOnce(true).setAutoCancel(true).setTimeoutAfter(90_000)
-                    .setContentIntent(open).build())
-            }
+                manager.notify(NOTIFICATION, notification(context, running))
+                notificationHidden = !manager.areNotificationsEnabled()
+            }.onFailure { notificationHidden = true }
         }
 
         private fun prefs(context: Context) =
@@ -280,7 +271,10 @@ class SyncService : Service() {
         }
 
         fun setEnabled(context: Context, enabled: Boolean) {
-            if (!enabled && enabled(context)) generation++
+            if (!enabled && enabled(context)) {
+                generation++
+                Notices.reset(context)
+            }
             remember(context, enabled)
             error = ""
             if (enabled) start(context)
@@ -317,7 +311,9 @@ class SyncService : Service() {
             if (!running && !temporary) return
             if (!context.getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
                 notificationHidden = true
-            } else if (notificationHidden) {
+            } else if (!notificationHidden) {
+                refreshDisplay(context)
+            } else {
                 try {
                     context.startService(Intent(context, SyncService::class.java))
                 } catch (_: RuntimeException) {
@@ -332,7 +328,7 @@ class SyncService : Service() {
             val manager = context.getSystemService(NotificationManager::class.java)
             return when {
                 !manager.areNotificationsEnabled() ||
-                    manager.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE ->
+                    Notices.blocked(manager, Notices.SYNC_CHANNEL) ->
                     "待受通知は非表示。Android の設定から N2K の通知を許可すると、通知から停止できる"
                 context.getSystemService(ActivityManager::class.java).isBackgroundRestricted ->
                     "Android の電池設定でバックグラウンド実行が制限されている"

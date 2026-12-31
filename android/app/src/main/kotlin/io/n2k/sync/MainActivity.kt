@@ -43,9 +43,16 @@ class MainActivity : WryActivity() {
     private var pendingResident: Boolean? = null
     private val clips = ClipboardBridge(this)
     private external fun nativeResident(): Boolean
-    fun shareClip() = runOnUiThread { clips.share() }
+    fun shareClip(serial: Long) = runOnUiThread { clips.share(serial) }
     fun sendClipFolder() = runOnUiThread { clips.sendFolder() }
-    fun saveClip() = runOnUiThread { clips.save() }
+    fun saveClip(serial: Long) = runOnUiThread { clips.save(serial) }
+    fun notificationSettings() = runOnUiThread {
+        runCatching {
+            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+        }.onFailure { Toast.makeText(this, "通知設定を開けなかった", Toast.LENGTH_SHORT).show() }
+        Unit
+    }
     private var view: WebView? = null
     internal var dark = false
         private set

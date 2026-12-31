@@ -9,6 +9,9 @@ use std::{
 use tempfile::tempdir;
 
 use crate::lan::test_port as port;
+#[cfg(windows)]
+#[path = "tests/android_clipboard.rs"]
+mod android_clipboard;
 #[path = "tests/destinations.rs"]
 mod destinations;
 #[path = "tests/direct.rs"]

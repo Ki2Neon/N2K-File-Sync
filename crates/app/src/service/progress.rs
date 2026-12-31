@@ -1,6 +1,8 @@
 //! One transfer at a time. Both directions contribute to the same byte
 //! total, but a change in direction starts a fresh speed measurement.
 use super::{Arc, Duration, Engine, Instant, SECOND, thread};
+#[cfg(windows)]
+use crate::data::NoticeKind;
 use crate::data::bytes;
 use n2k_sync::{Phase, Progress};
 use std::collections::VecDeque;
@@ -149,14 +151,18 @@ impl Engine {
             let mut next = Instant::now();
             #[cfg(target_os = "android")]
             let mut last = None;
+            #[cfg(target_os = "android")]
+            let mut receipt = None;
             #[cfg(windows)]
             let mut visible = false;
+            #[cfg(windows)]
+            let mut last_settings = crate::data::Notifications::default();
             while let Some(engine) = weak.upgrade() {
                 if engine.stopping() {
                     break;
                 }
                 engine.workers[3].get_or_init(thread::current);
-                let (active, manual, resident, counts, clipboard) = {
+                let (active, manual, resident, counts, clipboard, notices, current_receipt) = {
                     let state = engine.inner();
                     let clipboard = state.prefs.targets.iter().any(|t| {
                         t.enabled
@@ -169,9 +175,32 @@ impl Engine {
                         state.prefs.resident,
                         state.status.counts(&state.prefs).to_string(),
                         clipboard,
+                        state.prefs.notifications,
+                        state.status.receipt.as_ref().map(|r| r.serial),
                     )
                 };
+                #[cfg(target_os = "android")]
+                if current_receipt != receipt {
+                    if let Some(old) = receipt {
+                        crate::platform::withdraw_clip(old);
+                    }
+                    receipt = current_receipt;
+                }
+                #[cfg(not(target_os = "android"))]
+                let _ = current_receipt;
                 let now = Instant::now();
+                #[cfg(windows)]
+                if last_settings != notices {
+                    // Keep WinRT calls on this worker, away from WebView2's
+                    // single-threaded apartment. Also refresh a visible bar.
+                    for kind in NoticeKind::ALL {
+                        if last_settings.enabled(kind) && !notices.enabled(kind) {
+                            crate::platform::notice(kind, "");
+                        }
+                    }
+                    last_settings = notices;
+                    next = now;
+                }
                 let busy = active.is_some() || manual;
                 if !busy || now >= next {
                     if active.is_some() {
@@ -201,7 +230,7 @@ impl Engine {
                         } else {
                             String::new()
                         };
-                        let current = (title, detail, percent, live, clipboard);
+                        let current = (title, detail, percent, live, clipboard, notices);
                         if last.as_ref() != Some(&current) {
                             let _ = crate::platform::transfer_progress(
                                 &current.0, &current.1, percent, live, clipboard,
@@ -212,12 +241,25 @@ impl Engine {
                     #[cfg(not(target_os = "android"))]
                     let _ = (resident, live, clipboard);
                     #[cfg(windows)]
-                    if percent >= 0 || visible {
-                        crate::platform::show_transfer(&counts, &detail, percent, visible);
-                        visible = percent >= 0;
+                    {
+                        let show = percent >= 0 && notices.enabled(NoticeKind::Transfer);
+                        if show || visible {
+                            let title = if notices.enabled(NoticeKind::Connections) {
+                                &counts
+                            } else {
+                                "N2K"
+                            };
+                            crate::platform::show_transfer(
+                                title,
+                                &detail,
+                                if show { percent } else { -1 },
+                                visible,
+                            );
+                            visible = show;
+                        }
                     }
                     #[cfg(not(any(windows, target_os = "android")))]
-                    let _ = (detail, percent, counts);
+                    let _ = (detail, percent, counts, notices);
                 }
                 drop(engine);
                 if busy {

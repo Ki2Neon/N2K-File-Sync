@@ -151,9 +151,17 @@ async function execute() {
       editable: document.querySelectorAll(".target-settings .toggle").length,
     }));
     case "machines": return evaluate(() => [...document.querySelectorAll(".machine strong")].map(e => e.innerText));
+    case "notices": return evaluate(() => {
+      const panel = document.querySelector(".notification-settings");
+      const states = [...panel.querySelectorAll('button[role="switch"]')].map(el =>
+        [el.getAttribute("aria-label"), el.getAttribute("aria-checked")]);
+      const preview = panel.querySelector(".notice-preview");
+      return { states, counts: preview.innerText.includes("接続中("), bar: !!preview.querySelector(".grow i") };
+    });
     case "setup-layout": {
-      const target = value === "theme" ? ".preference.theme" : ".dialog";
-      if (!["clip", "allow", "known", "backup", "policy", "theme"].includes(value) ||
+      const target = value === "theme" ? ".preference.theme" :
+        value === "notices" ? ".notification-settings" : ".dialog";
+      if (!["clip", "allow", "known", "backup", "policy", "theme", "notices"].includes(value) ||
           await evaluate(selector => !document.querySelector(selector) ||
             !!document.querySelector(".qr,.code.output,input.code"), target)) {
         throw Error("Expected a non-secret settings panel");
@@ -167,13 +175,20 @@ async function execute() {
           await delay(160);
           results[width] = await evaluate(selector => {
             const panel = document.querySelector(selector);
+            const notices = selector === ".notification-settings";
+            if (notices) panel.scrollIntoView({ block: "start", behavior: "instant" });
             const bounds = panel.getBoundingClientRect();
             const errors = [];
             if (panel.scrollWidth > panel.clientWidth + 1 || bounds.left < -1 || bounds.right > innerWidth + 1 ||
-                bounds.top < -1 || bounds.bottom > innerHeight + 1) errors.push("dialog");
+                !notices && (bounds.top < -1 || bounds.bottom > innerHeight + 1)) errors.push("panel");
             for (const el of panel.querySelectorAll("button,summary,input,textarea,label,.line,.summary-block")) {
               if (!el.getClientRects().length || el.offsetWidth === 0 || el.closest("details:not([open]) > :not(summary)")) continue;
               const box = el.getBoundingClientRect();
+              if (notices && el.getAttribute("role") === "switch") {
+                const toggle = el.querySelector(".toggle").getBoundingClientRect();
+                if (box.height < 44 || toggle.right > box.right || el.querySelector(".grow").getBoundingClientRect().right > toggle.left)
+                  errors.push("switch");
+              }
               if (selector === ".preference.theme" && el.tagName === "BUTTON") {
                 const range = document.createRange();
                 range.selectNodeContents(el.lastChild);

@@ -1038,6 +1038,7 @@ impl Engine {
         } else {
             data.schedule.next.insert(key, now + interval);
         }
+        let report_failure = entry.error.is_some() && !muted;
         if manual
             || changed
             || (previous.is_none() && entry.error.is_none())
@@ -1050,6 +1051,13 @@ impl Engine {
                 Ok(()) => data.prefs = prefs,
                 Err(e) => data.status.issue = format!("同期の記録を保存できない。{e:#}"),
             }
+        }
+        drop(data);
+        if report_failure {
+            self.notify_os(
+                NoticeKind::Error,
+                "同期できなかった項目がある。履歴で詳細を確認",
+            );
         }
     }
 }

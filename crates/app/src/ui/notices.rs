@@ -1,0 +1,122 @@
+use super::*;
+use crate::data::NoticeKind;
+
+#[component]
+pub(super) fn NotificationSettings() -> Element {
+    let ui = use_context::<Ui>();
+    let prefs = ui.prefs.read();
+    let enabled = prefs.notifications;
+    let copy = prefs.auto_copy;
+    let counts = enabled.enabled(NoticeKind::Connections);
+    let transfer = enabled.enabled(NoticeKind::Transfer);
+    let transferring = u8::from(transfer);
+    rsx! {
+        if MOBILE {
+            section {
+                h2 { "クリップボード" }
+                div { class:"list",
+                    button {
+                        class:"row preference notice-option", role:"switch",
+                        aria_label:"受信した内容を自動でコピー", aria_checked:"{copy}",
+                        onclick:move |_| {ui.change(|p| {p.auto_copy = !copy; Ok(())});},
+                        {icon("clipboard")}
+                        span { class:"grow",
+                            strong { "受信した内容を自動でコピー" }
+                            span { class:"sub",
+                                if copy { "ロック中も反映。ほかのアプリでコピーした内容を上書きする場合がある" }
+                                else if enabled.enabled(NoticeKind::Receipt) { "受信通知または同期画面で「コピー」を選ぶ" }
+                                else { "受信通知はオフ。同期画面で「コピー」を選ぶ" }
+                            }
+                        }
+                        span { class:"toggle", aria_hidden:"true", i {} }
+                    }
+                }
+            }
+        }
+        section { class:"notification-settings",
+            div { class:"line section-head",
+                h2 { "通知" }
+                {system_settings(ui)}
+            }
+            div { class:"list",
+                div { class:"notice-preview",
+                    div { class:"line", {icon("bell")} strong { "N2K" }
+                        span { class:"grow" }
+                        span { class:"sub","プレビュー" }
+                    }
+                    if counts { strong { "転送中({transferring})・接続中(2)・中断中(0)" } }
+                    if transfer {
+                        div { class:"line", span { class:"grow", i {} } strong { "64%" } }
+                        span { class:"sub", "12 MB/s · 残り 8 秒 · 経過 14 秒" }
+                    } else if MOBILE {
+                        span { class:"sub", "自動同期を待機中" }
+                    } else if !counts {
+                        span { class:"sub", "タスクトレイにはアプリ名のみ表示" }
+                    }
+                }
+                for kind in NoticeKind::ALL {
+                    NotificationRow { key:"{kind:?}", kind, checked:enabled.enabled(kind) }
+                }
+            }
+            if MOBILE && !counts && !transfer {
+                p { class:"hint", "自動同期中は停止ボタン付きの常駐通知が残る。" }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn system_settings(ui: Ui) -> Element {
+    rsx! {
+        button { class:"plain text-link", onclick:move |_| if let Err(e) = platform::notification_settings() {ui.error(e);},
+            "Android の設定" {icon("open")}
+        }
+    }
+}
+#[cfg(not(target_os = "android"))]
+fn system_settings(_: Ui) -> Element {
+    rsx! {}
+}
+
+#[component]
+fn NotificationRow(kind: NoticeKind, checked: bool) -> Element {
+    let ui = use_context::<Ui>();
+    let (glyph, detail) = match kind {
+        NoticeKind::Connections => ("radio", "転送中・接続中・中断中の台数"),
+        NoticeKind::Transfer => (
+            "transfer",
+            if MOBILE {
+                "速度・残り時間・Live Updates"
+            } else {
+                "速度・残り時間・進捗バー"
+            },
+        ),
+        NoticeKind::Receipt => (
+            "clipboard",
+            if MOBILE {
+                "コピー・ZIPとしてコピー"
+            } else {
+                "コピー完了のお知らせ"
+            },
+        ),
+        NoticeKind::Approval => (
+            "shield",
+            if checked {
+                "大きなデータの許可・拒否"
+            } else {
+                "アプリ内か相手端末で確認が必要"
+            },
+        ),
+        NoticeKind::Excluded => ("filter", "送信を見送ったとき"),
+        NoticeKind::Error => ("alert", "同期・コピーに失敗したとき"),
+    };
+    let label = kind.label();
+    rsx! {
+        button {class:"row preference notice-option",role:"switch",aria_label:"{label}",aria_checked:"{checked}",
+            onclick:move |_| {ui.change(|p| {p.notifications.set(kind, !checked); Ok(())});},
+            {icon(glyph)}
+            span {class:"grow",strong {"{label}"} span {class:"sub","{detail}"}}
+            span {class:"toggle",aria_hidden:"true",i {}}
+        }
+    }
+}

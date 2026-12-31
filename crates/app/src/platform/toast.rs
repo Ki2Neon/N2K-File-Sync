@@ -51,14 +51,18 @@ pub(crate) fn show_transfer(title: &str, detail: &str, percent: i32, silent: boo
     let _ = show("transfer", xml, silent);
 }
 
-pub(crate) fn clip_notice(message: &str) {
-    if message.is_empty() {
-        let _ = show("clipboard", None, true);
-        return;
-    }
-    let xml = format!(
-        r#"<toast><visual><binding template="ToastGeneric"><text>N2K</text><text>{}</text></binding></visual><audio silent="true"/></toast>"#,
-        escape(message)
-    );
-    let _ = show("clipboard", Some(xml), false);
+pub(crate) fn notice(kind: crate::data::NoticeKind, message: &str) {
+    use crate::data::NoticeKind;
+    let tag = match kind {
+        NoticeKind::Receipt => "receipt",
+        NoticeKind::Approval => "approval",
+        NoticeKind::Excluded => "excluded",
+        NoticeKind::Error => "error",
+        NoticeKind::Connections | NoticeKind::Transfer => return,
+    };
+    let xml = (!message.is_empty()).then(|| format!(
+        r#"<toast><visual><binding template="ToastGeneric"><text>N2K · {}</text><text>{}</text></binding></visual><audio silent="true"/></toast>"#,
+        escape(kind.label()), escape(message)
+    ));
+    let _ = show(tag, xml, message.is_empty());
 }

@@ -112,7 +112,7 @@ pub(crate) use clipboard::{apply_clip, clip_cache, clip_serial, monitor_clipboar
 #[cfg(windows)]
 mod toast;
 #[cfg(windows)]
-pub(crate) use toast::{clip_notice, show_transfer};
+pub(crate) use toast::{notice, show_transfer};
 #[cfg(not(any(windows, target_os = "android")))]
 mod no_clipboard {
     use super::*;
@@ -130,7 +130,7 @@ mod no_clipboard {
     pub fn clip_serial() -> u64 {
         0
     }
-    pub fn clip_notice(_: &str) {}
+    pub fn notice(_: crate::data::NoticeKind, _: &str) {}
 }
 #[cfg(not(any(windows, target_os = "android")))]
 pub(crate) use no_clipboard::*;

@@ -304,7 +304,12 @@ fn clip_pair(
     let first = paired(a);
     let second = paired(b);
     wait("clipboard handshake", || {
-        a.clip_since() > 0 && a.inner().task.is_none() && b.inner().task.is_none()
+        // One side can publish a successful handshake while the other
+        // is still recording the negotiated clipboard types.
+        a.clip_since() > 0
+            && (!right.agreed(left).send || b.clip_since() > 0)
+            && a.inner().task.is_none()
+            && b.inner().task.is_none()
     });
     Ok((first, second))
 }
@@ -319,12 +324,25 @@ fn clipboard_text_is_connected_only_private_by_default_and_directional() -> Resu
     let port = port();
     let a = device(temp.path(), "pc", port);
     let b = device(temp.path(), "phone", port);
+    b.edit(|prefs| {
+        prefs.auto_copy = false;
+        prefs.notifications.set(NoticeKind::Excluded, false);
+        prefs.notifications.set(NoticeKind::Receipt, false);
+        Ok(())
+    })?;
     let old = SystemTime::now();
     let (id, other) = clip_pair(&a, &b, Clipboard::default(), Clipboard::default())?;
     a.capture(old, Data::Text("offline paste".to_owned().into()));
     b.capture(SystemTime::now(), Data::Text("山田太郎".to_owned().into()));
+    assert!(
+        b.inner().status.clip_notice.is_some(),
+        "in-app exclusion survives muted OS notices"
+    );
     a.capture(SystemTime::now(), Data::Sensitive);
-    assert!(a.inner().status.clip_notice.is_some() && b.inner().status.clip_notice.is_some());
+    assert!(
+        a.inner().status.clip_notice.is_some(),
+        "sensitive flag must be honored"
+    );
     assert!(a.inner().clips.received.is_none() && b.inner().clips.received.is_none());
     b.capture(SystemTime::now(), Data::Text("Hello N2K".to_owned().into()));
     wait("text guest to host", || received(&a, "Hello N2K"));
@@ -339,7 +357,14 @@ fn clipboard_text_is_connected_only_private_by_default_and_directional() -> Resu
         !String::from_utf8(fs::read(a.platform.state.join("settings.json"))?)?
             .contains("Hello N2K")
     );
+    // Muting the OS and selecting manual copy keeps the in-app receipt.
+    let receipt = b.snapshot().1.receipt.unwrap();
+    assert_eq!(receipt.target, other);
+    assert_eq!(receipt.files, 0);
+    assert!(!receipt.has_folders);
     assert!(b.current_clip(0));
+    assert!(b.retained_clip(0));
+    assert!(!b.retained_clip(42));
     assert!(!b.current_clip(42));
     a.set_clipboard(
         &id,
@@ -352,6 +377,7 @@ fn clipboard_text_is_connected_only_private_by_default_and_directional() -> Resu
     b.toggle(&other, None, false)?;
     assert_eq!(b.clip_since(), 0);
     assert!(!b.current_clip(0));
+    assert!(!b.retained_clip(0));
     assert!(
         b.settings()
             .target(&other)?
@@ -460,18 +486,40 @@ fn clipboard_folder_filters_size_ack_and_cancellation() -> Result<()> {
     approval();
     let first = b.snapshot().1.approval.unwrap();
     assert_eq!(first.bytes, 7);
+    assert_eq!(first.peer, "pc");
     assert!(!first.sending && a.snapshot().1.approval.unwrap().sending);
-    b.decide(&first.token, false);
+    b.decide_from_notification(&first.token, false);
     wait("declined", || {
         a.inner().task.is_none() && b.inner().task.is_none()
     });
     assert!(b.inner().clips.received.is_none());
     copy();
     approval();
-    b.decide(&first.token, true);
+    b.edit(|p| {
+        p.notifications.set(NoticeKind::Approval, false);
+        Ok(())
+    })?;
+    let muted = b.snapshot().1.approval.unwrap();
+    b.decide_from_notification(&muted.token, true);
+    b.decide(&muted.token, false);
+    wait(
+        "in-app refusal with confirmation notifications disabled",
+        || a.inner().task.is_none() && b.inner().task.is_none(),
+    );
+    assert!(b.inner().clips.received.is_none());
+    b.edit(|p| {
+        p.notifications.set(NoticeKind::Approval, true);
+        Ok(())
+    })?;
+    copy();
+    approval();
+    b.decide_from_notification(&first.token, false);
     let second = a.snapshot().1.approval.unwrap();
-    a.decide(&second.token, true);
+    a.decide_from_notification(&second.token, true);
     wait("media only", || b.inner().clips.received.is_some());
+    let receipt = b.snapshot().1.receipt.unwrap();
+    assert!(receipt.has_folders && receipt.files == 1);
+    assert!(b.retained_clip(receipt.serial));
     {
         let data = b.inner();
         let Some(Data::Paths(paths, _)) = &data.clips.received else {
@@ -485,7 +533,7 @@ fn clipboard_folder_filters_size_ack_and_cancellation() -> Result<()> {
     approval();
     let expired = b.inner().status.approval.as_ref().unwrap().token.clone();
     b.inner().status.approval.as_mut().unwrap().expires = Instant::now();
-    b.decide(&expired, true);
+    b.decide_from_notification(&expired, true);
     wait("timeout rejected", || {
         a.inner().task.is_none() && b.inner().task.is_none()
     });
@@ -504,8 +552,37 @@ fn clipboard_folder_filters_size_ack_and_cancellation() -> Result<()> {
     wait("prompt cleared on stop", || {
         b.snapshot().1.approval.is_none() && a.snapshot().1.approval.is_none()
     });
+    assert!(b.snapshot().1.receipt.is_none());
+    assert!(!b.retained_clip(receipt.serial));
     stop(a);
     stop(b);
+    Ok(())
+}
+
+#[test]
+fn clipboard_registered_first_does_not_claim_the_default_inbox() -> Result<()> {
+    let root = tempdir()?;
+    let port = port();
+    let pc = device(root.path(), "pc", port);
+    let phone = device(root.path(), "phone", port);
+    let (_, clip) = clip_pair(&pc, &phone, Clipboard::default(), Clipboard::default())?;
+    assert!(
+        !phone
+            .settings()
+            .target(&clip)?
+            .contains_folder(&phone.platform.inbox)?
+    );
+
+    let source = add(&pc);
+    fs::write(pc.platform.inbox.join("sample.txt"), b"test")?;
+    let id = qr(&pc, &source, &phone, None, Direction::Both);
+    let prefs = phone.settings();
+    let files = prefs.target(&id)?;
+    assert!(files.contains_folder(&files.location()?.join("nested"))?);
+    assert_eq!(fs::read(files.profile.root.join("sample.txt"))?, b"test");
+    assert!(prefs.target(&clip)?.enabled);
+    stop(pc);
+    stop(phone);
     Ok(())
 }
 

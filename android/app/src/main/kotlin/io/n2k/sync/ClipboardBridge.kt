@@ -17,11 +17,13 @@ import android.webkit.MimeTypeMap
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
+import io.n2k.sync.Notices.CopyState
 import org.json.JSONArray
 import java.io.File
 import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -36,7 +38,7 @@ internal class ClipboardBridge(private val activity: MainActivity) {
     private external fun nativeIncluded(mask: Int, name: String, dir: Boolean): Boolean
     private external fun nativeCapture(at: Long, text: String, paths: String, sensitive: Boolean)
     private var listening = false
-    private var saving: List<File> = emptyList()
+    private var saving: Incoming? = null
     private val folder = activity.registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             if (nativeSince() == 0L) notice("クリップボードの接続先がない")
@@ -61,13 +63,17 @@ internal class ClipboardBridge(private val activity: MainActivity) {
     }
 
     private val destination = activity.registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        val items = saving
-        saving = emptyList()
-        if (uri != null && items.isNotEmpty()) worker.execute {
+        val item = saving
+        saving = null
+        if (uri != null && item != null) worker.execute {
+            if (received !== item || !nativeRetained(item.serial)) {
+                notice("保存する受信データは期限切れ")
+                return@execute
+            }
             runCatching {
                 val parent = DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
-                items.forEach { saveTree(parent, it) }
-            }.onSuccess { notice("受信した項目を保存した") }
+                item.files.forEach { saveTree(parent, it) }
+            }.onSuccess { activity.runOnUiThread { android.widget.Toast.makeText(app, "受信した項目を保存した", android.widget.Toast.LENGTH_SHORT).show() } }
                 .onFailure { notice("保存できなかった項目がある。保存先の権限と空き容量を確認") }
         }
     }
@@ -81,14 +87,10 @@ internal class ClipboardBridge(private val activity: MainActivity) {
             return
         }
         clipboard.addPrimaryClipChangedListener(listener)
-        pending?.let {
-            pending = null
-            publish(app, it)
-        }
         capture()
     }
 
-    private fun notice(text: String) = SyncService.clipNotice(app, text)
+    private fun notice(text: String) = Notices.message(app, Notices.ERROR, text)
 
     private fun capture() {
         if (!listening || !activity.hasWindowFocus()) return
@@ -125,7 +127,7 @@ internal class ClipboardBridge(private val activity: MainActivity) {
             } else listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
             val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty()
             if (uris.size > 4096 || text.length > 8_388_608 || intent.clipData?.description?.extras?.getBoolean(SENSITIVE) == true) {
-                notice("機密指定または上限を超えたため送信しなかった")
+                Notices.message(app, Notices.EXCLUDED, "機密指定または上限を超えたため送信しなかった")
                 return
             }
             if (uris.isEmpty() && text.isEmpty()) return
@@ -177,7 +179,9 @@ internal class ClipboardBridge(private val activity: MainActivity) {
 
     private fun copy(uri: Uri, parent: File, depth: Int, budget: Budget): File? {
         check(changed == budget.stamp && depth < 128 && ++budget.entries <= 150_000)
-        check(uri.scheme == "content" && uri.authority != app.packageName + ".clipboard")
+        val authority = uri.authority?.substringAfterLast('@')
+        check(uri.scheme == "content" && authority != app.packageName + ".clipboard" &&
+            authority != ClipboardDocuments.authority(app))
         val resolver = app.contentResolver
         val mime = resolver.getType(uri)
         val extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
@@ -225,9 +229,9 @@ internal class ClipboardBridge(private val activity: MainActivity) {
         }
     }
 
-    fun save() {
-        saving = received
-        if (saving.isEmpty()) notice("保存できるファイルがない")
+    fun save(serial: Long) {
+        saving = received?.takeIf { it.serial == serial && it.files.isNotEmpty() && nativeRetained(serial) }
+        if (saving == null) notice("保存できるファイルがない")
         else destination.launch(null)
     }
 
@@ -240,12 +244,12 @@ internal class ClipboardBridge(private val activity: MainActivity) {
         else checkNotNull(resolver.openOutputStream(child)).use { out -> file.inputStream().use { it.copyTo(out) } }
     }
 
-    fun share() {
-        val files = received
+    fun share(serial: Long) {
+        val files = received?.takeIf { it.serial == serial && nativeRetained(serial) }?.files.orEmpty()
         if (files.isEmpty()) return
         worker.execute {
             runCatching {
-                val items = files.map { if (it.isDirectory) zipped(it) else it }
+                val items = files.map { if (it.isDirectory) zipped(it, serial) else it }
                 val uris = ArrayList(items.map { fileUri(app, it) })
                 val intent = Intent(if (uris.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE)
                     .setType(if (uris.size == 1) app.contentResolver.getType(uris.first()) ?: "*/*" else "*/*")
@@ -254,6 +258,7 @@ internal class ClipboardBridge(private val activity: MainActivity) {
                 else intent.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
                 intent.clipData = fileClip(app, uris)
                 activity.runOnUiThread {
+                    if (!nativeRetained(serial)) return@runOnUiThread
                     runCatching {
                         val chooser = Intent.createChooser(intent, "受信した項目を共有").apply {
                             putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
@@ -262,10 +267,9 @@ internal class ClipboardBridge(private val activity: MainActivity) {
                         activity.startActivity(chooser)
                     }.onFailure { notice("共有できるアプリがない") }
                 }
-            }.onFailure { notice("共有ファイルを作成できなかった") }
+            }.onFailure { if (nativeRetained(serial)) notice("共有ファイルを作成できなかった") }
         }
     }
-
 
     companion object {
         private const val TEXT = 1
@@ -273,17 +277,21 @@ internal class ClipboardBridge(private val activity: MainActivity) {
         private const val OWN = "io.n2k.sync.RECEIVED"
         private const val SENSITIVE = "android.content.extra.IS_SENSITIVE"
         private val worker = Executors.newSingleThreadExecutor()
+        // A long save or ZIP must not hold up newer clipboard deliveries.
+        private val delivery = Executors.newSingleThreadExecutor()
         private val main = Handler(Looper.getMainLooper())
         @Volatile private var changed = 0L
         @Volatile private var lastRead = 0L
         @Volatile private var focused = false
-        @Volatile private var received: List<File> = emptyList()
-        private data class Incoming(val serial: Long, val text: String, val files: List<File>)
-        private var pending: Incoming? = null
+        private data class Incoming(val serial: Long, val text: String, val files: List<File>, val folders: Boolean)
+        @Volatile private var received: Incoming? = null
+        @Volatile private var writeGeneration = 0L
+        private val latest = AtomicLong()
 
         @JvmStatic private external fun nativeCurrent(serial: Long): Boolean
+        @JvmStatic private external fun nativeRetained(serial: Long): Boolean
 
-        fun version(): Long = System.currentTimeMillis()
+        fun version(): Long = latest.updateAndGet { maxOf(System.currentTimeMillis(), it + 1) }
 
         fun cache(app: Context) = File(app.cacheDir.canonicalFile, "clipboard")
 
@@ -298,24 +306,37 @@ internal class ClipboardBridge(private val activity: MainActivity) {
                 uris.drop(1).forEach { addItem(ClipData.Item(it)) }
             }
 
-        // Only the single worker accesses this list. Retain the original
+        // Only the file worker accesses this list. Retain the original
         // name and put generated ZIPs under the same temporary directory as
         // the receipt, so expiry and cancellation release both copies.
         private val archives = mutableMapOf<File, File>()
 
-        private fun zipped(folder: File): File {
+        private fun zipped(folder: File, serial: Long): File {
             val root = checkNotNull(folder.parentFile)
             archives.entries.removeAll { !it.value.isFile }
             archives[folder]?.let { return it }
             val stage = File(root, UUID.randomUUID().toString())
             check(stage.mkdir())
-            val output = File(stage, folder.name.take(60) + ".zip")
+            var name = folder.name
+            while (name.toByteArray().size > 251) name = name.substring(0, name.offsetByCodePoints(name.length, -1))
+            val output = File(stage, "$name.zip")
             try {
+                val buffer = ByteArray(256 * 1024)
+                val space = StatFs(stage.path)
                 ZipOutputStream(output.outputStream().buffered()).use { zip ->
                     folder.walkTopDown().onFail { _, error -> throw error }.forEach { f ->
+                        check(received?.serial == serial)
                         val path = f.relativeTo(root).invariantSeparatorsPath
                         zip.putNextEntry(ZipEntry(if (f.isDirectory) "$path/" else path))
-                        if (f.isFile) f.inputStream().use { it.copyTo(zip) }
+                        if (f.isFile) f.inputStream().use { stream ->
+                            while (true) {
+                                val n = stream.read(buffer)
+                                if (n < 0) break
+                                space.restat(stage.path)
+                                check(received?.serial == serial && space.availableBytes > n + 16L * 1024 * 1024)
+                                zip.write(buffer, 0, n)
+                            }
+                        }
                         zip.closeEntry()
                     }
                 }
@@ -329,50 +350,107 @@ internal class ClipboardBridge(private val activity: MainActivity) {
         }
 
         fun apply(app: Context, serial: Long, text: String, paths: String): Boolean {
-            if (serial <= 0L || serial < changed) return false
+            if (serial <= 0L || serial < changed || !nativeCurrent(serial)) return false
             val files = if (paths.isEmpty()) emptyList() else JSONArray(paths).let { json ->
                 List(json.length()) { File(json.getString(it)) }
             }
-            val item = Incoming(serial, text, files)
-            if (!nativeCurrent(serial)) return false
-            received = files
+            val item = Incoming(serial, text, files, files.any { it.isDirectory })
             main.post {
-                if (!nativeCurrent(serial)) return@post
-                pending = null
-                if (focused) publish(app, item)
-                else {
-                    // A background activity cannot inspect the timestamp.
-                    // Wait for focus rather than overwriting a newer copy.
-                    pending = item
-                    SyncService.clipNotice(app, "受信済み · タップしてクリップボードに反映")
-                    main.postDelayed({ if (pending?.serial == serial) pending = null }, 120_000)
+                if (!nativeCurrent(serial) || serial < changed) return@post
+                received?.let { Notices.withdraw(app, it.serial) }
+                received = item
+                val generation = ++writeGeneration
+                if (Notices.autoCopy) publish(app, item, generation, automatic = true, zip = false)
+                else Notices.receipt(app, serial, summary(item) + "を受信", item.folders, CopyState.WAITING)
+                if (files.isEmpty()) {
+                    main.postDelayed({ forget(app, serial) }, 120_000)
                 }
             }
             return true
         }
 
-        private fun publish(app: Context, item: Incoming) {
-            runCatching {
-                val clipboard = app.getSystemService(ClipboardManager::class.java)
-                val newer = clipboard.primaryClipDescription?.timestamp ?: 0L
-                if (item.serial < changed || newer > item.serial || !nativeCurrent(item.serial)) return
-                val clip = when {
-                    item.text.isNotEmpty() -> ClipData.newPlainText("N2K", item.text)
-                    item.files.isNotEmpty() && item.files.none { it.isDirectory } ->
-                        fileClip(app, item.files.map { fileUri(app, it) })
-                    else -> {
-                        SyncService.clipNotice(app, "フォルダーを受信 · アプリで保存または共有")
-                        return
+        private fun summary(item: Incoming) = when {
+            item.files.isEmpty() -> "テキスト"
+            item.folders -> "フォルダーを含む ${item.files.size} 項目"
+            else -> "${item.files.size} 項目"
+        }
+
+        private fun forget(app: Context, serial: Long) {
+            Notices.withdraw(app, serial)
+            if (received?.serial == serial) {
+                received = null
+                writeGeneration++
+            }
+        }
+
+        fun withdraw(app: Context, serial: Long) {
+            main.post { forget(app, serial) }
+        }
+
+        fun copyReceived(app: Context, serial: Long, zip: Boolean) {
+            main.post {
+                val item = received?.takeIf { it.serial == serial && nativeRetained(serial) }
+                    ?: return@post
+                if (zip && !item.folders) return@post
+                publish(app, item, ++writeGeneration, automatic = false, zip = zip)
+            }
+        }
+
+        private fun documentClip(app: Context, item: Incoming, zip: Boolean): ClipData {
+            val files = if (zip) item.files.map { if (it.isDirectory) zipped(it, item.serial) else it } else item.files
+            val uris = ClipboardDocuments.publish(app, checkNotNull(item.files.first().parentFile), files)
+            val types = files.map(ClipboardDocuments::mime).distinct().toTypedArray()
+            // DocumentsUI requires a document URI and a copy operation.
+            // A normal FileProvider URI cannot represent a directory.
+            return ClipData("N2K", types, ClipData.Item(uris.first())).apply {
+                uris.drop(1).forEach { addItem(ClipData.Item(it)) }
+            }
+        }
+
+        private fun publish(app: Context, item: Incoming, generation: Long, automatic: Boolean, zip: Boolean) {
+            fun valid(): Boolean = generation == writeGeneration && received?.serial == item.serial &&
+                if (automatic) Notices.autoCopy && item.serial >= changed && nativeCurrent(item.serial)
+                else nativeRetained(item.serial)
+
+            // Never do I/O or compress a folder on the activity / service main thread.
+            val executor = if (zip) worker else delivery
+            executor.execute {
+                if (!valid()) return@execute
+                val result = runCatching {
+                    val clip = if (item.files.isEmpty()) ClipData.newPlainText("N2K", item.text)
+                        else documentClip(app, item, zip)
+                    clip.description.extras = PersistableBundle().apply {
+                        putBoolean(OWN, true)
+                        putBoolean(SENSITIVE, true)
+                        // "clipper:opType" is used by the system file manager (copy = 1).
+                        if (item.files.isNotEmpty()) putInt("clipper:opType", 1)
+                    }
+                    clip
+                }
+                main.post {
+                    if (!valid()) return@post
+                    runCatching {
+                        val clip = result.getOrThrow()
+                        val clipboard = app.getSystemService(ClipboardManager::class.java)
+                        // A background writer cannot inspect another app's clipboard.
+                        // Preserve newer local copies whenever the OS lets us see them.
+                        if (automatic && focused) {
+                            val desc = clipboard.primaryClipDescription
+                            if (desc != null && desc.timestamp > item.serial &&
+                                desc.extras?.getBoolean(OWN) != true) return@post
+                        }
+                        if (!valid()) return@post
+                        clipboard.setPrimaryClip(clip)
+                        val summary = if (zip) "ZIPとしてコピーした" else summary(item) + "をコピーした"
+                        Notices.receipt(app, item.serial, summary, item.folders,
+                            if (zip) CopyState.ZIP else CopyState.ORIGINAL)
+                    }.onFailure {
+                        val fallback = if (item.files.isEmpty()) "テキストを受信" else "受信済み · 保存または共有も利用できる"
+                        Notices.receipt(app, item.serial, fallback, item.folders, CopyState.WAITING)
+                        Notices.message(app, Notices.ERROR, if (zip) "ZIPを作成できなかった。空き容量を確認"
+                            else "クリップボードに反映できなかった")
                     }
                 }
-                clip.description.extras = PersistableBundle().apply {
-                    putBoolean(OWN, true)
-                    putBoolean(SENSITIVE, true)
-                }
-                clipboard.setPrimaryClip(clip)
-            }.onFailure {
-                SyncService.clipNotice(app, if (item.files.isEmpty()) "クリップボードに反映できなかった"
-                    else "ファイルを受信 · アプリで保存または共有")
             }
         }
     }

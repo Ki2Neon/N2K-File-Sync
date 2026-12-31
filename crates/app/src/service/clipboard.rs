@@ -79,11 +79,47 @@ pub(crate) enum Data {
 #[derive(Clone)]
 pub struct Approval {
     pub token: String,
+    pub peer: String,
     pub sending: bool,
     pub bytes: u64,
     pub count: u32,
     pub expires: Instant,
     answer: i8,
+}
+
+#[derive(Clone, Debug)]
+pub struct Receipt {
+    pub target: String,
+    pub serial: u64,
+    /// A zero count denotes text. No content or filenames in status.
+    pub files: usize,
+    pub has_folders: bool,
+}
+
+impl Receipt {
+    fn new(target: &str, serial: u64, event: &Data) -> Self {
+        let (files, has_folders) = match event {
+            Data::Paths(paths, _) => (paths.len(), paths.iter().any(|p| p.is_dir())),
+            _ => (0, false),
+        };
+        Self {
+            target: target.to_owned(),
+            serial,
+            files,
+            has_folders,
+        }
+    }
+
+    #[cfg(windows)]
+    fn message(&self) -> String {
+        if self.files == 0 {
+            "テキストをコピーした".into()
+        } else if self.has_folders {
+            format!("フォルダーを含む {} 項目をコピーした", self.files)
+        } else {
+            format!("{} 項目をコピーした", self.files)
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -104,8 +140,7 @@ pub(super) struct Clips {
     connected: HashMap<Key, (SystemTime, Instant)>,
     version: u64,
     last: Option<SystemTime>,
-    // Background Android receives are applied on focus only while this
-    // exact transfer is still current and the grant is still connected.
+    // Only the current connected grant can perform a delayed automatic write.
     #[cfg(any(test, target_os = "android"))]
     delivery: Option<(Key, u64, Instant)>,
     retained: Vec<(Instant, CacheDir)>,
@@ -174,7 +209,23 @@ impl Clips {
         }
         self.pending
             .retain(|k, v| self.connected.contains_key(k) && v.queued.elapsed() < presence::TTL);
-        let expired = self.retained.is_empty() && status.received_clip_files.take().is_some();
+        let expired = status.receipt.as_ref().is_some_and(|r| {
+            if r.files > 0 {
+                self.retained.is_empty()
+            } else {
+                #[cfg(any(test, target_os = "android"))]
+                {
+                    self.delivery.is_none()
+                }
+                #[cfg(not(any(test, target_os = "android")))]
+                {
+                    true
+                }
+            }
+        });
+        if expired {
+            status.receipt = None;
+        }
         if status
             .clip_notice
             .is_some_and(|n| n.since.elapsed() > SECOND * 10)
@@ -348,21 +399,51 @@ impl Engine {
                 })
     }
 
+    /// Explicit user actions can still use a retained receipt after the
+    /// transfer has disconnected, but not after a stop, revocation or replacement.
+    #[cfg(any(test, target_os = "android"))]
+    pub(crate) fn retained_clip(&self, serial: u64) -> bool {
+        let data = self.inner();
+        data.prefs.resident
+            && data.status.receipt.as_ref().is_some_and(|r| {
+                r.serial == serial
+                    && data.prefs.target(&r.target).is_ok_and(|t| {
+                        t.enabled
+                            && matches!(t.sharing, Sharing::Clipboard(c) if c.receive)
+                            && t.devices.iter().any(Binding::available)
+                    })
+                    && (r.files > 0
+                        || data
+                            .clips
+                            .delivery
+                            .as_ref()
+                            .is_some_and(|(_, n, at)| *n == serial && at.elapsed() < SECOND * 120))
+            })
+    }
+
     pub(crate) fn clip_mask(&self) -> u8 {
         self.inner()
             .clip_peers()
             .fold(0, |mask, (_, c, _)| mask | c.kinds)
     }
 
+    pub(crate) fn notify_os(&self, kind: NoticeKind, message: &str) {
+        if !cfg!(test) && (message.is_empty() || self.inner().prefs.notifications.enabled(kind)) {
+            platform::notice(kind, message);
+        }
+    }
+
     pub(crate) fn clip_notice(&self, message: &'static str) {
+        self.clip_feedback(NoticeKind::Error, message);
+    }
+
+    fn clip_feedback(&self, kind: NoticeKind, message: &'static str) {
         self.inner().status.clip_notice = Some(Notice {
             message,
             since: Instant::now(),
         });
         self.publish();
-        if !cfg!(test) {
-            platform::clip_notice(message);
-        }
+        self.notify_os(kind, message);
     }
 
     pub(crate) fn clip_changed(&self, at: SystemTime) {
@@ -465,7 +546,10 @@ impl Engine {
         self.publish();
         drop(data);
         if suppressed {
-            self.clip_notice("機密情報または個人情報のため同期しなかった");
+            self.clip_feedback(
+                NoticeKind::Excluded,
+                "機密情報または個人情報のため同期しなかった",
+            );
         }
     }
 
@@ -485,7 +569,26 @@ impl Engine {
     }
 
     pub fn decide(&self, token: &str, accept: bool) {
+        self.answer(token, accept, false);
+    }
+
+    #[cfg(any(test, target_os = "android"))]
+    pub(crate) fn decide_from_notification(&self, token: &str, accept: bool) {
+        self.answer(token, accept, true);
+    }
+
+    fn answer(&self, token: &str, accept: bool, from_notification: bool) {
         let mut data = self.inner();
+        if from_notification
+            && (!data.prefs.resident
+                || !data.prefs.notifications.enabled(NoticeKind::Approval)
+                || data
+                    .task
+                    .as_ref()
+                    .is_none_or(|(_, ctl)| ctl.check().is_err()))
+        {
+            return;
+        }
         if let Some(a) = &mut data.status.approval
             && a.token == token
             && a.expires > Instant::now()
@@ -506,18 +609,38 @@ impl Engine {
     ) -> Result<bool> {
         let token = random_hex(16)?;
         let expires = Instant::now() + CONFIRM;
-        self.inner().status.approval = Some(Approval {
+        let peer = {
+            let data = self.inner();
+            data.status
+                .active
+                .as_ref()
+                .and_then(|a| data.prefs.target(&a.target).ok()?.binding(&a.peer))
+                .map(|b| b.name.clone())
+                .unwrap_or_default()
+        };
+        let approval = Approval {
             token: token.clone(),
+            peer,
             sending,
             bytes: offer.size.bytes,
             count: offer.size.entries,
             expires,
             answer: 0,
-        });
+        };
+        self.inner().status.approval = Some(approval.clone());
         self.publish();
-        if !cfg!(test) {
-            platform::clip_notice("クリップボード転送の確認");
+        #[cfg(target_os = "android")]
+        if !cfg!(test)
+            && self
+                .inner()
+                .prefs
+                .notifications
+                .enabled(NoticeKind::Approval)
+        {
+            platform::approval(Some(&approval));
         }
+        #[cfg(not(target_os = "android"))]
+        self.notify_os(NoticeKind::Approval, "クリップボード転送の確認");
         let answer = (|| -> Result<bool> {
             ctl.timeout(5)?;
             loop {
@@ -547,9 +670,12 @@ impl Engine {
             }
         })();
         self.inner().status.approval = None;
+        #[cfg(target_os = "android")]
         if !cfg!(test) {
-            platform::clip_notice("");
+            platform::approval(None);
         }
+        #[cfg(not(target_os = "android"))]
+        self.notify_os(NoticeKind::Approval, "");
         self.publish();
         ctl.timeout(1800)?;
         answer
@@ -761,11 +887,13 @@ impl Engine {
             if !cfg!(test) && !platform::apply_clip(sequence, &event, &ctl.stop)? {
                 return Ok(totals);
             }
+            let receipt = Receipt::new(&key.0, sequence, &event);
+            #[cfg(windows)]
+            self.notify_os(NoticeKind::Receipt, &receipt.message());
             let mut data = self.inner();
-            data.status.received_clip_files = match &event {
-                Data::Paths(paths, _) if ctl.check().is_ok() => Some((key.0.clone(), paths.len())),
-                _ => None,
-            };
+            if ctl.check().is_ok() && data.clips.version == version {
+                data.status.receipt = Some(receipt);
+            }
             if let Data::Paths(_, Some(owner)) = &event {
                 data.clips.retained.push((
                     Instant::now() + CACHE_TTL,

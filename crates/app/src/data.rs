@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod notifications;
+pub use notifications::{NoticeKind, Notifications};
 mod sharing;
 use anyhow::{Context, Result, ensure};
 use n2k_secure::storage::StateDir;
@@ -731,7 +733,11 @@ impl Target {
 
     #[cfg(any(target_os = "android", test))]
     pub fn contains_folder(&self, path: &Path) -> Result<bool> {
-        Ok(self.directory() && Self::comparison_path(path).starts_with(self.selected_path()?))
+        // Clipboard registrations have no filesystem root. The empty
+        // placeholder would otherwise be a prefix of every inbox path.
+        Ok(!self.sharing.is_clipboard()
+            && self.directory()
+            && Self::comparison_path(path).starts_with(self.selected_path()?))
     }
 
     /// Never replace a working registration with a destination where the
@@ -883,6 +889,10 @@ pub struct Settings {
     pub theme: Theme,
     #[serde(default = "yes")]
     pub resident: bool,
+    #[serde(default)]
+    pub notifications: Notifications,
+    #[serde(default = "yes")]
+    pub auto_copy: bool,
     #[serde(default = "interval")]
     pub interval: u64,
     #[serde(default)]
@@ -953,6 +963,8 @@ impl Settings {
                     wifi_only: false,
                     theme: Theme::Auto,
                     resident: true,
+                    notifications: Notifications::default(),
+                    auto_copy: true,
                     interval: interval(),
                     instant: false,
                     targets: Vec::new(),

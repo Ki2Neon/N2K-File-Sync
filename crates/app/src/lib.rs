@@ -16,6 +16,11 @@ fn options() -> dioxus_desktop::Config {
         .with_custom_index(
             r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>N2K</title><link rel="icon" href="data:,">
             <meta name="viewport" content="width=device-width, initial-scale=1">
+            <script>
+              // Android 11's original WebView lacks FinalizationRegistry.
+              // The one Dioxus channel (pull.js) lives until pagehide.
+              if (!window.FinalizationRegistry) window.finalizationRegistry = { register() {} };
+            </script>
             </head><body><div id="main"></div></body></html>"#
                 .into(),
         )

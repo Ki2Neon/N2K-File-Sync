@@ -560,6 +560,7 @@ def bridge(a, b, c):
 def compact(stack, directory):
     device = Device(stack, directory, "history")
     settings = json.loads(device.settings.read_text(encoding="utf-8"))
+    settings["name"] = "Android SDK built for x86_64"
     titles = ["長い名前の作業フォルダーと添付資料", "画像", "出張費.xlsx", "機密資料", "たくさんの変更", "失敗した文書"]
     for i, name in enumerate(titles):
         profile = dict(settings["targets"][0]["profile"], root=str(device.docs / name),
@@ -646,10 +647,28 @@ def sharing(sender, receiver):
         sender.ui("shot", "clip-linked")
         sender.click("一時停止")
         assert not clip(sender)["enabled"]
+        sender.click("戻る", "設定")
+        names = ["接続状況", "転送進捗", "クリップボード受信", "転送の確認依頼", "個人情報・機密情報の除外", "エラー"]
+        flags = ["connections", "transfer", "receipt", "approval", "excluded", "error"]
+
+        def check_notices(app, disabled):
+            expected = [[name, "false" if i < disabled else "true"] for i, name in enumerate(names)]
+            assert app.ui("notices") == dict(states=expected, counts=disabled == 0, bar=disabled < 2)
+
+        check_notices(sender, 0)
+        layout(sender, "notices")
+        for i, label in enumerate(names, 1):
+            sender.click(label)
+            check_notices(sender, i)
+            saved = json.loads(sender.settings.read_text(encoding="utf-8"))
+            assert saved["notifications"] == {key: j >= i for j, key in enumerate(flags)}
+            assert saved["resident"] and not clip(sender)["enabled"]
         sender.stop()
         sender.start(port)
         assert not clip(sender)["enabled"] and sender.bindings()[0]["enabled"]
-        sender.click("クリップボード", "再開")
+        sender.click("設定")
+        check_notices(sender, 6)
+        sender.click("同期", "クリップボード", "再開")
         assert clip(sender)["enabled"]
         sender.click("戻る")
 
@@ -693,7 +712,7 @@ def sharing(sender, receiver):
             if app.running():
                 app.ui("shot", "failure")
         raise
-    print("Known peer, separate clipboard grant, persistent pause, backup cleanup and routing passed")
+    print("Known peer, clipboard grant, persistent pause, six notification switches, backup and routing passed")
 
 
 if __name__ == "__main__":

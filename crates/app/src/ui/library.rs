@@ -289,6 +289,7 @@ pub(super) fn Preferences() -> Element {
                 {platform_controls}
             }
         }
+        notices::NotificationSettings {}
         section {
             h2 { "アプリ情報" }
             div { class:"list",

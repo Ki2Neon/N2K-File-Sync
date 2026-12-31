@@ -5,6 +5,7 @@ mod dialogs;
 mod home;
 mod library;
 mod limits;
+mod notices;
 #[cfg(target_os = "android")]
 mod picker;
 mod sharing;
@@ -610,9 +611,14 @@ fn Shell() -> Element {
     #[cfg(windows)]
     {
         let status = ui.status.read();
-        let counts = status.counts(&prefs);
-        let mut tip = format!("N2K · {counts}");
-        if let Some(job) = &status.active
+        use crate::data::NoticeKind;
+        let mut tip = if prefs.notifications.enabled(NoticeKind::Connections) {
+            format!("N2K · {}", status.counts(&prefs))
+        } else {
+            "N2K".to_owned()
+        };
+        if prefs.notifications.enabled(NoticeKind::Transfer)
+            && let Some(job) = &status.active
             && let Some(t) = job.transfer()
         {
             tip.push_str(&format!(
@@ -726,7 +732,7 @@ fn Shell() -> Element {
                 }
             }
             if let Some(approval)=&status.approval {
-                sharing::Approval { key:"{approval.token}", token:approval.token.clone(), sending:approval.sending, count:approval.count, size:approval.bytes, expires:approval.expires }
+                sharing::Approval { key:"{approval.token}", token:approval.token.clone(), peer:approval.peer.clone(), sending:approval.sending, count:approval.count, size:approval.bytes, expires:approval.expires }
             } else if modal { dialogs::Overlay {} }
             if let Some(note)=&status.clip_notice && !modal {
                 div { class:"toast",role:"status", {icon("shield")} "{note.message}" }

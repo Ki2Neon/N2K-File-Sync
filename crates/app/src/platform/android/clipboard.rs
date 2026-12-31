@@ -1,7 +1,7 @@
 use super::*;
 use crate::service::{
     self,
-    clipboard::{Data, included},
+    clipboard::{Approval, Data, included},
 };
 use std::{
     path::PathBuf,
@@ -26,6 +26,31 @@ extern "system" fn Java_io_n2k_sync_ClipboardBridge_nativeCurrent(
     service::engine()
         .is_ok_and(|e| e.current_clip(serial as u64))
         .into()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_n2k_sync_ClipboardBridge_nativeRetained(
+    _: JNIEnv,
+    _: JObject,
+    serial: i64,
+) -> jni::sys::jboolean {
+    service::engine()
+        .is_ok_and(|e| e.retained_clip(serial as u64))
+        .into()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_n2k_sync_Notices_nativeDecide(
+    mut env: JNIEnv,
+    _: JObject,
+    token: JString,
+    accept: jni::sys::jboolean,
+) {
+    if let Ok(value) = env.get_string(&token)
+        && let Ok(engine) = service::engine()
+    {
+        engine.decide_from_notification(&String::from(value), accept != 0);
+    }
 }
 
 fn copied_at(at: i64) -> SystemTime {
@@ -134,15 +159,54 @@ pub(crate) fn clip_cache(_: &Platform) -> Result<PathBuf> {
     })
 }
 
-pub(crate) fn clip_notice(message: &str) {
+pub(crate) fn configure_notifications(settings: crate::data::Notifications, auto_copy: bool) {
+    let _ = device(|env, app| {
+        env.call_method(
+            app,
+            "configureNotifications",
+            "(IZ)V",
+            &[JValue::Int(settings.mask()), JValue::Bool(auto_copy.into())],
+        )?;
+        Ok(())
+    });
+}
+
+pub(crate) fn notice(kind: crate::data::NoticeKind, message: &str) {
     let _ = device(|env, app| {
         let msg = env.new_string(message)?;
         env.call_method(
             app,
-            "clipNotice",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&msg)],
+            "notice",
+            "(ILjava/lang/String;)V",
+            &[JValue::Int(kind as i32), JValue::Object(&msg)],
         )?;
+        Ok(())
+    });
+}
+
+pub(crate) fn approval(request: Option<&Approval>) {
+    let _ = device(|env, app| {
+        let token = env.new_string(request.map_or("", |a| a.token.as_str()))?;
+        let peer = env.new_string(request.map_or("", |a| a.peer.as_str()))?;
+        env.call_method(
+            app,
+            "approval",
+            "(Ljava/lang/String;Ljava/lang/String;ZJI)V",
+            &[
+                JValue::Object(&token),
+                JValue::Object(&peer),
+                JValue::Bool(request.is_some_and(|a| a.sending).into()),
+                JValue::Long(request.map_or(0, |a| a.bytes as i64)),
+                JValue::Int(request.map_or(0, |a| a.count as i32)),
+            ],
+        )?;
+        Ok(())
+    });
+}
+
+pub(crate) fn withdraw_clip(serial: u64) {
+    let _ = device(|env, app| {
+        env.call_method(app, "withdrawClip", "(J)V", &[JValue::Long(serial as i64)])?;
         Ok(())
     });
 }
@@ -178,12 +242,34 @@ pub(crate) fn apply_clip(
     })
 }
 
-pub fn share_clip() -> Result<()> {
-    action("shareClip")
+pub fn copy_clip(serial: u64, zip: bool) -> Result<()> {
+    device(|env, app| {
+        env.call_method(
+            app,
+            "copyClip",
+            "(JZ)V",
+            &[JValue::Long(serial as i64), JValue::Bool(zip.into())],
+        )?;
+        Ok(())
+    })
+}
+
+fn receipt_action(action: &str, serial: u64) -> Result<()> {
+    activity(|env, app| {
+        env.call_method(app, action, "(J)V", &[JValue::Long(serial as i64)])?;
+        Ok(())
+    })
+}
+
+pub fn share_clip(serial: u64) -> Result<()> {
+    receipt_action("shareClip", serial)
 }
 pub fn send_clip_folder() -> Result<()> {
     action("sendClipFolder")
 }
-pub fn save_clip() -> Result<()> {
-    action("saveClip")
+pub fn save_clip(serial: u64) -> Result<()> {
+    receipt_action("saveClip", serial)
+}
+pub fn notification_settings() -> Result<()> {
+    action("notificationSettings")
 }

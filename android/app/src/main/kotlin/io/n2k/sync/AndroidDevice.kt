@@ -188,7 +188,12 @@ internal class AndroidDevice(private val app: Context) {
 
     fun clipSerial() = ClipboardBridge.version()
     fun clipCache() = ClipboardBridge.cache(app).canonicalPath
-    fun clipNotice(text: String) = SyncService.clipNotice(app, text)
+    fun configureNotifications(mask: Int, autoCopy: Boolean) = Notices.configure(app, mask, autoCopy)
+    fun notice(kind: Int, text: String) = Notices.message(app, kind, text)
+    fun approval(token: String, peer: String, sending: Boolean, bytes: Long, count: Int) =
+        Notices.approval(app, token, peer, sending, bytes, count)
+    fun copyClip(serial: Long, zip: Boolean) = ClipboardBridge.copyReceived(app, serial, zip)
+    fun withdrawClip(serial: Long) = ClipboardBridge.withdraw(app, serial)
     fun applyClip(serial: Long, text: String, paths: String) =
         ClipboardBridge.apply(app, serial, text, paths)
 

@@ -203,6 +203,7 @@ pub(super) fn Outline(chosen: String) -> Element {
 #[component]
 pub(super) fn Approval(
     token: String,
+    peer: String,
     sending: bool,
     count: u32,
     size: u64,
@@ -210,20 +211,6 @@ pub(super) fn Approval(
 ) -> Element {
     let ui = use_context::<Ui>();
     let reject = token.clone();
-    let peer = ui
-        .status
-        .read()
-        .active
-        .as_ref()
-        .and_then(|a| {
-            ui.prefs
-                .read()
-                .target(&a.target)
-                .ok()
-                .and_then(|t| t.binding(&a.peer))
-                .map(|b| b.name.clone())
-        })
-        .unwrap_or_default();
     rsx! {
         div {class:"veil",
             div {class:"dialog",role:"alertdialog",aria_modal:"true",aria_labelledby:"dialog-title",
@@ -569,17 +556,32 @@ pub(super) fn Received(#[props(default)] target: String) -> Element {
     {
         let ui = use_context::<Ui>();
         let status = ui.status.read();
-        let Some((id, count)) = status.received_clip_files.as_ref() else {
+        let Some(receipt) = status.receipt.as_ref() else {
             return rsx! {};
         };
-        if !target.is_empty() && id != &target {
+        let count = receipt.files;
+        let serial = receipt.serial;
+        if (!target.is_empty() && receipt.target != target)
+            || (count == 0 && ui.prefs.read().auto_copy)
+        {
             return rsx! {};
         }
         rsx! {
-            div {class:"notice line received",
-                strong {class:"grow","受信 {count} 項目"}
-                button {class:"plain text-link",onclick:move |_|if let Err(e)=platform::save_clip(){ui.error(e);},{icon("save")} "保存"}
-                button {class:"plain text-link",onclick:move |_|if let Err(e)=platform::share_clip(){ui.error(e);},{icon("open")} "共有"}
+            div {class:"notice received",
+                div {class:"line",
+                    {icon("clipboard")}
+                    strong {class:"grow",if count == 0 {"テキストを受信"}else{"{count} 項目を受信"}}
+                }
+                div {class:"receipt-actions", class:if receipt.has_folders {"folders"},
+                    button {class:"plain text-link",onclick:move |_|if let Err(e)=platform::copy_clip(serial,false){ui.error(e);},{icon("clipboard")} "コピー"}
+                    if receipt.has_folders {
+                        button {class:"plain text-link",onclick:move |_|if let Err(e)=platform::copy_clip(serial,true){ui.error(e);},{icon("backup")} "ZIPとしてコピー"}
+                    }
+                    if count > 0 {
+                        button {class:"plain text-link",onclick:move |_|if let Err(e)=platform::save_clip(serial){ui.error(e);},{icon("save")} "保存"}
+                        button {class:"plain text-link",onclick:move |_|if let Err(e)=platform::share_clip(serial){ui.error(e);},{icon("open")} "共有"}
+                    }
+                }
             }
         }
     }

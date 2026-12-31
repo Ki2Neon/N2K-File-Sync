@@ -385,8 +385,14 @@ pub(crate) fn apply_clip(
     write_clip(expected, data, stop)
 }
 
-fn write_clip(expected: u64, data: &Data, stop: &std::sync::atomic::AtomicBool) -> Result<bool> {
-    let (id, content, dib) = match data {
+struct ClipboardFormats {
+    id: u32,
+    bytes: Zeroizing<Vec<u8>>,
+    dib: Option<Vec<u8>>,
+}
+
+fn formats(data: &Data) -> Option<ClipboardFormats> {
+    let (id, bytes, dib) = match data {
         Data::Text(s) => (
             u32::from(CF_UNICODETEXT),
             s.encode_utf16()
@@ -403,9 +409,19 @@ fn write_clip(expected: u64, data: &Data, stop: &std::sync::atomic::AtomicBool) 
             };
             (u32::from(CF_HDROP), dropfiles(paths), image)
         }
-        Data::Sensitive => return Ok(false),
+        Data::Sensitive => return None,
     };
-    let bytes = Zeroizing::new(content);
+    Some(ClipboardFormats {
+        id,
+        bytes: Zeroizing::new(bytes),
+        dib,
+    })
+}
+
+fn write_clip(expected: u64, data: &Data, stop: &std::sync::atomic::AtomicBool) -> Result<bool> {
+    let Some(ClipboardFormats { id, bytes, dib }) = formats(data) else {
+        return Ok(false);
+    };
     let w = Window::new()?;
     let open = Open::acquire(&w)?;
     // SAFETY: query the sequence again while we hold the clipboard.
@@ -562,6 +578,45 @@ mod tests {
         let opened = Open::acquire(&window)?;
         assert!(opened.has(CF_HDROP.into()) && opened.has(CF_DIB.into()));
         assert!(opened.read(15)?.is_none(), "must not echo a received item");
+        Ok(())
+    }
+
+    #[test]
+    fn received_formats_offer_paths_to_explorer_and_pixels_to_image_editors() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("写真");
+        std::fs::create_dir(&folder)?;
+        let file = root.path().join("文書.txt");
+        std::fs::write(&file, "sample")?;
+        let png = root.path().join("写真.png");
+        let sample = image::RgbImage::from_pixel(3, 2, image::Rgb([200, 60, 10]));
+        sample.save(&png)?;
+        for paths in [
+            vec![folder.clone()],
+            vec![file.clone()],
+            vec![png.clone()],
+            vec![file, folder, png.clone()],
+        ] {
+            let image_only = paths.len() == 1 && paths[0] == png;
+            let expected = dropfiles(&paths);
+            let native = formats(&Data::Paths(paths, None)).unwrap();
+            assert_eq!(native.id, u32::from(CF_HDROP));
+            assert_eq!(*native.bytes, expected);
+            assert_eq!(native.dib.is_some(), image_only);
+            if let Some(pixels) = native.dib {
+                assert_eq!(bitmap(&pixels, false)?.into_rgb8(), sample);
+            }
+        }
+        let text = formats(&Data::Text("貼り付け".to_owned().into())).unwrap();
+        assert_eq!(text.id, u32::from(CF_UNICODETEXT));
+        assert_eq!(
+            *text.bytes,
+            wide("貼り付け")
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        assert!(formats(&Data::Sensitive).is_none());
         Ok(())
     }
 

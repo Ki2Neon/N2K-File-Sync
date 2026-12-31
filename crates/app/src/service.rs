@@ -24,8 +24,8 @@ mod watch;
 
 use crate::{
     data::{
-        Binding, Clipboard, Direction, Entry, Features, Link, Profile, RoutePolicy, Settings,
-        Sharing, SyncPolicy, Target, Totals, random_hex,
+        Binding, Clipboard, Direction, Entry, Features, Link, NoticeKind, Profile, RoutePolicy,
+        Settings, Sharing, SyncPolicy, Target, Totals, random_hex,
     },
     lan,
     platform::{self, Platform},
@@ -116,7 +116,7 @@ pub struct Status {
     pub active: Option<Active>,
     pub approval: Option<clipboard::Approval>,
     pub clip_notice: Option<clipboard::Notice>,
-    pub received_clip_files: Option<(String, usize)>,
+    pub receipt: Option<clipboard::Receipt>,
     pub pair: PairView,
     pub requests: HashSet<String>,
     pub manual: HashSet<String>,
@@ -514,6 +514,11 @@ pub fn engine() -> Result<&'static Arc<Engine>> {
             if !engine.settings().migrated {
                 let _ = engine.retain_folders();
             }
+            #[cfg(target_os = "android")]
+            {
+                let prefs = engine.settings();
+                platform::configure_notifications(prefs.notifications, prefs.auto_copy);
+            }
             engine.start_progress();
             engine.start_clipboard();
             engine.start();
@@ -678,7 +683,7 @@ impl Engine {
                 state.status.seen.clear();
                 state.schedule.backup_proofs.clear();
                 state.clips.clear();
-                state.status.received_clip_files = None;
+                state.status.receipt = None;
                 if let Some((_, ctl)) = state.schedule.dialing.take() {
                     ctl.cancel();
                 }
@@ -699,10 +704,16 @@ impl Engine {
         self.publish();
         #[cfg(target_os = "android")]
         {
+            let display = (previous.notifications != state.prefs.notifications
+                || previous.auto_copy != state.prefs.auto_copy)
+                .then_some((state.prefs.notifications, state.prefs.auto_copy));
             let theme = (previous.theme != state.prefs.theme).then_some(state.prefs.theme);
             let resident =
                 (previous.resident != state.prefs.resident).then_some(state.prefs.resident);
             drop(state);
+            if let Some((notifications, auto_copy)) = display {
+                platform::configure_notifications(notifications, auto_copy);
+            }
             if let Some(theme) = theme {
                 platform::set_theme(theme.key())?;
             }
@@ -719,7 +730,7 @@ impl Engine {
         state.prefs.resident = false;
         state.schedule.backup_proofs.clear();
         state.clips.clear();
-        state.status.received_clip_files = None;
+        state.status.receipt = None;
         state.status.seen.clear();
         if let Err(e) = state.prefs.save(&self.platform.state) {
             state.status.issue = e.to_string();
@@ -1189,11 +1200,11 @@ impl Engine {
         state.clips.discard(id, peer);
         if state
             .status
-            .received_clip_files
+            .receipt
             .as_ref()
-            .is_some_and(|(target, _)| target == id)
+            .is_some_and(|receipt| receipt.target == id)
         {
-            state.status.received_clip_files = None;
+            state.status.receipt = None;
         }
         state.schedule.backup_proofs.retain(|k, _| k.0 != id);
         state.schedule.requested.retain(|k, _| !matches(k));

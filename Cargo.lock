@@ -2851,6 +2851,7 @@ name = "n2k"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "base64",
  "blake3",
  "dioxus",
  "dioxus-desktop",

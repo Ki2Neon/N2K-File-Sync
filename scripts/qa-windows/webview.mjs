@@ -2,6 +2,7 @@
 // arbitrary expression. The registration code is passed through stdin.
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 
 const [marker, action, value] = JSON.parse(readFileSync(0, "utf8"));
@@ -64,12 +65,12 @@ async function send(method, params = {}) {
 
 async function evaluate(fn, argument) {
   const expression = "(" + fn + ")(" + JSON.stringify(argument) + ")";
-  const response = await send("Runtime.evaluate", { expression, returnByValue: true });
+  const response = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
   if (response.exceptionDetails) throw Error(response.exceptionDetails.text);
   return response.result.value;
 }
 
-async function click(label, selector = "button,input") {
+async function click(label, selector = "button,input,summary,.cleanup-preview label") {
   for (let i = 0; i < 30; i++) {
     const point = await evaluate(([text, selector]) => {
       const matches = [...document.querySelectorAll(selector)].filter(e =>
@@ -102,12 +103,8 @@ async function execute() {
     case "click": return click(value);
     case "toggle-limit": return click(value, '.one-way button[role="switch"]');
     case "send-only":
-      return evaluate(() => {
-        const direction = document.querySelector('select[aria-label="同期方向"]');
-        direction.value = "send";
-        direction.dispatchEvent(new Event("change", { bubbles: true }));
-        return direction.value;
-      });
+      await click("送信のみ");
+      return evaluate(() => document.querySelector('.directions button.selected')?.innerText.trim() === "送信のみ" ? "send" : "both");
     case "set-unit": {
       if (!["GB", "MB"].includes(value)) throw Error("Expected GB or MB");
       await evaluate(unit => {
@@ -144,16 +141,60 @@ async function execute() {
     }));
     case "destination": return evaluate(() => document.querySelector(".pairing-path .path")?.textContent || "");
     case "setup": return evaluate(() => ({
-      actions: [...document.querySelectorAll(".welcome .row strong,.dialog .list .row strong")].map(e => e.innerText),
+      actions: [...document.querySelectorAll(" .purpose-card strong")].map(e => e.innerText),
       filters: [...document.querySelectorAll(".dialog .pair-filter .toggle")].map(e =>
         [e.getAttribute("aria-label"),e.getAttribute("aria-checked")]),
-      direction: document.querySelector('.dialog select[aria-label="同期方向"]')?.value ?? null,
+      direction: ({ "双方向": "both", "送信のみ": "send" })[document.querySelector('.directions button.selected')?.innerText.trim()] ?? null,
       priority: document.querySelector('.dialog [aria-label="初回の優先端末"] .selected')?.innerText ?? null,
       receiver: !!document.querySelector(".dialog .roles button:nth-child(2).selected"),
       inherited: document.querySelectorAll(".target-settings .inherited").length,
       editable: document.querySelectorAll(".target-settings .toggle").length,
     }));
     case "machines": return evaluate(() => [...document.querySelectorAll(".machine strong")].map(e => e.innerText));
+    case "setup-layout": {
+      const target = value === "theme" ? ".preference.theme" : ".dialog";
+      if (!["clip", "allow", "known", "backup", "policy", "theme"].includes(value) ||
+          await evaluate(selector => !document.querySelector(selector) ||
+            !!document.querySelector(".qr,.code.output,input.code"), target)) {
+        throw Error("Expected a non-secret settings panel");
+      }
+      const results = {};
+      try {
+        for (const width of [320, 360, 412, 780, 1080]) {
+          await send("Emulation.setDeviceMetricsOverride", {
+            width, height: 676, deviceScaleFactor: 1, mobile: false,
+          });
+          await delay(160);
+          results[width] = await evaluate(selector => {
+            const panel = document.querySelector(selector);
+            const bounds = panel.getBoundingClientRect();
+            const errors = [];
+            if (panel.scrollWidth > panel.clientWidth + 1 || bounds.left < -1 || bounds.right > innerWidth + 1 ||
+                bounds.top < -1 || bounds.bottom > innerHeight + 1) errors.push("dialog");
+            for (const el of panel.querySelectorAll("button,summary,input,textarea,label,.line,.summary-block")) {
+              if (!el.getClientRects().length || el.offsetWidth === 0 || el.closest("details:not([open]) > :not(summary)")) continue;
+              const box = el.getBoundingClientRect();
+              if (selector === ".preference.theme" && el.tagName === "BUTTON") {
+                const range = document.createRange();
+                range.selectNodeContents(el.lastChild);
+                if (range.getClientRects().length !== 1) errors.push("wrapped theme label");
+              }
+              if (box.left < bounds.left - 1 || box.right > bounds.right + 1 ||
+                  el.tagName === "BUTTON" && el.scrollWidth > el.clientWidth + 1)
+                errors.push(el.className || el.tagName);
+            }
+            return errors;
+          }, target);
+          if (width === 320 || width === 412) {
+            const { data } = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
+            writeFileSync(value + "-" + width + ".png", Buffer.from(data, "base64"));
+          }
+        }
+      } finally {
+        await send("Emulation.clearDeviceMetricsOverride");
+      }
+      return results;
+    }
     case "compact": {
       if (await evaluate(() => !document.querySelector(".history-row") ||
           !!document.querySelector(".dialog,.qr,.code.output,input.code"))) {
@@ -212,6 +253,30 @@ async function execute() {
         throw Error("Registration input must show two groups of four characters");
       }
       return click("接続");
+    case "scanner-frame": {
+      // Deliver pixels in memory to the debug-only ScannerFrameSource.
+      // Save neither the invitation nor a screenshot of either credential.
+      if (!/^emulator-[0-9]{4,5}$/.test(value)) throw Error("Emulator required");
+      const data = await evaluate(async () => {
+        const svg = document.querySelector(".qr svg");
+        if (!svg) return null;
+        const picture = new Image();
+        picture.src = "data:image/svg+xml," + encodeURIComponent(new XMLSerializer().serializeToString(svg));
+        await picture.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = picture.naturalWidth;
+        canvas.height = picture.naturalHeight;
+        if (canvas.width < 100 || canvas.width > 1024 || canvas.width !== canvas.height) return null;
+        canvas.getContext("2d").drawImage(picture, 0, 0);
+        return canvas.toDataURL("image/png").split(",")[1];
+      });
+      if (!data) throw Error("No QR frame");
+      const push = spawnSync("adb", [
+        "-s", value, "shell", "-T", "run-as io.n2k.sync sh -c 'base64 -d > cache/n2k-qr-frame.png'",
+      ], { input: Buffer.from(data, "ascii"), windowsHide: true, timeout: 5000 });
+      if (push.status || push.error || push.stderr?.length) throw Error("Frame delivery failed");
+      return true;
+    }
     case "qr":
       return evaluate(() => {
         const svg = document.querySelector(".qr svg");

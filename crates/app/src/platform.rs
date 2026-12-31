@@ -105,6 +105,36 @@ mod android;
 #[cfg(target_os = "android")]
 pub use android::*;
 
+#[cfg(windows)]
+mod clipboard;
+#[cfg(windows)]
+pub(crate) use clipboard::{apply_clip, clip_cache, clip_serial, monitor_clipboard};
+#[cfg(windows)]
+mod toast;
+#[cfg(windows)]
+pub(crate) use toast::{clip_notice, show_transfer};
+#[cfg(not(any(windows, target_os = "android")))]
+mod no_clipboard {
+    use super::*;
+    pub fn apply_clip(
+        _: u64,
+        _: &crate::service::clipboard::Data,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    pub fn monitor_clipboard(_: std::sync::Weak<crate::service::Engine>) {}
+    pub fn clip_cache(p: &Platform) -> Result<PathBuf> {
+        Ok(p.state.join("clipboard"))
+    }
+    pub fn clip_serial() -> u64 {
+        0
+    }
+    pub fn clip_notice(_: &str) {}
+}
+#[cfg(not(any(windows, target_os = "android")))]
+pub(crate) use no_clipboard::*;
+
 #[cfg(not(target_os = "android"))]
 mod desktop_watch;
 #[cfg(not(target_os = "android"))]

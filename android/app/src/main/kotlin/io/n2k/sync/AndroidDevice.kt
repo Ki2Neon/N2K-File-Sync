@@ -183,8 +183,14 @@ internal class AndroidDevice(private val app: Context) {
 
     fun scanState(step: Int, message: String) = ScannerBridge.state(step, message)
 
-    fun transferProgress(title: String, text: String, percent: Int) =
-        SyncService.updateProgress(app, title, text, percent)
+    fun transferProgress(title: String, text: String, percent: Int, live: Boolean, clipboard: Boolean) =
+        SyncService.updateProgress(app, title, text, percent, live, clipboard)
+
+    fun clipSerial() = ClipboardBridge.version()
+    fun clipCache() = ClipboardBridge.cache(app).canonicalPath
+    fun clipNotice(text: String) = SyncService.clipNotice(app, text)
+    fun applyClip(serial: Long, text: String, paths: String) =
+        ClipboardBridge.apply(app, serial, text, paths)
 
     // Only the visible activity can supply a permission request. The service
     // can open an already authorized accessory, never a system dialog.

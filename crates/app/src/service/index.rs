@@ -11,8 +11,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod backup;
 mod copies;
 pub(super) use copies::Reconcile;
+#[cfg(windows)]
+pub(super) use copies::dispose;
 
 const DAY: i64 = 86_400;
 const ATTRS: i64 = 900;
@@ -106,6 +109,7 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     db.execute_batch(SCHEMA)?;
     db.execute_batch(copies::SCHEMA)?;
+    db.execute_batch(backup::SCHEMA)?;
     Ok(db)
 }
 
@@ -246,6 +250,7 @@ impl Index {
         let db = self.db.lock().unwrap();
         if let Some(target) = t.filter(|t| !t.devices.is_empty()) {
             prune_links(&db, target)?;
+            db.execute("DELETE FROM backup_files WHERE id=?", [id])?;
         } else {
             db.execute("DELETE FROM roots WHERE id=?", [id])?;
         }
@@ -525,7 +530,7 @@ impl Index {
     }
 }
 
-fn inventory_options(t: &Target, platform: &Platform) -> n2k_sync::Options {
+pub(super) fn inventory_options(t: &Target, platform: &Platform) -> n2k_sync::Options {
     // Only a policy owner may apply repository ancestors. A receiver's own
     // rules never govern a one-way transfer or an incoming pinned file.
     let enabled = || t.devices.iter().filter(|b| b.enabled);
@@ -1054,7 +1059,11 @@ impl Engine {
                         data.prefs
                             .targets
                             .iter()
-                            .filter(|t| t.enabled && t.devices.iter().any(|b| b.enabled))
+                            .filter(|t| {
+                                t.sharing.normal()
+                                    && t.enabled
+                                    && t.devices.iter().any(|b| b.enabled)
+                            })
                             .cloned()
                             .collect::<Vec<_>>()
                     }

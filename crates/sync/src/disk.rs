@@ -12,6 +12,7 @@ use cap_std::{
 
 use crate::{Digest, DocumentStage, Options, documents::DocumentFolder, names};
 
+#[derive(Clone)]
 pub struct Root {
     pub id: Digest,
     pub selection: Option<String>,

@@ -146,13 +146,13 @@ impl Control {
 // of successful reads must not reset the budget. After authorization the
 // transfer controls its own timeouts without taking this lock on every I/O.
 pub(super) struct Incoming {
-    stream: TcpStream,
+    stream: Socket,
     permit: Arc<Permit>,
     authorized: bool,
 }
 
 impl Incoming {
-    pub(super) fn new(stream: TcpStream, permit: Arc<Permit>) -> Self {
+    pub(super) fn new(stream: Socket, permit: Arc<Permit>) -> Self {
         Self {
             stream,
             permit,
@@ -174,9 +174,9 @@ impl Incoming {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             if read {
-                self.stream.set_read_timeout(Some(left))?;
+                self.stream.0.set_read_timeout(Some(left))?;
             } else {
-                self.stream.set_write_timeout(Some(left))?;
+                self.stream.0.set_write_timeout(Some(left))?;
             }
         }
         Ok(())
@@ -270,13 +270,39 @@ mod tests {
     }
 
     #[test]
+    fn authorized_timeout_applies_to_the_handle_that_actually_reads() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let (stream, _) = listener.accept()?;
+        let permit = Pool::default()
+            .admit(Ipv4Addr::LOCALHOST, Instant::now())
+            .unwrap();
+        let ctl = Control {
+            admission: Some(permit.clone()),
+            ..Default::default()
+        };
+        let mut server = Incoming::new(ctl.attach(stream)?, permit);
+        client.write_all(b"AB")?;
+        server.read_exact(&mut [0])?;
+        ctl.routing()?;
+        ctl.authorize()?;
+        for secs in [180, 1800, 5] {
+            ctl.timeout(secs)?;
+            server.prepare(true)?;
+            assert_eq!(server.stream.0.read_timeout()?, Some(SECOND * secs as u32));
+            assert_eq!(server.stream.0.write_timeout()?, Some(SECOND * secs as u32));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn data_already_buffered_does_not_extend_a_deadline() -> Result<()> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let mut client = TcpStream::connect(listener.local_addr()?)?;
         let (stream, _) = listener.accept()?;
         let pool = Pool::default();
         let permit = pool.admit(Ipv4Addr::LOCALHOST, Instant::now()).unwrap();
-        let mut server = Incoming::new(stream, permit.clone());
+        let mut server = Incoming::new(Control::default().attach(stream)?, permit.clone());
         client.write_all(b"AB")?;
         server.read_exact(&mut [0])?;
         for phase in [Phase::Tls(Instant::now()), Phase::Routing(Instant::now())] {

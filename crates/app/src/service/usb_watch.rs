@@ -14,6 +14,9 @@ struct Notice {
     grants: Vec<String>,
     requested: usize,
     busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Indices into the query avoid echoing two 128-grant lists in 8 KiB.
+    active: Option<Vec<u8>>,
 }
 
 fn notices(data: &Inner, peer: &str, grants: &[String], selected: Option<&Key>) -> Notice {
@@ -22,20 +25,27 @@ fn notices(data: &Inner, peer: &str, grants: &[String], selected: Option<&Key>) 
             grants: Vec::new(),
             requested: 0,
             busy: true,
+            active: Some(Vec::new()),
         };
     }
+    let mut active = Vec::new();
     let mut requested = Vec::new();
     let mut changed = Vec::new();
     for t in data.prefs.targets.iter().filter(|t| t.enabled) {
         let Some(b) = t
             .binding(peer)
-            .filter(|b| b.enabled && b.host && b.link == Link::Usb && grants.contains(&b.grant))
+            .filter(|b| b.available() && b.host && data.prefs.usb(b) && grants.contains(&b.grant))
         else {
             continue;
         };
         let key = (t.id.clone(), peer.to_owned());
         if selected.is_some_and(|only| *only != key) {
             continue;
+        }
+        if data.prefs.resident
+            && let Some(i) = grants.iter().position(|g| g == &b.grant)
+        {
+            active.push(i as u8);
         }
         if data.schedule.requested.contains_key(&key) {
             requested.push(b.grant.clone());
@@ -49,6 +59,7 @@ fn notices(data: &Inner, peer: &str, grants: &[String], selected: Option<&Key>) 
         grants: requested,
         requested: manual,
         busy: false,
+        active: Some(active),
     }
 }
 
@@ -84,12 +95,13 @@ impl Engine {
                 "USB 変更照会の登録情報が不正"
             );
             let notice = notices(&self.inner(), &session.peer().id, &grants, selected);
+            self.usb_response(&session.peer().id, &grants, notice.active.as_deref());
             send(session, &notice)?;
             match read(session)? {
                 Hello::UsbWatch { grants: next } => grants = next,
                 Hello::UsbDone => return Ok(None),
                 resume @ Hello::Resume { .. } => return Ok(Some(resume)),
-                Hello::Lane { .. } => bail!("USB では追加接続できない"),
+                Hello::Lane { .. } | Hello::Add { .. } => bail!("USB では追加接続できない"),
             }
         }
         bail!("USB 変更照会の回数が上限を超えた")
@@ -106,14 +118,14 @@ mod phone {
 
     #[derive(Default)]
     pub(in crate::service) struct UsbWatch {
-        pub(super) peer: Option<String>,
+        pub(in crate::service) peer: Option<String>,
         pub(super) active: Option<(Control, Instant)>,
         retry: Duration,
         cursor: usize,
     }
 
     fn enabled(b: &Binding) -> bool {
-        b.enabled && !b.host && b.link == Link::Usb && b.remote_features.is_some()
+        b.enabled && !b.host && b.remote_features.is_some()
     }
 
     fn immediate(b: &Binding, instant: bool) -> bool {
@@ -146,7 +158,7 @@ mod phone {
             for b in t
                 .devices
                 .iter()
-                .filter(|b| b.enabled && !b.host && b.link == Link::Usb)
+                .filter(|b| b.enabled && !b.host && data.prefs.usb(b))
             {
                 let key = (t.id.clone(), b.peer.clone());
                 if data.schedule.next.get(&key).is_none_or(|at| *at <= now) {
@@ -174,7 +186,7 @@ mod phone {
             .iter()
             .filter(|t| t.enabled)
             .filter_map(|t| t.binding(peer))
-            .filter(|b| enabled(b))
+            .filter(|b| enabled(b) && data.prefs.usb(b))
             .collect::<Vec<_>>();
         if all.is_empty() {
             return (Vec::new(), false);
@@ -206,7 +218,7 @@ mod phone {
         for t in data.prefs.targets.iter().filter(|t| t.enabled) {
             let Some(b) = t
                 .binding(peer)
-                .filter(|b| b.enabled && !b.host && b.link == Link::Usb)
+                .filter(|b| b.enabled && !b.host && data.prefs.usb(b))
             else {
                 continue;
             };
@@ -282,6 +294,7 @@ mod phone {
                     },
                 )?;
                 let notice: Notice = read(&mut session)?;
+                self.usb_response(&peer, &grants, notice.active.as_deref());
                 control.check()?;
                 let key = choose(&mut self.inner(), &peer, &grants, &notice, Instant::now());
                 if let Some(key) = key {

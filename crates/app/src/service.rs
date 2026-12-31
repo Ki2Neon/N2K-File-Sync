@@ -1,10 +1,16 @@
 //! One engine per state directory. There is no WebView or foreground-Activity
 //! lifetime dependency in the scheduler, transport or sync worker.
 mod admission;
+mod backup;
+pub use backup::Preview;
+pub(crate) mod clipboard;
+mod copy;
 mod direct;
 mod index;
 mod lanes;
 mod pairing;
+mod presence;
+mod privacy;
 mod progress;
 mod protocol;
 mod scheduler;
@@ -18,8 +24,8 @@ mod watch;
 
 use crate::{
     data::{
-        Binding, Direction, Entry, Features, Link, Profile, Settings, SyncPolicy, Target, Totals,
-        random_hex,
+        Binding, Clipboard, Direction, Entry, Features, Link, Profile, RoutePolicy, Settings,
+        Sharing, SyncPolicy, Target, Totals, random_hex,
     },
     lan,
     platform::{self, Platform},
@@ -82,6 +88,7 @@ pub enum PairView {
     },
     Joining(String),
     Destination {
+        sharing: Sharing,
         label: String,
         kind: Kind,
         peer: String,
@@ -105,7 +112,11 @@ pub use progress::Active;
 
 #[derive(Clone, Default)]
 pub struct Status {
+    seen: HashMap<Key, presence::Seen>,
     pub active: Option<Active>,
+    pub approval: Option<clipboard::Approval>,
+    pub clip_notice: Option<clipboard::Notice>,
+    pub received_clip_files: Option<(String, usize)>,
     pub pair: PairView,
     pub requests: HashSet<String>,
     pub manual: HashSet<String>,
@@ -129,13 +140,32 @@ impl Status {
     }
 }
 
+// Windows keeps receive/send timeouts on each socket handle. Share the
+// actual handle used for I/O with the controller (including data lanes).
+struct Socket(Arc<TcpStream>);
+
+impl Read for Socket {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.0.as_ref().read(bytes)
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.as_ref().write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.as_ref().flush()
+    }
+}
+
 #[derive(Clone, Default)]
 struct Control {
     admission: Option<Arc<admission::Permit>>,
     stop: Arc<AtomicBool>,
     #[cfg(target_os = "android")]
     usb_read_ahead: Arc<AtomicBool>,
-    socket: Arc<Mutex<Option<TcpStream>>>,
+    socket: Arc<Mutex<Option<Arc<TcpStream>>>>,
     lanes: Arc<Mutex<Vec<std::sync::Weak<TcpStream>>>>,
 }
 impl Control {
@@ -147,11 +177,13 @@ impl Control {
         Ok(stream)
     }
 
-    fn attach(&self, stream: &TcpStream) -> Result<()> {
+    fn attach(&self, stream: TcpStream) -> Result<Socket> {
         stream.set_nodelay(true)?;
-        *self.socket.lock().unwrap() = Some(stream.try_clone()?);
+        let socket = Arc::new(stream);
+        *self.socket.lock().unwrap() = Some(socket.clone());
         self.timeout(10)?;
-        self.check()
+        self.check()?;
+        Ok(Socket(socket))
     }
     fn timeout(&self, secs: u64) -> Result<()> {
         if let Some(socket) = self.socket.lock().unwrap().as_ref() {
@@ -243,7 +275,7 @@ impl PairTarget {
             previous: Some((item.gitignore, item.policy())),
             kind: Kind::of(&item),
             source: true,
-            send_only: false,
+            send_only: item.sharing.is_backup(),
             rules: Default::default(),
             keep_expired: false,
             prefer_source: true,
@@ -256,7 +288,7 @@ impl PairTarget {
         Self {
             kind: Kind::of(&item),
             source: false,
-            send_only: false,
+            send_only: item.sharing.is_backup(),
             rules: Default::default(),
             keep_expired: false,
             prefer_source: true,
@@ -287,6 +319,14 @@ impl PairTarget {
     /// pairing must leave the registered item and its revision untouched.
     fn finalize_selection(&mut self) -> Result<()> {
         self.validate_selection()?;
+        self.item.sharing.validate()?;
+        if !self.item.sharing.normal() {
+            ensure!(
+                self.source && !self.rules.active(),
+                "追加機能の同期設定が無効"
+            );
+            self.send_only = self.item.sharing.is_backup();
+        }
         self.rules.validate()?;
         ensure!(
             !self.rules.active() || self.kind == Kind::Folder && self.source && self.send_only,
@@ -317,6 +357,7 @@ struct Ticket {
     secret: Secret,
     method: Method,
     link: Link,
+    both: bool,
     display: Secret,
     #[cfg(not(target_os = "android"))]
     usb_id: Option<String>,
@@ -325,6 +366,7 @@ struct Ticket {
 }
 
 pub enum SaveTo {
+    Clipboard(Clipboard),
     Folder {
         profile: Profile,
         #[cfg(target_os = "android")]
@@ -339,6 +381,7 @@ pub enum SaveTo {
 }
 
 struct Pairing {
+    known: Option<pairing::Known>,
     offer: Option<Ticket>,
     expires: Instant,
     control: Control,
@@ -388,6 +431,7 @@ impl Manual {
 #[derive(Default)]
 struct Schedule {
     next: HashMap<Key, Instant>,
+    dialing: Option<(Key, Control)>,
     priority: direct::Priority,
     requested: HashMap<Key, Instant>,
     // Registration and relay wake-ups also use requested.
@@ -399,6 +443,7 @@ struct Schedule {
     usb_watch: protocol::UsbWatch,
     probe: HashMap<(String, u16), Instant>,
     failures: HashMap<Key, u32>,
+    backup_proofs: HashMap<Key, (Instant, [u8; 32])>,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -414,6 +459,7 @@ struct Inner {
     prefs: Settings,
     status: Status,
     schedule: Schedule,
+    clips: clipboard::Clips,
     pair: Option<Pairing>,
     task: Option<(Key, Control)>,
     usb: Option<Control>,
@@ -433,6 +479,7 @@ pub struct Engine {
     #[cfg(all(test, not(target_os = "android")))]
     lane_test: lanes::TestConfig,
     index: index::Index,
+    backup_cache: n2k_sync::archive::DigestCache,
     changes: tokio::sync::watch::Sender<()>,
     workers: [OnceLock<thread::Thread>; 4],
     watch_revision: AtomicUsize,
@@ -468,6 +515,7 @@ pub fn engine() -> Result<&'static Arc<Engine>> {
                 let _ = engine.retain_folders();
             }
             engine.start_progress();
+            engine.start_clipboard();
             engine.start();
             Ok(engine)
         };
@@ -497,6 +545,7 @@ impl Engine {
         let id = n2k_secure::local_id(&platform.state)?;
         Ok(Arc::new(Self {
             index: index::Index::open(&platform.state)?,
+            backup_cache: Default::default(),
             platform,
             id,
             port,
@@ -516,6 +565,7 @@ impl Engine {
                 prefs,
                 status: Status::default(),
                 schedule: Schedule::default(),
+                clips: Default::default(),
                 pair: None,
                 task: None,
                 usb: None,
@@ -625,6 +675,13 @@ impl Engine {
             state.schedule.next.clear();
             state.schedule.probe.clear();
             if !state.prefs.resident {
+                state.status.seen.clear();
+                state.schedule.backup_proofs.clear();
+                state.clips.clear();
+                state.status.received_clip_files = None;
+                if let Some((_, ctl)) = state.schedule.dialing.take() {
+                    ctl.cancel();
+                }
                 state.schedule.requested.clear();
                 state.schedule.manual.clear();
                 state.schedule.dirty.clear();
@@ -660,8 +717,15 @@ impl Engine {
     pub fn stop_from_notification(&self) {
         let mut state = self.inner();
         state.prefs.resident = false;
+        state.schedule.backup_proofs.clear();
+        state.clips.clear();
+        state.status.received_clip_files = None;
+        state.status.seen.clear();
         if let Err(e) = state.prefs.save(&self.platform.state) {
             state.status.issue = e.to_string();
+        }
+        if let Some((_, ctl)) = state.schedule.dialing.take() {
+            ctl.cancel();
         }
         state.schedule.requested.clear();
         state.schedule.manual.clear();
@@ -702,6 +766,12 @@ impl Engine {
 
     /// A single-file destination stays provisional until the authenticated
     /// peer supplies its filename. It cannot borrow a folder-wide grant.
+    pub fn prepare_clipboard(&self, clip: Clipboard) -> Result<PairTarget> {
+        let mut t = PairTarget::new(Target::clipboard(&self.platform, clip)?);
+        t.source = true;
+        Ok(t)
+    }
+
     pub fn prepare(&self, profile: Profile, kind: Kind, source: bool) -> Result<PairTarget> {
         let item = Target::create(&self.live_platform()?, profile)?;
         ensure!(
@@ -771,6 +841,10 @@ impl Engine {
         self.edit_checked(|prefs, active| {
             let target = prefs.target_mut(id)?;
             ensure!(
+                target.sharing.normal(),
+                "通常同期のみに除外設定を適用できる"
+            );
+            ensure!(
                 target.upstream().is_none(),
                 "除外設定はデータを提供した機器で変更する"
             );
@@ -808,7 +882,10 @@ impl Engine {
                 "同期の完了後に設定を変更する"
             );
             let target = prefs.target_mut(id)?;
-            ensure!(target.directory(), "単一ファイルに同期範囲は設定できない");
+            ensure!(
+                target.sharing.normal() && target.directory(),
+                "通常のフォルダー同期にのみ設定できる"
+            );
             let b = target
                 .devices
                 .iter_mut()
@@ -879,6 +956,11 @@ impl Engine {
     /// delete files. The sync engine keys history by both roots, so the new
     /// folder gets a first reconciliation, including conflict preservation.
     pub fn relocate(&self, before: &Target, mut profile: Profile) -> Result<()> {
+        ensure!(
+            before.sharing.normal()
+                || (before.sharing.is_backup() && before.devices.iter().all(|b| !b.sends())),
+            "バックアップ元は登録し直す"
+        );
         let id = &before.id;
         profile.selected = (!before.directory()).then(|| before.label());
         let candidate = Target::create(&self.live_platform()?, profile)?;
@@ -971,8 +1053,12 @@ impl Engine {
         Ok(())
     }
 
-    pub fn cancel_batch(&self) {
-        let mut data = self.inner();
+    #[cfg(all(test, not(target_os = "android")))]
+    fn cancel_batch(&self) {
+        Self::cancel_batch_locked(&mut self.inner());
+    }
+
+    fn cancel_batch_locked(data: &mut Inner) {
         let until = Instant::now() + Duration::from_secs(data.prefs.interval);
         let Inner {
             schedule,
@@ -1002,25 +1088,72 @@ impl Engine {
             }
             false
         });
+    }
+
+    /// A batch only owns the remaining manual requests. Never pause an
+    /// unrelated manual request or an automatic job already in progress.
+    pub fn pause_batch(&self) -> Result<()> {
+        let mut state = self.inner();
+        let keys: Vec<_> = state
+            .schedule
+            .manual
+            .iter()
+            .filter(|(k, r)| {
+                r.batch
+                    && (r.phase == ManualPhase::Running
+                        || state.task.as_ref().is_none_or(|(busy, _)| busy != *k))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut next = state.prefs.clone();
+        let affected: HashSet<_> = keys.iter().collect();
+        for target in &mut next.targets {
+            let includes = |b: &Binding| affected.contains(&(target.id.clone(), b.peer.clone()));
+            if !target.devices.iter().any(includes) {
+                continue;
+            }
+            // When all remaining links belong to this batch, make the
+            // main Resume button sufficient and preserve individual pauses.
+            if target.devices.iter().filter(|b| b.enabled).all(includes) {
+                target.enabled = false;
+            } else {
+                for b in &mut target.devices {
+                    if includes(b) {
+                        b.enabled = false;
+                    }
+                }
+            }
+        }
+        if next != state.prefs {
+            next.save(&self.platform.state)?;
+            state.prefs = next;
+        }
+        Self::cancel_batch_locked(&mut state);
+        for (id, peer) in keys {
+            self.index.invalidate(&id);
+            Self::stop_locked(&mut state, &id, Some(&peer));
+        }
+        self.invalidate_watches();
+        self.publish();
+        Ok(())
+    }
+
+    fn stop_matching(&self, id: &str, peer: Option<&str>) {
+        Self::stop_locked(&mut self.inner(), id, peer);
         self.publish();
     }
 
-    pub fn cancel_sync(&self, id: &str) {
-        self.stop_matching(id, None);
-        let mut state = self.inner();
-        if let Ok(target) = state.prefs.target(id).cloned() {
-            let until = Instant::now() + Duration::from_secs(state.prefs.interval);
-            for b in target.devices {
-                state
-                    .schedule
-                    .next
-                    .insert((target.id.clone(), b.peer), until);
-            }
-        }
-    }
-    fn stop_matching(&self, id: &str, peer: Option<&str>) {
-        let mut state = self.inner();
+    fn stop_locked(state: &mut Inner, id: &str, peer: Option<&str>) {
         let matches = |(t, p): &Key| t == id && peer.is_none_or(|b| b == p);
+        if let Some((key, control)) = &state.schedule.dialing
+            && matches(key)
+            && state
+                .task
+                .as_ref()
+                .is_none_or(|(busy, running)| matches(busy) || !control.same(running))
+        {
+            control.cancel();
+        }
         if let Some((key, control)) = &state.task
             && matches(key)
         {
@@ -1047,11 +1180,22 @@ impl Engine {
                 .prefs
                 .targets
                 .iter()
-                .any(|t| t.enabled && t.devices.iter().any(|b| b.enabled && b.link == Link::Usb))
+                .any(|t| t.enabled && t.devices.iter().any(|b| b.enabled && state.prefs.usb(b)))
             && let Some(usb) = &state.usb
         {
             usb.cancel();
         }
+        state.status.seen.retain(|key, _| !matches(key));
+        state.clips.discard(id, peer);
+        if state
+            .status
+            .received_clip_files
+            .as_ref()
+            .is_some_and(|(target, _)| target == id)
+        {
+            state.status.received_clip_files = None;
+        }
+        state.schedule.backup_proofs.retain(|k, _| k.0 != id);
         state.schedule.requested.retain(|k, _| !matches(k));
         let Inner { schedule, task, .. } = &mut *state;
         schedule.manual.retain(|key, request| {
@@ -1066,30 +1210,38 @@ impl Engine {
         state.status.waiting.retain(|k| !matches(k));
         state.status.errors.retain(|k, _| !matches(k));
         state.schedule.next.retain(|k, _| !matches(k));
-        self.publish();
     }
 
     pub fn toggle(&self, id: &str, peer: Option<&str>, enabled: bool) -> Result<()> {
-        self.index.invalidate(id);
-        self.edit(|settings| {
-            let target = settings.target_mut(id)?;
-            if let Some(peer) = peer {
-                target
-                    .devices
-                    .iter_mut()
-                    .find(|d| d.peer == peer)
-                    .context("登録済みの機器がない")?
-                    .enabled = enabled;
-            } else {
-                target.enabled = enabled;
-            }
-            Ok(())
-        })?;
-        self.stop_matching(id, peer);
-        if enabled {
-            self.inner().mark_links(Some(id), peer, false);
-            self.publish();
+        let mut state = self.inner();
+        ensure!(
+            state
+                .pair
+                .as_ref()
+                .is_none_or(|p| p.staging.as_deref() != Some(id)),
+            "登録処理の完了を待つ"
+        );
+        let mut next = state.prefs.clone();
+        let target = next.target_mut(id)?;
+        if let Some(peer) = peer {
+            target
+                .devices
+                .iter_mut()
+                .find(|d| d.peer == peer)
+                .context("登録済みの機器がない")?
+                .enabled = enabled;
+        } else {
+            target.enabled = enabled;
         }
+        next.save(&self.platform.state)?;
+        state.prefs = next;
+        Self::stop_locked(&mut state, id, peer);
+        self.index.invalidate(id);
+        self.invalidate_watches();
+        if enabled {
+            state.mark_links(Some(id), peer, false);
+        }
+        self.publish();
         Ok(())
     }
     pub fn remove(&self, id: &str, peer: Option<&str>) -> Result<()> {
@@ -1107,10 +1259,19 @@ impl Engine {
                 {
                     target.blocked_peers.push(peer.to_owned());
                 }
-                target.devices.retain(|d| d.peer != peer);
+                if target.binding(peer).is_some() {
+                    target.free_space = false;
+                    target.devices.retain(|d| d.peer != peer);
+                    settings
+                        .targets
+                        .retain(|t| t.id != id || !t.sharing.is_clipboard());
+                }
             } else {
                 settings.targets.retain(|t| t.id != id);
             }
+            settings
+                .routes
+                .retain(|peer, _| settings.targets.iter().any(|t| t.binding(peer).is_some()));
             Ok(())
         })?;
         self.stop_matching(id, peer);

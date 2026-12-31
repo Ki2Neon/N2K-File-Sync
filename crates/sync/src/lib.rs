@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod archive;
 mod delta;
 mod disk;
 mod documents;

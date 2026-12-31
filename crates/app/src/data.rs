@@ -6,9 +6,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod sharing;
 use anyhow::{Context, Result, ensure};
 use n2k_secure::storage::StateDir;
 use serde::{Deserialize, Serialize};
+pub use sharing::*;
 use tempfile::NamedTempFile;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
@@ -89,6 +91,9 @@ impl Profile {
     }
 
     pub fn label(&self) -> String {
+        if self.root.as_os_str().is_empty() {
+            return "クリップボード".into();
+        }
         if let Some(file) = &self.selected {
             return file.clone();
         }
@@ -295,6 +300,10 @@ pub struct SharedRange {
 /// Hints used by the scheduler and UI, never a substitute for negotiation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Features {
+    #[serde(default)]
+    pub extensions: bool,
+    #[serde(default)]
+    pub sharing: Sharing,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub one_way: Option<SendRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -491,6 +500,11 @@ impl Binding {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
+    /// Local, explicit consent following a preview. Never supplied by a peer.
+    #[serde(default)]
+    pub free_space: bool,
+    #[serde(default)]
+    pub sharing: Sharing,
     pub id: String,
     pub profile: Profile,
     pub scope: Scope,
@@ -523,6 +537,8 @@ impl Target {
         let scope = profile.scope()?;
         Ok(Self {
             id: random_hex(16)?,
+            sharing: Sharing::Files,
+            free_space: false,
             profile,
             scope,
             enabled: true,
@@ -534,7 +550,39 @@ impl Target {
         })
     }
 
+    pub fn clipboard(platform: &Platform, clip: Clipboard) -> Result<Self> {
+        clip.validate()?;
+        let mut profile = Profile::new(platform);
+        profile.root.clear();
+        Ok(Self {
+            id: random_hex(16)?,
+            profile,
+            sharing: Sharing::Clipboard(clip),
+            free_space: false,
+            scope: Scope {
+                directory: true,
+                resolved: PathBuf::new(),
+            },
+            enabled: true,
+            gitignore: false,
+            exclude_git: false,
+            policy_version: None,
+            devices: vec![],
+            blocked_peers: vec![],
+        })
+    }
+
     pub fn validate(&self, platform: &Platform) -> Result<()> {
+        self.sharing.validate()?;
+        if self.sharing.is_clipboard() {
+            ensure!(
+                self.profile.root.as_os_str().is_empty()
+                    && self.profile.tree_uri.is_none()
+                    && self.profile.selected.is_none(),
+                "クリップボードにはパスを指定できない"
+            );
+            return Ok(());
+        }
         self.profile.validate_path(platform)?;
         ensure!(
             self.profile.scope()? == self.scope,
@@ -544,6 +592,9 @@ impl Target {
     }
 
     pub fn label(&self) -> String {
+        if self.sharing.is_clipboard() {
+            return "クリップボード".into();
+        }
         self.profile.label()
     }
     pub fn directory(&self) -> bool {
@@ -552,6 +603,16 @@ impl Target {
 
     pub fn features(&self, instant: bool) -> Features {
         Features {
+            extensions: true,
+            sharing: match self.sharing {
+                // Privacy filters are local. Only exchange transfer preferences.
+                Sharing::Clipboard(c) => Sharing::Clipboard(Clipboard {
+                    exclude_private: false,
+                    filters: 0,
+                    ..c
+                }),
+                other => other,
+            },
             one_way: Some(SendRules::default()),
             shared_range: None,
             delta: true,
@@ -559,14 +620,18 @@ impl Target {
             window_delta: true,
             fast_sync: 1,
             gitignore: self.gitignore,
-            instant,
+            instant: instant || self.sharing.is_clipboard(),
             policy: Some(self.policy()),
         }
     }
 
     pub fn resume_features(&self, instant: bool, binding: &Binding) -> Features {
         let mut features = self.features(instant);
-        if self.directory() && binding.direction != Direction::Both && binding.via.is_none() {
+        if self.sharing.normal()
+            && self.directory()
+            && binding.direction != Direction::Both
+            && binding.via.is_none()
+        {
             features.one_way = Some(binding.rules);
             features.shared_range = Some(SharedRange {
                 revision: binding.range_revision,
@@ -705,6 +770,10 @@ impl Target {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Totals {
     #[serde(default)]
+    pub released: u64,
+    #[serde(default)]
+    pub protected_reason: Option<String>,
+    #[serde(default)]
     pub deleted: u64,
     #[serde(default)]
     pub protected: u64,
@@ -724,6 +793,8 @@ pub struct Totals {
 impl From<n2k_sync::Summary> for Totals {
     fn from(value: n2k_sync::Summary) -> Self {
         Self {
+            released: 0,
+            protected_reason: None,
             deleted: 0,
             protected: 0,
             excluded: value.excluded,
@@ -748,6 +819,14 @@ impl Totals {
     pub fn caption(&self) -> String {
         if self.excluded {
             "対象全体を除外".into()
+        } else if self.released > 0 || self.protected_reason.is_some() {
+            format!(
+                "送信 {}件　解放 {}件（{}）　保護 {}件",
+                self.sent,
+                self.deleted,
+                bytes(self.released),
+                self.protected
+            )
         } else if self.deleted + self.protected > 0 {
             format!(
                 "受信 {} 件　削除 {} 件　保護 {} 件",
@@ -763,6 +842,10 @@ impl Totals {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub backup: bool,
     pub at: String,
     pub profile: Profile,
     pub peer: String,
@@ -790,6 +873,10 @@ impl Entry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub default_route: RoutePolicy,
+    #[serde(default)]
+    pub routes: std::collections::BTreeMap<String, RoutePolicy>,
     pub name: String,
     pub wifi_only: bool,
     #[serde(default)]
@@ -823,9 +910,12 @@ impl Settings {
     /// Overlapping roots can feed a received copy back into a second target
     /// at a different depth and create ever deeper copies on the next pass.
     pub fn check_destination(&self, candidate: &Target, replacing: Option<&str>) -> Result<()> {
+        if candidate.sharing.is_clipboard() {
+            return Ok(());
+        }
         let path = candidate.selected_path()?;
         for other in &self.targets {
-            if replacing == Some(other.id.as_str()) {
+            if other.sharing.is_clipboard() || replacing == Some(other.id.as_str()) {
                 continue;
             }
             let other_path = other.selected_path()?;
@@ -857,6 +947,8 @@ impl Settings {
             Some(file) => file,
             None => {
                 return Ok(Self {
+                    default_route: RoutePolicy::Auto,
+                    routes: Default::default(),
                     name: platform.device.chars().take(32).collect(),
                     wifi_only: false,
                     theme: Theme::Auto,
@@ -970,6 +1062,12 @@ impl Settings {
                 && s.bytes()
                     .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         };
+        self.default_route.validate()?;
+        for (id, policy) in &self.routes {
+            ensure!(valid_id(id, 64), "経路設定の端末 ID が無効");
+            policy.validate()?;
+        }
+        let mut clips = std::collections::HashSet::new();
         let mut targets = std::collections::HashSet::new();
         let mut links = std::collections::HashSet::new();
         for t in &self.targets {
@@ -985,9 +1083,42 @@ impl Settings {
                 ensure!(t.scope.directory, "ファイル専用の保存先が無効");
                 n2k_sync::validate_file_name(file)?;
             }
+            t.sharing.validate()?;
+            ensure!(
+                !t.free_space || (t.sharing.is_backup() && t.devices.iter().all(Binding::sends)),
+                "送信側のみ容量を解放できる"
+            );
+            if t.sharing.is_clipboard() {
+                ensure!(
+                    t.profile.root.as_os_str().is_empty()
+                        && t.profile.tree_uri.is_none()
+                        && t.profile.selected.is_none()
+                        && t.devices.len() <= 1,
+                    "クリップボードの登録内容が無効"
+                );
+            }
             let mut devices = std::collections::HashSet::new();
             for b in &t.devices {
                 b.rules.validate()?;
+                if !t.sharing.normal() {
+                    ensure!(
+                        b.via.is_none() && !b.rules.active(),
+                        "追加機能には通常同期の削除や中継を適用できない"
+                    );
+                    if t.sharing.is_backup() {
+                        ensure!(
+                            b.direction != Direction::Both
+                                && b.source == Some(b.sends())
+                                && (b.sends() || t.devices.len() == 1),
+                            "バックアップは一方向のみ"
+                        );
+                    } else {
+                        ensure!(
+                            clips.insert(&b.peer) && b.direction == Direction::Both,
+                            "クリップボードは同じ機器に複数登録できない"
+                        );
+                    }
+                }
                 ensure!(
                     !b.rules.active()
                         || (t.directory() && b.direction != Direction::Both && b.via.is_none()),

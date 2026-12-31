@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::data::RoutePolicy;
 use anyhow::{Context, Result, ensure};
 use if_addrs::{IfAddr, Ifv4Addr};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -364,10 +365,16 @@ impl Listener {
             let Ok((n, SocketAddr::V4(from))) = self.udp.recv_from(&mut buf) else {
                 break;
             };
-            if !bindings.on_link(*from.ip()) {
+            if !bindings.on_link(*from.ip()) || !subscriptions.allowed(*from.ip()) {
                 continue;
             }
-            if let Some(response) = answer(&buf[..n], host_id, code_ticket, wanted) {
+            let ticket = code_ticket.filter(|_| {
+                subscriptions
+                    .invite
+                    .as_ref()
+                    .is_none_or(|p| p.permits(*from.ip()))
+            });
+            if let Some(response) = answer(&buf[..n], host_id, ticket, wanted) {
                 let _ = self.udp.send_to(&response, from);
             } else {
                 subscriptions.accept(&self.udp, from, &buf[..n], grants);
@@ -376,7 +383,9 @@ impl Listener {
         subscriptions.dispatch(&self.udp, grants);
         for (_, tcp) in bindings.tcp.values() {
             match tcp.accept() {
-                Ok((stream, SocketAddr::V4(peer))) if local(*peer.ip()) => {
+                Ok((stream, SocketAddr::V4(peer)))
+                    if local(*peer.ip()) && subscriptions.allowed(*peer.ip()) =>
+                {
                     stream.set_nonblocking(false)?;
                     return Ok(Some((stream, peer)));
                 }
@@ -427,6 +436,25 @@ fn search(
     unicast: Option<Ipv4Addr>,
     timeout: Duration,
 ) -> Result<Vec<Found>> {
+    search_allowed(
+        port,
+        wifi_only,
+        host_id,
+        unicast,
+        timeout,
+        &RoutePolicy::Lan,
+    )
+}
+
+fn search_allowed(
+    port: u16,
+    wifi_only: bool,
+    host_id: Option<&str>,
+    unicast: Option<Ipv4Addr>,
+    timeout: Duration,
+    policy: &RoutePolicy,
+) -> Result<Vec<Found>> {
+    ensure!(policy.lan(), "LAN 通信が無効");
     ensure!(
         port >= 1024 && unicast.is_none_or(reachable),
         "検索先が無効"
@@ -437,7 +465,19 @@ fn search(
     socket.bind(&SocketAddrV4::new(udp_bind_addr(), 0).into())?;
     let socket = UdpSocket::from(socket);
     socket.set_read_timeout(Some(Duration::from_millis(50)))?;
-    let destinations = unicast.map_or_else(targets, |ip| BTreeSet::from([ip]));
+    let mut destinations = unicast.map_or_else(targets, |ip| BTreeSet::from([ip]));
+    if let RoutePolicy::Listed(entries) = policy {
+        destinations.retain(|ip| policy.permits(*ip));
+        destinations.extend(
+            entries
+                .iter()
+                .filter_map(|n| n.single())
+                .filter(|ip| reachable(*ip)),
+        );
+        if !isolated() {
+            destinations.extend(entries.iter().filter_map(|n| n.broadcast()));
+        }
+    }
     let mut result = BTreeMap::new();
     let start = Instant::now();
     let mut next_send = start;
@@ -453,7 +493,9 @@ fn search(
         }
         match socket.recv_from(&mut buf) {
             Ok((n, SocketAddr::V4(sender)))
-                if sender.port() == port && unicast.is_none_or(|ip| *sender.ip() == ip) =>
+                if sender.port() == port
+                    && policy.permits(*sender.ip())
+                    && unicast.is_none_or(|ip| *sender.ip() == ip) =>
             {
                 if let Some(found) = parse_reply(sender, &buf[..n], &query, host_id) {
                     result.insert(sender, found);
@@ -480,8 +522,20 @@ fn search(
 
 /// None finds hosts currently displaying a PC invitation code. With an ID,
 /// only the named host answers and no pairing ticket is sent.
-pub fn discover(port: u16, wifi_only: bool, host_id: Option<&str>) -> Result<Vec<Found>> {
-    search(port, wifi_only, host_id, None, Duration::from_secs(1))
+pub fn discover(
+    port: u16,
+    wifi_only: bool,
+    host_id: Option<&str>,
+    policy: &RoutePolicy,
+) -> Result<Vec<Found>> {
+    search_allowed(
+        port,
+        wifi_only,
+        host_id,
+        None,
+        Duration::from_secs(1),
+        policy,
+    )
 }
 
 /// A negative reply differs from an unreachable or moved host.
@@ -504,10 +558,7 @@ mod tests {
     use super::*;
     use std::{
         io::{Read, Write},
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::mpsc::sync_channel,
         thread,
     };
 
@@ -609,15 +660,19 @@ mod tests {
         let listener = Listener::bind(test_port()).unwrap();
         let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.port);
         assert!(listener.poll(ID, None, false).unwrap().is_none());
-        let wanted = Arc::new(AtomicBool::new(false));
+        // A poll can drain several datagrams using one wanted snapshot.
+        // Change that snapshot between polls before sending the next probe.
+        let (change, changed) = sync_channel(0);
         let worker = {
-            let wanted = wanted.clone();
             thread::spawn(move || {
+                let mut wanted = false;
                 let started = Instant::now();
                 while started.elapsed() < Duration::from_secs(5) {
-                    if let Some((mut stream, peer)) = listener
-                        .poll(ID, Some(TICKET), wanted.load(Ordering::Relaxed))
-                        .unwrap()
+                    if changed.try_recv().is_ok() {
+                        wanted = true;
+                    }
+                    if let Some((mut stream, peer)) =
+                        listener.poll(ID, Some(TICKET), wanted).unwrap()
                     {
                         assert!(peer.ip().is_loopback());
                         stream.write_all(b"ok").unwrap();
@@ -640,7 +695,7 @@ mod tests {
         assert_eq!(found[0].addr, addr);
         assert_eq!(found[0].ticket, TICKET);
         assert!(!probe(addr, false, ID).unwrap());
-        wanted.store(true, Ordering::Relaxed);
+        change.send(()).unwrap();
         assert!(probe(addr, false, ID).unwrap());
         assert!(probe(addr, false, OTHER).is_err());
         let mut client = connect(addr, false).unwrap();

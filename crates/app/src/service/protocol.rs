@@ -13,6 +13,10 @@ const CONTROL_MAX: usize = 8192;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Hello {
+    Add {
+        grant: String,
+        source: bool,
+    },
     Lane {
         ticket: String,
     },
@@ -208,11 +212,13 @@ pub(super) fn usb_route(data: &mut Inner, expected: &Key, peer: &str, now: Insta
         for b in t
             .devices
             .iter()
-            .filter(|b| b.enabled && !b.host && b.link == Link::Usb)
+            .filter(|b| b.enabled && !b.host && data.prefs.usb(b))
         {
             let key = (t.id.clone(), b.peer.clone());
             if b.peer != peer {
-                data.schedule.next.insert(key, retry);
+                if !data.prefs.route(b).lan() {
+                    data.schedule.next.insert(key, retry);
+                }
                 continue;
             }
             let requested = data.schedule.requested.contains_key(&key);
@@ -238,6 +244,20 @@ impl Engine {
     ) -> Result<()> {
         let name = self.inner().prefs.name.clone();
         let transport = link(addr);
+        let allowed = |id: &str| {
+            let data = self.inner();
+            data.awaiting(id, true, transport)
+                .is_some_and(|b| data.prefs.permits(b, addr.map(|a| *a.ip())))
+                || data
+                    .prefs
+                    .targets
+                    .iter()
+                    .filter(|t| t.enabled)
+                    .filter_map(|t| t.binding(id))
+                    .any(|b| {
+                        b.host && b.available() && data.prefs.permits(b, addr.map(|a| *a.ip()))
+                    })
+        };
         let pending = n2k_secure::establish_with(
             stream,
             true,
@@ -245,8 +265,7 @@ impl Engine {
             &name,
             |id| {
                 control.routing()?;
-                Ok(selected_usb.is_none_or(|key| key.1 == id)
-                    && self.registered_peer(id, true, transport).is_some())
+                Ok(selected_usb.is_none_or(|key| key.1 == id) && allowed(id))
             },
             |p| {
                 if p.id == self.id || control.check().is_err() {
@@ -257,17 +276,27 @@ impl Engine {
                         && p.id == key.1
                         && self.authorized(key, true, transport).is_some();
                 }
-                let offer = self.inner().pair.as_ref().is_some_and(|p| {
-                    !p.busy
-                        && p.expires > Instant::now()
-                        && p.offer.as_ref().is_some_and(|t| t.link == transport)
-                });
-                offer || self.registered_peer(&p.id, true, transport).is_some()
+                let state = self.inner();
+                let offer = state
+                    .prefs
+                    .permits_registration(&p.id, addr.map(|a| *a.ip()))
+                    && state.pair.as_ref().is_some_and(|p| {
+                        !p.busy
+                            && p.expires > Instant::now()
+                            && p.offer.as_ref().is_some_and(|t| {
+                                (t.link == transport || t.both)
+                                    && addr
+                                        .is_none_or(|a| state.prefs.default_route.permits(*a.ip()))
+                            })
+                    });
+                drop(state);
+                offer || allowed(&p.id)
             },
         )?;
         control.check()?;
-        let pin = self.registered_peer(&pending.peer().id, true, transport);
-        let (mut session, mut hello) = match pending.receive(pin.as_deref())? {
+        let peer_id = pending.peer().id.clone();
+        let pin = allowed(&peer_id).then_some(peer_id.as_str());
+        let (mut session, mut hello) = match pending.receive(pin)? {
             Incoming::LegacyPair { handle } => {
                 let mut data = self.inner();
                 if data.pair.as_ref().is_some_and(|p| {
@@ -275,7 +304,7 @@ impl Engine {
                         && p.expires > Instant::now()
                         && p.offer
                             .as_ref()
-                            .is_some_and(|o| o.link == transport && o.handle == handle)
+                            .is_some_and(|o| (o.link == transport || o.both) && o.handle == handle)
                 }) && let PairView::Show { legacy, .. } = &mut data.status.pair
                     && !*legacy
                 {
@@ -290,6 +319,12 @@ impl Engine {
                 can_offer,
             } => {
                 ensure!(selected_usb.is_none(), "登録済みの USB 端末を選択する");
+                ensure!(
+                    self.inner()
+                        .prefs
+                        .permits_registration(&peer_id, addr.map(|a| *a.ip())),
+                    "この経路での登録は許可されていない"
+                );
                 return self.host_pair(enrollment, &handle, can_offer, addr, control);
             }
             Incoming::Registered(session, bytes) => {
@@ -314,6 +349,10 @@ impl Engine {
             hello = resume;
         }
         let (id, remote, grant, direction, remote_features) = match hello {
+            Hello::Add { grant, source } => {
+                ensure!(selected_usb.is_none(), "現在は USB 同期を実行中");
+                return self.host_known(&mut session, addr, control, &grant, source);
+            }
             Hello::Lane { ticket } => {
                 return self.accept_lane(
                     session,
@@ -335,6 +374,7 @@ impl Engine {
         let Some((target, device)) = self
             .authorized(&key, true, transport)
             .filter(|_| selected_usb.is_none_or(|selected| selected == &key))
+            .filter(|(_, b)| self.inner().prefs.permits(b, addr.map(|a| *a.ip())))
             .filter(|(_, b)| b.via.is_none() || addr.is_some_and(|a| lan::on_link(*a.ip())))
             .filter(|(_, b)| b.remote == remote && b.grant == grant && b.direction == direction)
         else {
@@ -378,20 +418,46 @@ impl Engine {
         if !data.prefs.resident && !data.schedule.requested.contains_key(key) {
             return None;
         }
+        #[cfg(not(target_os = "android"))]
+        if link == Link::Lan
+            && data
+                .usb_host
+                .selected
+                .as_ref()
+                .is_some_and(|(selected, _)| selected == key)
+        {
+            return None;
+        }
         let t = data.prefs.target(&key.0).ok()?;
         let b = t.binding(&key.1)?;
-        (t.enabled && b.available() && b.host == host && b.link == link)
-            .then(|| (t.clone(), b.clone()))
+        (t.enabled
+            && b.available()
+            && b.host == host
+            && match link {
+                Link::Usb => data.prefs.usb(b),
+                Link::Lan => data.prefs.route(b).lan(),
+            })
+        .then(|| (t.clone(), b.clone()))
     }
 
     fn registered_peer(&self, id: &str, host: bool, transport: Link) -> Option<String> {
-        self.inner()
-            .prefs
+        let data = self.inner();
+        if data.awaiting(id, host, transport).is_some() {
+            return Some(id.to_owned());
+        }
+        data.prefs
             .targets
             .iter()
             .filter(|t| t.enabled)
             .filter_map(|t| t.binding(id))
-            .find(|b| b.available() && b.host == host && b.link == transport)
+            .find(|b| {
+                b.available()
+                    && b.host == host
+                    && match transport {
+                        Link::Usb => data.prefs.usb(b),
+                        Link::Lan => data.prefs.route(b).lan(),
+                    }
+            })
             .map(|b| b.peer.clone())
     }
 
@@ -431,8 +497,12 @@ impl Engine {
         stream: S,
         expected: &Key,
         control: &Control,
+        can_fallback: bool,
     ) -> Result<()> {
         let session = self.connect_peer(stream, Link::Usb, &expected.1, control)?;
+        if can_fallback && session.peer().id != expected.1 {
+            bail!("USB の接続先が異なる");
+        }
         self.note_usb_peer(&session.peer().id);
         let Some(key) = usb_route(
             &mut self.inner(),
@@ -507,12 +577,12 @@ impl Engine {
         let key = (target.id.clone(), device.peer.clone());
         let mut profile = target.profile.clone();
         profile.direction = device.direction;
-        profile.link = device.link;
+        profile.link = link(addr);
         profile.port = device.port;
         profile.address = addr.map(|a| a.ip().to_string()).unwrap_or_default();
         control.check()?;
         control.timeout(1800)?;
-        if device.link == Link::Usb {
+        if profile.link == Link::Usb {
             session.enable_usb_batching();
         }
         let started = Instant::now();
@@ -521,7 +591,7 @@ impl Engine {
             let mut data = self.inner();
             control.check()?;
             #[cfg(not(target_os = "android"))]
-            if device.link == Link::Usb {
+            if profile.link == Link::Usb {
                 data.usb_host.deadline = None;
             }
             let current = data.prefs.target(&key.0)?;
@@ -532,6 +602,8 @@ impl Engine {
                         .as_ref()
                         .is_none_or(|p| p.staging.as_deref() != Some(key.0.as_str()))
                     && current.enabled
+                    && data.prefs.permits(&device, addr.map(|a| *a.ip()))
+                    && current.sharing == target.sharing
                     && current.scope == target.scope
                     && current.profile.selected == target.profile.selected
                     && current.gitignore == target.gitignore
@@ -539,11 +611,27 @@ impl Engine {
                     && current.binding(&key.1) == Some(&device),
                 "同期設定が変わった"
             );
+            ensure!(
+                target
+                    .sharing
+                    .compatible(remote_features.map(|f| f.sharing).unwrap_or_default())
+                    && (target.sharing.normal() || remote_features.is_some_and(|f| f.extensions)),
+                "相手の共有設定が異なる。両端の N2K を更新する"
+            );
             // Any change detected after this point must survive completion.
+            data.schedule.backup_proofs.remove(&key);
             data.schedule.dirty.remove(&key);
             request = data.schedule.take_manual(&key);
             data.task = Some((key.clone(), control.clone()));
-            data.status.active = Some(Active::new(key.0.clone(), &session.peer().name));
+            let mut active = Active::new(key.0.clone(), &session.peer().name);
+            active.initiated = request != ScanRequest::Auto;
+            active.peer = key.1.clone();
+            active.link = link(addr);
+            data.seen(&key, active.link);
+            if target.sharing.is_clipboard() {
+                data.clips.connected(key.clone());
+            }
+            data.status.active = Some(active);
             self.publish();
             data.schedule.priority.recent(&target, &device, started)
         };
@@ -552,7 +640,19 @@ impl Engine {
         let mut cleanup = (0, 0);
         let mut effective = device.clone();
         let result = (|| -> Result<Totals> {
+            if target.sharing.is_backup() {
+                let (totals, root) =
+                    self.backup(&mut session, &target, &device, control, request)?;
+                exchange.peer_root = Some(root);
+                return Ok(totals);
+            }
             target.validate(&self.live_platform()?)?;
+            if let Sharing::Clipboard(local) = target.sharing {
+                let Some(Sharing::Clipboard(remote)) = remote_features.map(|f| f.sharing) else {
+                    bail!("相手の設定を確認する")
+                };
+                return self.clipboard(&mut session, &key, device.host, control, local, remote);
+            }
             let peer_rules = remote_features.and_then(|f| f.one_way);
             let shared = remote_features.is_some_and(|f| f.shared_range.is_some());
             if shared || device.rules.active() || peer_rules.is_some_and(|r| r.active()) {
@@ -636,7 +736,7 @@ impl Engine {
                 let tree = index::tree(&profile)?;
                 let (summary, detail) = if features.fast_sync == 1 || windowed {
                     #[cfg(target_os = "android")]
-                    if features.fast_sync == 1 && device.link == Link::Usb {
+                    if features.fast_sync == 1 && profile.link == Link::Usb {
                         control.usb_read_ahead.store(true, Ordering::Release);
                     }
                     let mut setup = lanes::Setup {
@@ -749,13 +849,20 @@ impl Engine {
         })();
         let error = if control.check().is_err() {
             Some("同期を中止した".to_owned())
+        } else if target.sharing.is_clipboard() {
+            result
+                .as_ref()
+                .err()
+                .map(|_| "クリップボード転送を完了できなかった".into())
         } else {
             result.as_ref().err().map(|e| format!("{e:#}"))
         };
         let mut totals = result.as_ref().ok().cloned().unwrap_or_default();
-        totals.deleted = cleanup.0;
-        totals.protected = cleanup.1;
+        totals.deleted += cleanup.0;
+        totals.protected += cleanup.1;
         let entry = Entry {
+            target_id: Some(key.0.clone()),
+            backup: target.sharing.is_backup(),
             at: Entry::time(),
             profile,
             peer: session.peer().name.clone(),
@@ -771,6 +878,9 @@ impl Engine {
             refresh_rules,
             exchange,
         );
+        if target.sharing.is_clipboard() {
+            return Ok(());
+        }
         result.map(|_| ())
     }
 
@@ -786,9 +896,26 @@ impl Engine {
         let now = Instant::now();
         let mut data = self.inner();
         data.status.active = None;
+        data.status.approval = None;
         data.status.waiting.remove(&key);
-        data.task = None;
+        // Each control belongs to one attempt. A late completion must not
+        // consume requests queued after an explicit pause/resume.
+        let cancelled = data
+            .task
+            .take()
+            .is_some_and(|(_, ctl)| ctl.check().is_err());
         self.publish();
+        if cancelled {
+            if entry.totals.deleted > 0 {
+                let mut prefs = data.prefs.clone();
+                prefs.record(entry);
+                match prefs.save(&self.platform.state) {
+                    Ok(()) => data.prefs = prefs,
+                    Err(e) => data.status.issue = format!("削除結果を保存できない。{e:#}"),
+                }
+            }
+            return;
+        }
         let manual = data.schedule.finish_manual(&key);
         let interval = Duration::from_secs(data.prefs.interval);
         data.schedule
@@ -821,6 +948,9 @@ impl Engine {
             .is_some_and(|e| data.status.errors.get(&key) == Some(e));
         if let Some(error) = &entry.error {
             data.status.errors.insert(key.clone(), error.clone());
+            if t.sharing.is_clipboard() {
+                data.clips.discard(&key.0, Some(&key.1));
+            }
         } else {
             data.status.errors.remove(&key);
             data.schedule.failures.remove(&key);
@@ -831,7 +961,13 @@ impl Engine {
             }
             b.excluded = entry.totals.excluded;
             b.name = entry.peer.clone();
-            b.address = entry.profile.address.clone();
+            if entry.profile.link == Link::Lan {
+                b.address = entry.profile.address.clone();
+            }
+            data.seen(&key, entry.profile.link);
+            if t.sharing.is_clipboard() {
+                data.clips.connected(key.clone());
+            }
             if b.remote_features != remote_features || b.address != device.address {
                 self.invalidate_watches();
             }
@@ -852,7 +988,8 @@ impl Engine {
             // Before v0.4 a phone could have more than one manual upstream.
             // Use the first one as its displayed/forwarded policy. Each other
             // legacy link still uses its own sender's rules on the wire.
-            if local_source == Some(false)
+            if t.sharing.normal()
+                && local_source == Some(false)
                 && !exchange.check_policy
                 && (device.via.is_some() || t.upstream().is_none_or(|b| b.peer == device.peer))
                 && let Some(peer) = remote_features
@@ -873,7 +1010,7 @@ impl Engine {
             // existing PCs even if the very first sync transferred no files.
             let introduce = exchange.introducing
                 && (previous.is_none() || device.remote_features.and_then(|f| f.policy).is_none());
-            if resident {
+            if resident && t.sharing.normal() {
                 data.schedule.wake_others(
                     t,
                     device,

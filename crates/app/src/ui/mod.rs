@@ -7,6 +7,7 @@ mod library;
 mod limits;
 #[cfg(target_os = "android")]
 mod picker;
+mod sharing;
 
 use anyhow::Result;
 use dioxus::{core::spawn_forever, prelude::*};
@@ -17,7 +18,10 @@ use std::{
 };
 
 use crate::{
-    data::{Entry, Link, Profile, Settings, Target, Theme, bytes, speed},
+    data::{
+        Clipboard, Entry, Link, Profile, RoutePolicy, Settings, Sharing, Target, Theme, bytes,
+        speed,
+    },
     platform::{self, MOBILE, Platform},
     service::{self, Engine, Kind, Method, PairView, Status},
 };
@@ -37,6 +41,13 @@ enum Modal {
     #[default]
     None,
     Add,
+    Pick(bool),
+    Inbox,
+    Register(Box<service::PairTarget>),
+    Clip(Box<Target>),
+    Backup(Box<Target>),
+    Route(Option<String>),
+    Forget(String),
     #[cfg(not(target_os = "android"))]
     Receive(Method),
     Connect(Box<service::PairTarget>),
@@ -49,13 +60,13 @@ enum Modal {
     Entry(Box<Entry>),
     Pair,
     #[cfg(target_os = "android")]
-    Browse,
+    Browse(bool),
     Relocate(Arc<Destination>),
     Error(String),
 }
 
 enum FolderAction {
-    Sync(Kind),
+    Sync(Kind, bool),
     Receive(Instant, bool),
     #[cfg(target_os = "android")]
     Authorize(Instant, bool),
@@ -110,8 +121,22 @@ impl Ui {
         });
     }
 
+    fn close_dialog(mut self) {
+        if *self.busy.peek() {
+            return;
+        }
+        if *self.modal.peek() == Modal::Pair {
+            self.engine.cancel_pair();
+        }
+        self.modal.set(Modal::None);
+    }
+
     fn back(mut self) {
         if *self.busy.peek() {
+            return;
+        }
+        if let Some(a) = &self.status.peek().approval {
+            self.engine.decide(&a.token, false);
             return;
         }
         let modal = self.modal.peek().clone();
@@ -119,7 +144,13 @@ impl Ui {
             if modal == Modal::Pair {
                 self.engine.cancel_pair();
             }
-            self.modal.set(Modal::None);
+            self.modal.set(match modal {
+                Modal::Register(t) => Modal::Connect(t),
+                Modal::Pick(_) | Modal::Inbox if !self.prefs.peek().targets.is_empty() => {
+                    Modal::Add
+                }
+                _ => Modal::None,
+            });
         } else if !self.detail.peek().is_empty() {
             self.detail.set(String::new());
         } else if !self.machine.peek().is_empty() {
@@ -187,7 +218,11 @@ impl Ui {
             Kind::File
         };
         profile.root = path;
-        self.process_selection(profile, FolderAction::Sync(kind));
+        #[cfg(target_os = "android")]
+        let backup = matches!(*self.modal.peek(), Modal::Browse(true));
+        #[cfg(not(target_os = "android"))]
+        let backup = false;
+        self.process_selection(profile, FolderAction::Sync(kind, backup));
     }
 
     fn process_selection(mut self, mut profile: Profile, action: FolderAction) {
@@ -224,9 +259,21 @@ impl Ui {
                     profile.root = platform::tree_label(uri)?.into();
                 }
                 Ok(match action {
-                    FolderAction::Sync(kind) => {
+                    FolderAction::Sync(kind, backup) => {
                         #[allow(unused_mut)]
                         let mut draft = self.engine.prepare(profile, kind, true)?;
+                        if draft.is_new() && backup {
+                            draft.item.sharing = Sharing::Backup(30);
+                            draft.send_only = true;
+                        }
+                        anyhow::ensure!(
+                            draft.item.sharing.is_backup() == backup,
+                            "この場所は別の種類の同期に登録済み"
+                        );
+                        anyhow::ensure!(
+                            !backup || draft.item.devices.iter().all(crate::data::Binding::sends),
+                            "バックアップ先を同期元として使えない"
+                        );
                         #[cfg(target_os = "android")]
                         {
                             draft.hold = hold;
@@ -310,10 +357,10 @@ impl Ui {
             spawn_forever(async move {
                 let dialog = rfd::AsyncFileDialog::new();
                 let path = match &action {
-                    FolderAction::Sync(Kind::File) => {
+                    FolderAction::Sync(Kind::File, _) => {
                         dialog.set_title("同期するファイルを選択").pick_file().await
                     }
-                    FolderAction::Sync(Kind::Folder) => {
+                    FolderAction::Sync(Kind::Folder, _) => {
                         dialog
                             .set_title("同期するフォルダーを選択")
                             .pick_folder()
@@ -343,8 +390,8 @@ impl Ui {
         }
         #[cfg(target_os = "android")]
         {
-            if matches!(action, FolderAction::Sync(Kind::File)) {
-                self.modal.set(Modal::Browse);
+            if let FolderAction::Sync(Kind::File, backup) = action {
+                self.modal.set(Modal::Browse(backup));
                 return;
             }
             let current = match &action {
@@ -561,7 +608,23 @@ fn Shell() -> Element {
     });
     let prefs = ui.prefs.read();
     #[cfg(windows)]
-    crate::tray::use_tray(prefs.resident);
+    {
+        let status = ui.status.read();
+        let counts = status.counts(&prefs);
+        let mut tip = format!("N2K · {counts}");
+        if let Some(job) = &status.active
+            && let Some(t) = job.transfer()
+        {
+            tip.push_str(&format!(
+                "\n{}% · {}\n{} · {}",
+                t.percent,
+                t.amount,
+                t.estimate,
+                job.elapsed()
+            ));
+        }
+        crate::tray::use_tray(prefs.resident, &tip);
+    }
     let theme = if MOBILE && prefs.theme == Theme::Auto {
         if ui.platform.read().dark {
             "dark"
@@ -573,7 +636,7 @@ fn Shell() -> Element {
     };
     let current = *ui.page.read();
     let _machine = ui.machine.read();
-    let modal = *ui.modal.read() != Modal::None;
+    let modal = *ui.modal.read() != Modal::None || ui.status.read().approval.is_some();
     let status = ui.status.read();
     let (tone, state) = if status.active.is_some() {
         ("on", "同期中")
@@ -631,7 +694,12 @@ fn Shell() -> Element {
                         if !status.issue.is_empty() { p { class: "notice warn", role: "alert", "{status.issue}" } }
                         if !status.watch_issue.is_empty() { p { class: "notice warn", role: "alert", "{status.watch_issue}" } }
                         if *ui.busy.read() { p { class: "notice", "保存場所を確認中…" } }
-                        if let Some(target) = target { home::Detail { target } }
+                        if let Some(target) = target {
+                            div { class:"split",
+                                if !MOBILE && current==Page::Home { sharing::Outline { chosen:target.id.clone() } }
+                                div { class:"detail-body", home::Detail { target } }
+                            }
+                        }
                         else {
                             match current {
                                 Page::Home => rsx!{ home::Home {} },
@@ -657,8 +725,13 @@ fn Shell() -> Element {
                     }
                 }
             }
-            if modal { dialogs::Overlay {} }
-            if !ui.toast.read().is_empty() { div { class:"toast", role:"status", {icon("check")} "{ui.toast}" } }
+            if let Some(approval)=&status.approval {
+                sharing::Approval { key:"{approval.token}", token:approval.token.clone(), sending:approval.sending, count:approval.count, size:approval.bytes, expires:approval.expires }
+            } else if modal { dialogs::Overlay {} }
+            if let Some(note)=&status.clip_notice && !modal {
+                div { class:"toast",role:"status", {icon("shield")} "{note.message}" }
+            }
+            if !modal && status.clip_notice.is_none() && !ui.toast.read().is_empty() { div { class:"toast", role:"status", {icon("check")} "{ui.toast}" } }
         }
     }
 }

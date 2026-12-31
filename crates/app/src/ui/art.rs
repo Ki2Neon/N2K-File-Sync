@@ -6,6 +6,15 @@ pub fn logo() -> Element {
 }
 pub fn icon(name: &str) -> Element {
     let path = match name {
+        "clipboard" => {
+            "M9 5H6q-2 0-2 2v13q0 2 2 2h12q2 0 2-2V7q0-2-2-2h-3M10 2h4q1 0 1 1v3H9V3q0-1 1-1Zm-2 9h8m-8 5h6"
+        }
+        "backup" => "M4 8v11q0 2 2 2h12q2 0 2-2V8M3 3h18v5H3ZM12 11v7m-3-3 3 3 3-3",
+        "media" => {
+            "M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2Zm-2 14 5-5 4 4 3-3 6 5M16 7a1.5 1.5 0 1 1 0 3 1.5 1.5 0 1 1 0-3Z"
+        }
+        "text" => "M4 8V4h16v4m-8-4v16m-4 0h8",
+        "save" => "M12 3v11m-4-4 4 4 4-4M4 15v5h16v-5",
         "open" => "M13 4h7v7m0-7L10 14m0-9H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5",
         "receive" => "M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
         "filter" => "M3 5h18M6 12h12M10 19h4",

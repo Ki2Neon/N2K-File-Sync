@@ -269,6 +269,18 @@ pub fn open(id: &str, cancel: Arc<AtomicBool>) -> Result<UsbStream> {
     open_selected(id, cancel, |_| true)
 }
 
+/// Return the routing hint from the same enumeration as the device we
+/// actually opened, before its mode switch. A caller may remember it only
+/// after the selected device has authenticated.
+pub fn open_identified(id: &str, cancel: Arc<AtomicBool>) -> Result<(UsbStream, Option<String>)> {
+    let mut key = None;
+    let stream = open_selected(id, cancel, |device| {
+        key = describe(device).key;
+        true
+    })?;
+    Ok((stream, key))
+}
+
 /// Recheck the current attachment before any automatic AOA mode switch.
 /// A missing serial is never a match, even if both values are missing.
 pub fn open_auto(id: &str, saved_key: Option<&str>, cancel: Arc<AtomicBool>) -> Result<UsbStream> {

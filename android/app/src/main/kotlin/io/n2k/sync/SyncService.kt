@@ -55,12 +55,18 @@ class SyncService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == STOP && running) {
+        if (intent?.action == STOP) {
             // Unlike onDestroy(), this is a deliberate user choice. Mirror it
             // in the Rust settings and in the boot receiver's preference.
+            generation++
             remember(this, false)
+            System.loadLibrary("n2k")
             nativeStop()
             transfer = null
+            idle = null
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
         }
         val resident = enabled(this)
         if (!resident && transfer == null) {
@@ -131,7 +137,11 @@ class SyncService : Service() {
         private var temporary = false
         private var notificationHidden = false
         private val main = Handler(Looper.getMainLooper())
-        private data class Progress(val title: String, val text: String, val percent: Int)
+        private const val COUNTS = "転送中(0)・接続中(0)・中断中(0)"
+        private const val CLIP = 3
+        @Volatile private var generation = 0L
+        private data class Progress(val title: String, val text: String, val percent: Int, val live: Boolean, val clipboard: Boolean)
+        private var idle: Progress? = null
         private var transfer: Progress? = null
 
         private fun ensureChannel(manager: NotificationManager) {
@@ -147,10 +157,11 @@ class SyncService : Service() {
                 }, PendingIntent.FLAG_IMMUTABLE
             )
             val current = transfer
+            val state = current ?: idle
             return Notification.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_sync_notification)
-                .setContentTitle(current?.title ?: "自動同期を待機中")
-                .setContentText(current?.text ?: "登録した機器との接続を待ち受けています")
+                .setContentTitle(state?.title ?: COUNTS)
+                .setContentText(state?.text ?: "自動同期を待機中")
                 .setContentIntent(open)
                 .setCategory(if (current == null) Notification.CATEGORY_SERVICE else Notification.CATEGORY_PROGRESS)
                 .setOngoing(true)
@@ -159,6 +170,16 @@ class SyncService : Service() {
                 .apply {
                     if (current != null) {
                         setProgress(100, current.percent.coerceIn(0, 100), current.percent < 0)
+                        if (Build.VERSION.SDK_INT >= 36 && current.live && foreground &&
+                            runCatching { context.getSystemService(NotificationManager::class.java).canPostPromotedNotifications() }.getOrDefault(false)) {
+                            // API 36 supports the extra, while the public constant
+                            // and builder convenience method arrive later.
+                            addExtras(android.os.Bundle().apply { putBoolean("android.requestPromotedOngoing", true) })
+                            setShortCriticalText(current.percent.toString() + "%")
+                        }
+                    }
+                    if (state?.clipboard == true) {
+                        addAction(Notification.Action.Builder(null, "クリップボード", open).build())
                     }
                     if (resident) {
                         val stop = PendingIntent.getService(
@@ -178,10 +199,14 @@ class SyncService : Service() {
 
         // Rust sends one update per second, independently of the WebView.
         // Serialize with foreground-service startup, shutdown and permission changes.
-        fun updateProgress(context: Context, title: String, text: String, percent: Int) {
+        fun updateProgress(context: Context, title: String, text: String, percent: Int, live: Boolean, clipboard: Boolean) {
+            val epoch = generation
             main.post {
-                val previous = transfer
-                transfer = if (title.isEmpty()) null else Progress(title, text, percent)
+                if (epoch != generation) return@post
+                val previous = transfer ?: idle
+                val state = if (title.isEmpty()) null else Progress(title, text, percent, live, clipboard)
+                idle = state?.takeIf { percent == -2 }
+                transfer = state?.takeIf { percent != -2 }
                 val manager = context.getSystemService(NotificationManager::class.java)
                 try {
                     if (!running && transfer == null) {
@@ -193,7 +218,7 @@ class SyncService : Service() {
                         return@post
                     }
                     val foreground = running || temporary
-                    if (!foreground && previous == null) {
+                    if (!foreground && transfer != null && (previous == null || previous.percent == -2)) {
                         // Permission to show notifications is independent from
                         // foreground execution. Try even if the user declined it.
                         val started = runCatching {
@@ -207,7 +232,7 @@ class SyncService : Service() {
                         notificationHidden = true
                         return@post
                     }
-                    if (foreground && previous == transfer && !notificationHidden) return@post
+                    if (foreground && previous == state && !notificationHidden) return@post
                     if (!foreground) ensureChannel(manager)
                     manager.notify(if (foreground) NOTIFICATION else TEMPORARY, notification(context, running, foreground))
                     notificationHidden = !manager.areNotificationsEnabled()
@@ -215,6 +240,26 @@ class SyncService : Service() {
                     // Posting a notification must never interrupt the transfer.
                     notificationHidden = true
                 }
+            }
+        }
+
+        fun clipNotice(context: Context, message: String) {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+            val manager = context.getSystemService(NotificationManager::class.java)
+            runCatching {
+                if (message.isEmpty()) {
+                    manager.cancel(CLIP)
+                    return
+                }
+                manager.createNotificationChannel(NotificationChannel("clipboard", "クリップボード", NotificationManager.IMPORTANCE_DEFAULT))
+                val open = PendingIntent.getActivity(context, 3, Intent(context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
+                manager.notify(CLIP, Notification.Builder(context, "clipboard")
+                    .setSmallIcon(R.drawable.ic_sync_notification)
+                    .setContentTitle("N2K · クリップボード").setContentText(message)
+                    .setOnlyAlertOnce(true).setAutoCancel(true).setTimeoutAfter(90_000)
+                    .setContentIntent(open).build())
             }
         }
 
@@ -235,6 +280,7 @@ class SyncService : Service() {
         }
 
         fun setEnabled(context: Context, enabled: Boolean) {
+            if (!enabled && enabled(context)) generation++
             remember(context, enabled)
             error = ""
             if (enabled) start(context)

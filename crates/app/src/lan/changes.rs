@@ -66,12 +66,24 @@ struct Subscriber {
 
 #[derive(Default)]
 pub struct Subscriptions {
+    pub policies: HashMap<String, RoutePolicy>,
+    pub invite: Option<RoutePolicy>,
+    pub confirmed: Vec<String>,
     challenges: HashMap<String, Challenge>,
     active: HashMap<String, Subscriber>,
 }
 
 impl Subscriptions {
+    pub(super) fn allowed(&self, ip: Ipv4Addr) -> bool {
+        (self.policies.is_empty() && self.invite.is_none())
+            || self.invite.as_ref().is_some_and(|p| p.permits(ip))
+            || self.policies.values().any(|p| p.permits(ip))
+    }
+
     pub(crate) fn suspend(&mut self) {
+        self.policies.clear();
+        self.invite = None;
+        self.confirmed.clear();
         self.challenges.clear();
         let now = Instant::now();
         self.active.retain(|_, sub| now < sub.valid_until);
@@ -97,6 +109,13 @@ impl Subscriptions {
         else {
             return;
         };
+        if self
+            .policies
+            .get(grant)
+            .is_some_and(|p| !p.permits(*from.ip()))
+        {
+            return;
+        }
         let now = Instant::now();
         if query.starts_with(WATCH) {
             if self
@@ -126,6 +145,7 @@ impl Subscriptions {
         }
         self.challenges.remove(grant);
         let _ = socket.send_to(&message(packet, grant, QUEUED, &[]), from);
+        self.confirmed.push(grant.clone());
         self.active.insert(
             grant.clone(),
             Subscriber {
@@ -141,7 +161,12 @@ impl Subscriptions {
         self.challenges
             .retain(|grant, c| now < c.valid_until && grants.contains_key(grant));
         self.active.retain(|grant, sub| {
-            if now >= sub.valid_until {
+            if now >= sub.valid_until
+                || self
+                    .policies
+                    .get(grant)
+                    .is_some_and(|p| !p.permits(*sub.addr.ip()))
+            {
                 return false;
             }
             // Preserve an already confirmed path during a brief pause. A
@@ -167,6 +192,7 @@ struct Pending {
 
 #[derive(Default)]
 pub struct ChangeClient {
+    pub confirmed: Vec<String>,
     socket: Option<UdpSocket>,
     wifi_only: bool,
     pending: HashMap<String, Pending>,
@@ -224,11 +250,13 @@ impl ChangeClient {
                     continue;
                 }
                 if received.starts_with(CHANGED) {
+                    self.confirmed.push(grant.clone());
                     changed.push(grant.clone());
                     // Retire this nonce immediately, including for duplicate packets.
                     self.pending.remove(grant);
                 } else if p.query.starts_with(PROVE) && received.starts_with(QUEUED) {
                     // Only the first ACK may extend the retry deadline.
+                    self.confirmed.push(grant.clone());
                     p.query = *received;
                     p.next = now + KEEPALIVE;
                 }

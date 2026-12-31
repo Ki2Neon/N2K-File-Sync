@@ -50,7 +50,7 @@ fn show(window: &DesktopContext) {
 
 /// Call once in the root component that owns the instance lock. Keep the
 /// window closable if the tray couldn't be created.
-pub fn use_tray(resident: bool) {
+pub fn use_tray(resident: bool, tooltip: &str) {
     let window = use_window();
     let icon = use_hook(|| Rc::new(RefCell::new(None::<TrayIcon>)));
     let requested = use_hook(|| Rc::new(Cell::new(false)));
@@ -77,6 +77,9 @@ pub fn use_tray(resident: bool) {
         icon.replace(tray);
     }
 
+    if let Some(current) = icon.borrow().as_ref() {
+        let _ = current.set_tooltip(Some(tooltip));
+    }
     let menu_window = window.clone();
     let on_menu = move |event: &MenuEvent| match event.id().as_ref() {
         SHOW => show(&menu_window),

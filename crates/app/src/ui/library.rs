@@ -29,11 +29,21 @@ pub(super) fn Devices() -> Element {
     rows.sort_by_cached_key(|(b, _, _)| b.name.to_lowercase());
     let selected = ui.machine.read();
     if let Some((b, count, _)) = rows.iter().find(|(b, _, _)| b.peer == *selected) {
+        let peer = b.peer.clone();
+        let forget = peer.clone();
+        let policy = prefs.route(b).label();
         return rsx! {
             button { class:"plain back", onclick:move |_| ui.back(), {icon("back")} "戻る" }
             div { class:"title-block",
                 span { class:"tile mint big", {icon(if b.mobile {"phone"} else {"computer"})} }
                 div { class:"grow", h1 { "{b.name}" } p { class:"path fingerprint", "{b.peer}" } }
+            }
+            section {
+                div {class:"list",
+                    button {class:"row preference",onclick:move |_|ui.modal.set(Modal::Route(Some(peer.clone()))),
+                        {icon("wifi")} strong {class:"grow","通信経路"} span {class:"sub","{policy}"} {icon("right")}
+                    }
+                }
             }
             section {
                 h2 { "同期対象" small { "{count}" } }
@@ -44,6 +54,9 @@ pub(super) fn Devices() -> Element {
                         }
                     }
                 }
+            }
+            div {class:"remove",
+                button {class:"plain danger",onclick:move |_|ui.modal.set(Modal::Forget(forget.clone())),{icon("bin")} "機器の登録を解除"}
             }
         };
     }
@@ -72,6 +85,8 @@ pub(super) fn Devices() -> Element {
                                     }
                                 }
                                 if !active { span { class:"tag", "一時停止" } }
+                                else if let Some(link)=ui.status.read().online(&b.peer) {span {class:"tag ok","{link.label()} · 接続中"}}
+                                else {span {class:"tag","未接続"}}
                                 {icon("right")}
                             }
                         }
@@ -86,12 +101,16 @@ pub(super) fn Devices() -> Element {
 fn DeviceItem(target: Target, peer: String) -> Element {
     let ui = use_context::<Ui>();
     let device = target.binding(&peer).unwrap();
-    let desc = device.direction.label(device.host);
+    let desc = if let Sharing::Clipboard(c) = target.sharing {
+        sharing::direction(c)
+    } else {
+        device.direction.label(device.host)
+    };
     let origin = registration_origin(&target, device);
     let id = target.id.clone();
     rsx! {
         button { class:"row compact", onclick:move |_| ui.open(id.clone()),
-            {icon(if target.directory() {"folder"} else {"file"})}
+            {icon(sharing::glyph(&target))}
             span { class:"grow", strong { "{target.label()}" }
                 span { class:"meta", span { "{device.link.label()}" } span { "{desc}" } }
                 span { class:"sub cut", title:origin.clone(), "{origin}" }
@@ -110,7 +129,12 @@ pub(super) fn History() -> Element {
     let items: Vec<_> = prefs
         .history
         .iter()
-        .filter(|e| !filter() || e.error.is_some() || e.totals.conflicts > 0)
+        .filter(|e| {
+            !filter()
+                || e.error.is_some()
+                || (!e.backup && e.totals.conflicts > 0)
+                || e.totals.protected_reason.is_some()
+        })
         .collect();
     rsx! {
         div { class:"heading", h1 { "履歴" }
@@ -145,9 +169,17 @@ pub(super) fn History() -> Element {
 #[component]
 pub(super) fn HistoryRow(item: Entry) -> Element {
     let mut ui = use_context::<Ui>();
-    let bad = item.error.is_some() || item.totals.conflicts > 0;
+    let bad = item.error.is_some()
+        || (!item.backup && item.totals.conflicts > 0)
+        || item.totals.protected_reason.is_some();
     let text = if item.error.is_some() {
         "失敗".to_owned()
+    } else if item.backup && item.totals.protected > 0 {
+        format!("保護 {} 件", item.totals.protected)
+    } else if item.backup && item.totals.deleted > 0 {
+        format!("{} 解放", bytes(item.totals.released))
+    } else if item.backup && item.totals.conflicts > 0 {
+        format!("別名保存 {} 件", item.totals.conflicts)
     } else if bad {
         format!("競合 {} 件", item.totals.conflicts)
     } else {
@@ -208,6 +240,16 @@ pub(super) fn Preferences() -> Element {
             }
         }
         section {
+            h2 {"通信"}
+            div {class:"list",
+                button {class:"row preference",onclick:move |_|ui.modal.set(Modal::Route(None)),
+                    {icon("wifi")}
+                    span {class:"grow",strong {"初期通信と同期"} span {class:"sub","新しく登録する機器に適用"}}
+                    span {class:"tag running","{prefs.default_route.label()}"} {icon("right")}
+                }
+            }
+        }
+        section {
             h2 { "この端末" }
             div { class:"list",
                 button { class:"row preference", onclick:move |_| ui.modal.set(Modal::Name),
@@ -262,6 +304,12 @@ pub(super) fn Preferences() -> Element {
                 }
                 div { class:"row preference", {icon("lock")}
                     div { class:"grow", strong { "この端末の鍵の識別子" } p { class:"sub fingerprint", "{ui.engine.id}" } }
+                }
+                details { class:"fold model-license",
+                    summary {"クリップボードの個人情報判定"}
+                    p {class:"sub","日本語のテキストを端末内で判定。学習データは NVIDIA の Nemotron-PII-Japan（CC BY 4.0）。N2K 用に分類を統合し、学習・量子化した。"}
+                    p {class:"sub fingerprint","https://huggingface.co/datasets/nvidia/Nemotron-PII-Japan"}
+                    p {class:"sub fingerprint","https://creativecommons.org/licenses/by/4.0/"}
                 }
                 div { class:"row preference", {icon("info")}
                     span { class:"grow", "N2K" } span { class:"sub", {env!("CARGO_PKG_VERSION")} }

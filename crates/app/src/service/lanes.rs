@@ -157,6 +157,7 @@ impl Setup<'_> {
         ensure!(
             (data.prefs.resident || data.schedule.requested.contains_key(key))
                 && target.enabled
+                && data.prefs.route(self.device).permits(*addr.ip())
                 && self.device.enabled
                 && target.binding(&key.1) == Some(self.device),
             "追加接続の同期設定が変わった"
@@ -228,10 +229,15 @@ impl Setup<'_> {
         socket.set_nodelay(true)?;
         socket.set_read_timeout(Some(SECOND * 4))?;
         socket.set_write_timeout(Some(SECOND * 4))?;
-        let handle = self.control.track_lane(socket.try_clone()?)?;
+        let handle = self.control.track_lane(socket)?;
         let mut session = self
             .engine
-            .connect_peer(socket, Link::Lan, &self.device.peer, self.control)?
+            .connect_peer(
+                Socket(handle.clone()),
+                Link::Lan,
+                &self.device.peer,
+                self.control,
+            )?
             .authenticate(&self.device.peer)?;
         send(&mut session, &Hello::Lane { ticket })?;
         handle.set_read_timeout(Some(SECOND * 1800))?;
@@ -295,7 +301,7 @@ impl Setup<'_> {
 
 impl LaneSetup for Setup<'_> {
     fn open(&mut self, primary: &mut dyn Duplex, bytes: u64) -> Result<Vec<Stream>> {
-        let Some(addr) = self.addr.filter(|_| self.device.link == Link::Lan) else {
+        let Some(addr) = self.addr else {
             return Ok(Vec::new());
         };
         let limit = extra_count(
@@ -378,7 +384,7 @@ mod tests {
             peer.set_read_timeout(Some(SECOND))?;
             peers.push(peer);
             if i == 0 {
-                control.attach(&socket)?;
+                control.attach(socket)?;
             } else {
                 handles.push(control.track_lane(socket)?);
             }

@@ -61,16 +61,16 @@ pub(super) fn Home() -> Element {
                 else { ui.error("ファイルかフォルダーを 1 つずつ追加する"); }
             },
             div { class: "heading",
-                h1 { "同期対象" }
+                h1 { if prefs.targets.is_empty() {"同期を始める"}else{"同期対象"} }
                 if !prefs.targets.is_empty() {
                     div { class: "actions",
                         button { class: "primary", disabled:(ui.busy)(), onclick: move |_| ui.modal.set(Modal::Add), {icon("plus")} "追加" }
                     }
                 }
             }
-            if MOBILE {
-                BatchProgress {}
-            }
+            Overview {}
+            BatchProgress {}
+            sharing::Received {}
             if prefs.migrated {
                 div { class:"notice line",
                     span { class:"grow", "以前の同期先を取り込んだ。各項目から機器を登録すると、自動同期が始まる。" }
@@ -87,12 +87,12 @@ pub(super) fn Home() -> Element {
                     }
                 }
                 if targets.is_empty() { p { class:"blank", "一致する同期対象がない" } }
-                for (directory, name) in [(true,"フォルダー"), (false,"ファイル")] {
-                    if targets.iter().any(|t| t.directory() == directory) {
+                for (group,name) in [(0,"クリップボード"),(1,"バックアップ"),(2,"フォルダー"),(3,"ファイル")] {
+                    if targets.iter().any(|t| category(t)==group) {
                         section {
-                            h2 { "{name}" small { "{targets.iter().filter(|t| t.directory()==directory).count()}" } }
+                            h2 { "{name}" small { "{targets.iter().filter(|t| category(t)==group).count()}" } }
                             div { class:"list",
-                                for target in targets.iter().filter(|t| t.directory() == directory) {
+                                for target in targets.iter().filter(|t| category(t)==group) {
                                     TargetRow { key:"{target.id}", target:(**target).clone() }
                                 }
                             }
@@ -109,7 +109,7 @@ fn transfer_progress(job: &service::Active) -> Element {
         rsx! {
             progress { aria_label: "転送中", value: "{t.percent}", max: "100" }
             span { class: "sub", "{t.percent}% · {t.amount}" }
-            span { class: "sub", "{t.estimate}" }
+            span { class: "sub", "{t.estimate} · {job.elapsed()}" }
         }
     } else {
         rsx! { progress { aria_label: "同期中" } }
@@ -127,8 +127,8 @@ fn BatchProgress() -> Element {
         div { class: "notice",
             div { class: "line",
                 strong { class: "grow", role: "status", "一括同期　残り {remaining} / {total} 件" }
-                button { class: "plain text-link", aria_label: "一括同期を中止",
-                    onclick: move |_| ui.engine.cancel_batch(), {icon("close")} "中止"
+                button { class: "plain text-link", aria_label: "残りの同期を一時停止",
+                    onclick: move |_| if let Err(e) = ui.engine.pause_batch() { ui.error(e); }, {icon("pause")} "一括停止"
                 }
             }
             if let Some(job) = &status.active {
@@ -153,58 +153,57 @@ fn Empty() -> Element {
 
 #[component]
 pub(super) fn Choices() -> Element {
-    let ui = use_context::<Ui>();
-    let receive: &[_] = if MOBILE {
-        &[(
-            Method::Qr,
-            "QR コードを読み取る",
-            "PC に表示された 2 枚の QR を続けて読み取る",
-            "scan",
-        )]
-    } else {
-        &[
-            (
-                Method::Qr,
-                "スマホから受け取る",
-                "スマホで読み取る QR コードを表示",
-                "qr",
-            ),
-            (
-                Method::Code,
-                "PC から受け取る",
-                "相手の PC に表示されたコードを入力",
-                "code",
-            ),
-        ]
-    };
+    let mut ui = use_context::<Ui>();
     rsx! {
-        section {
-            h2 { "同期を始める" }
-            div { class:"list",
-                for (kind, title, description, glyph) in [
-                    (Kind::File, "ファイルを同期", "指定したファイルだけを同期", "file"),
-                    (Kind::Folder, "フォルダーを同期", "中のファイルとサブフォルダーを同期", "folder")
-                ] {
-                    button { class:"row", disabled:(ui.busy)(), onclick: move |_| ui.pick_as(FolderAction::Sync(kind)),
-                        span { class:if kind == Kind::File {"tile file"} else {"tile"}, {icon(glyph)} }
-                        span { class:"grow", strong { "{title}" } span { class:"sub", "{description}" } }
-                        {icon("right")}
-                    }
+        div {class:"purpose",
+            for (i,name,glyph,caption) in [
+                (0,"ファイル同期","sync","ファイル・フォルダー"),
+                (1,"バックアップ","backup","保存して容量を空ける"),
+                (2,"クリップボード","clipboard","コピーした内容を共有"),
+                (3,"受け取る","receive","相手の機器から登録")
+            ]{
+                button {class:"purpose-card p{i}",disabled:*ui.busy.read(),
+                    onclick:move |_|match i {
+                        0|1=>ui.modal.set(Modal::Pick(i==1)),
+                        2=>match ui.engine.prepare_clipboard(Clipboard::default()){
+                            Ok(draft)=>ui.modal.set(Modal::Connect(Box::new(draft))),
+                            Err(e)=>ui.error(e),
+                        },
+                        _=>ui.modal.set(Modal::Inbox),
+                    },
+                    span {class:"tile",{icon(glyph)}}
+                    span {class:"grow",strong {"{name}"} span {class:"sub","{caption}"}}
+                    {icon("right")}
                 }
             }
         }
-        section {
-            h2 { "同期を受け取る" }
-            div { class:"list",
-                for (method, title, description, glyph) in receive.iter().copied() {
-                    button { class:"row", disabled:(ui.busy)(), onclick:move |_| ui.receive(method),
-                        span { class:"tile", {icon(glyph)} }
-                        span { class:"grow", strong { "{title}" } span { class:"sub", "{description}" } }
-                        {icon("right")}
-                    }
+    }
+}
+
+#[component]
+fn Overview() -> Element {
+    let ui = use_context::<Ui>();
+    let prefs = ui.prefs.read();
+    let status = ui.status.read();
+    let counts = status.counts(&prefs);
+    rsx! {
+        div {class:"overview",aria_label:"機器の状態",
+            for (glyph,name,n) in [("transfer","転送中",counts.transferring),("radio","接続中",counts.connected),("pause","中断中",counts.interrupted)] {
+                div {class:"metric",
+                    span {class:"metric-name",{icon(glyph)} "{name}"}
+                    strong {"{n}"} small {"台"}
                 }
             }
         }
+    }
+}
+
+fn category(t: &Target) -> u8 {
+    match t.sharing {
+        Sharing::Clipboard(_) => 0,
+        Sharing::Backup(_) => 1,
+        Sharing::Files if t.directory() => 2,
+        Sharing::Files => 3,
     }
 }
 
@@ -225,6 +224,9 @@ fn TargetRow(target: Target) -> Element {
         .devices
         .iter()
         .any(|d| d.enabled && status.waiting(&target.id, &d.peer));
+    let mismatch = matches!(target.sharing, Sharing::Clipboard(c)
+        if target.devices.first().and_then(|b| c.last_agreement(b))
+            .is_some_and(|agreed| !agreed.receive && !agreed.send));
     let (tone, caption) = if active.is_some() {
         ("running", "同期中")
     } else if paused {
@@ -235,17 +237,29 @@ fn TargetRow(target: Target) -> Element {
         ("", "順番待ち")
     } else if failed {
         ("warn", "要確認")
+    } else if mismatch {
+        ("warn", "設定待ち")
     } else if waiting || offline {
         ("", "接続待ち")
     } else if target.devices.iter().any(|d| d.enabled && d.excluded) {
         ("warn", "除外あり")
+    } else if !target
+        .devices
+        .iter()
+        .any(|b| b.available() && status.item_online(&target.id, &b.peer).is_some())
+    {
+        ("", "未接続")
     } else if pending {
         ("", "待機中")
     } else {
-        ("ok", "同期済み")
+        ("ok", "接続中")
     };
     let path = target.profile.root.display().to_string();
-    let location = list_location(&target.profile, &ui.platform.read());
+    let location = if target.sharing.normal() {
+        list_location(&target.profile, &ui.platform.read())
+    } else {
+        sharing::summary(&target)
+    };
     let device_names = match target.devices.as_slice() {
         [] => String::new(),
         [one] => one.name.clone(),
@@ -259,7 +273,7 @@ fn TargetRow(target: Target) -> Element {
         div { class: "target-line",
         button { class:"row target", onclick: move |_| ui.open(id.clone()),
             span { class: if target.directory() { "tile" } else { "tile file" },
-                {icon(if target.directory() {"folder"} else {"file"})}
+                {icon(sharing::glyph(&target))}
             }
             span { class: "grow",
                 strong { title:label.clone(), "{label}" }
@@ -271,7 +285,7 @@ fn TargetRow(target: Target) -> Element {
                     span { class:"meta",
                         span { title:device_names.clone(), "{device_names}" }
                         for link in [Link::Lan, Link::Usb] {
-                            if target.devices.iter().any(|d| d.link==link) {
+                            if target.devices.iter().any(|d| status.item_online(&target.id,&d.peer)==Some(link)) {
                                 span { "{link.label()}" }
                             }
                         }
@@ -281,9 +295,11 @@ fn TargetRow(target: Target) -> Element {
             span { class:"tag {tone}", "{caption}" }
             {icon("right")}
         }
+        if !target.sharing.is_clipboard(){
         button { class:"plain text-link row-open", title:"保存先のフォルダーを開く",
             aria_label:"{label} の保存先を開く", onclick:move |_| ui.show_folder(open_id.clone()),
             {icon("open")} "開く"
+        }
         }
         }
     }
@@ -304,7 +320,6 @@ pub(super) fn Detail(target: Target) -> Element {
     let remove_id = target.id.clone();
     let sync_id = target.id.clone();
     let full_id = target.id.clone();
-    let action_id = target.id.clone();
     let on = target.enabled;
     let detail_id = target.id.clone();
     let folder_id = target.id.clone();
@@ -323,36 +338,45 @@ pub(super) fn Detail(target: Target) -> Element {
         .history
         .iter()
         .find(|e| {
-            e.profile.root == target.profile.root
-                && e.profile.tree_uri == target.profile.tree_uri
-                && e.profile.selected == target.profile.selected
+            e.target_id.as_ref().map_or_else(
+                || {
+                    e.profile.root == target.profile.root
+                        && e.profile.tree_uri == target.profile.tree_uri
+                        && e.profile.selected == target.profile.selected
+                },
+                |id| id == &target.id,
+            )
         })
         .cloned();
     rsx! {
         div { class:"line detail-nav",
             button { class:"plain", onclick: move |_| ui.back(), {icon("back")} "戻る" }
+            if !target.sharing.is_clipboard(){
             button { class:"outline open-folder", title:"保存先のフォルダーを開く", onclick: move |_| ui.show_folder(folder_id.clone()),
                 {icon("open")} "開く"
             }
+            }
         }
         div { class:"title-block",
-            span { class:if target.directory() { "tile big" } else { "tile big file" }, {icon(if target.directory() {"folder"} else {"file"})} }
-            div { class:"grow", h1 { "{label}" } p { class:"path", "{path}" } }
+            span { class:if target.directory() { "tile big" } else { "tile big file" }, {icon(sharing::glyph(&target))} }
+            div { class:"grow", h1 { "{label}" }
+                if target.sharing.is_clipboard() && let Some(peer)=target.devices.first() {
+                    p { class:"path","{peer.name}" }
+                } else if !path.is_empty() { p { class:"path", "{path}" } }
+            }
         }
         if has_devices {
             div { class:"controls",
-                if active.is_some() || waiting {
-                    button { class:"outline", onclick: move |_| ui.engine.cancel_sync(&action_id), {icon("close")} "中止" }
-                } else {
+                if active.is_none() && !waiting {
                     button { class:"primary", disabled:!can_sync, onclick: move |_| {
                         if let Err(e)=ui.engine.request(&sync_id) { ui.error(e); }
-                    }, {icon("sync")} "今すぐ同期" }
+                    }, {icon("sync")} if target.sharing.is_clipboard() {"接続を確認"}else if target.sharing.is_backup() {"今すぐバックアップ"}else{"今すぐ同期"} }
                 }
                 button { class:"outline", onclick:move |_| {
                     if let Err(e) = ui.engine.toggle(&toggle_id,None,!on) { ui.error(e); }
                 }, {icon(if on {"pause"} else {"play"})} if on { "一時停止" } else { "再開" } }
             }
-            if active.is_none() && !waiting {
+            if active.is_none() && !waiting && target.sharing.normal() {
                 button { class:"plain text-link", disabled:!can_sync, title:"全ファイルの内容を読み直して同期する", onclick: move |_| {
                     if let Err(e)=ui.engine.request_full(&full_id) { ui.error(e); }
                 }, "全件確認して同期" }
@@ -369,6 +393,7 @@ pub(super) fn Detail(target: Target) -> Element {
                 p { class:"notice", "ほかの同期が終わり次第、開始する…" }
             } else if waiting { p { class:"notice", "相手の端末が接続するのを待っている…" } }
         }
+        if target.sharing.normal(){
         section { class:"target-settings",
             div { class:"section-head",
                 h2 { "同期設定" }
@@ -409,20 +434,23 @@ pub(super) fn Detail(target: Target) -> Element {
             }
             if instant_elsewhere { p { class:"hint", "相手側で即時同期がオンのため、この項目の変更を監視中。" } }
         }
+        }else{
+            sharing::SettingsCard {target:target.clone(),busy:active.is_some()}
+        }
         section {
             div { class:"section-head",
                 h2 { "同期する機器" small { "{target.devices.len()}" } }
-                if has_devices {
+                if has_devices && (target.sharing.normal() || (target.sharing.is_backup() && target.devices.iter().all(crate::data::Binding::sends))) {
                     button { class:"plain text-link", onclick:move |_| ui.connect(&add_id), {icon(if MOBILE {"scan"} else {"plus"})} "機器を追加" }
                 }
             }
             if has_devices {
                 div { class:"list",
                     for b in target.devices.iter().cloned() {
-                        BindingRow { key:"{b.grant}", id:detail_id.clone(), origin:library::registration_origin(&target, &b), device:b, enabled:on, folder:target.directory() }
+                        BindingRow { key:"{b.grant}", id:detail_id.clone(), origin:library::registration_origin(&target, &b), device:b, enabled:on, folder:target.sharing.normal() && target.directory(),sharing:target.sharing }
                     }
                 }
-                if MOBILE {
+                if MOBILE && target.sharing.normal() {
                     p { class:"hint", "同じ項目の PC 同士は同じ LAN 上で直接同期する。スマホとの登録を外した後も PC 間の登録は残る。" }
                 }
             } else {
@@ -456,10 +484,15 @@ fn BindingRow(
     device: crate::data::Binding,
     enabled: bool,
     folder: bool,
+    sharing: Sharing,
 ) -> Element {
     let mut ui = use_context::<Ui>();
-    let direction = device.direction.label(device.host);
+    let direction = match sharing {
+        Sharing::Clipboard(c) => sharing::direction(c.last_agreement(&device).unwrap_or(c)),
+        _ => device.direction.label(device.host),
+    };
     let status = ui.status.read();
+    let online = status.item_online(&id, &device.peer);
     let last = device.last.as_deref().unwrap_or("同期履歴なし");
     let error = status.error(&id, &device.peer);
     let waiting = status.waiting(&id, &device.peer);
@@ -471,7 +504,7 @@ fn BindingRow(
         let usb_id = id.clone();
         let usb_peer = device.peer.clone();
         rsx! {
-            if enabled && on && device.host && device.link == Link::Usb {
+            if enabled && on && device.host && ui.prefs.read().usb(&device) {
                 button { class:"plain text-link", disabled:status.active.is_some(),
                     onclick:move |_| ui.modal.set(Modal::Usb(usb_id.clone(),usb_peer.clone())),
                     {icon("usb")} "USB 端末を選択"
@@ -487,12 +520,15 @@ fn BindingRow(
                 span { class:"tile subtle", {icon(if device.mobile {"phone"} else {"computer"})} }
                 div { class:"grow",
                     strong { "{device.name}" }
-                    div { class:"meta", span { if device.via.is_some() { "LAN・直接" } else { "{device.link.label()}" } } span { "{direction}" } }
+                    div { class:"meta", span { if !enabled || !on {"一時停止中"} else if let Some(link)=online { "{link.label()} · 接続中" } else { "未接続" } } span { "{direction}" } }
                 }
                 button { class:"toggle", role:"switch", aria_label:"{device.name} との同期", aria_checked: "{on}", disabled:!enabled,
                     onclick:move |_| { if let Err(e)=ui.engine.toggle(&toggle_id,Some(&peer),!on){ui.error(e);} },
                     i {}
                 }
+            }
+            if let Sharing::Clipboard(c) = sharing && let Some(text) = sharing::agreement(c, &device) {
+                p {class:"hint","{text}"}
             }
             details { class:"registration sub",
                 summary { "{origin} ・ 鍵の識別子を確認" }

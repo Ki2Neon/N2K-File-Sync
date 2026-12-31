@@ -1,6 +1,8 @@
 //! Pairing is a short-lived rendezvous. No file list, path or grant leaves
 //! the host until mutual proof of the code or both optical scans succeeds.
 use super::*;
+mod known;
+pub(super) use known::Known;
 #[cfg(not(target_os = "android"))]
 use n2k_secure::CODE_LENGTH;
 use n2k_secure::{Enrollment, Peer, Session};
@@ -52,10 +54,16 @@ fn is_hex(value: &str, len: usize) -> bool {
 }
 
 #[cfg(not(target_os = "android"))]
-fn qr1(id: &str, handle: &str, secret: &str, link: Link, port: u16) -> String {
-    let kind = if link == Link::Lan { 'L' } else { 'U' };
+fn qr1(id: &str, handle: &str, secret: &str, link: Link, port: u16, both: bool) -> String {
+    let kind = if both {
+        'A'
+    } else if link == Link::Lan {
+        'L'
+    } else {
+        'U'
+    };
     let mut ips = Vec::new();
-    if link == Link::Lan {
+    if link == Link::Lan || both {
         ips = lan::interfaces()
             .into_iter()
             .filter(|a| !a.ip.is_loopback())
@@ -89,6 +97,7 @@ pub(super) struct Invite {
     pub handle: String,
     pub secret: Secret,
     pub link: Link,
+    pub both: bool,
     pub port: u16,
     pub endpoints: Vec<SocketAddrV4>,
 }
@@ -109,7 +118,7 @@ impl Invite {
         ensure!(port >= 1024, "接続先のポートが不正");
         let (link, endpoints) = match *kind {
             "U" if hints.is_empty() => (Link::Usb, vec![]),
-            "L" => {
+            "L" | "A" => {
                 let ips: Vec<_> = hints
                     .split(',')
                     .map(|ip| lan::parse(ip, port))
@@ -124,6 +133,7 @@ impl Invite {
             handle: handle.to_string(),
             secret: secret.to_string().into(),
             link,
+            both: *kind == "A",
             port,
             endpoints,
         })
@@ -245,6 +255,26 @@ impl PairTarget {
             self.source != peer_source,
             "両端で同じ役割が選ばれた。データを持つ端末を同期元、受け取る端末を同期先にする"
         );
+        self.item.sharing.validate()?;
+        peer_features.sharing.validate()?;
+        ensure!(
+            self.item.sharing.compatible(peer_features.sharing)
+                && (self.item.sharing.normal() || peer_features.extensions),
+            "同期の種類が一致しない。両端の N2K を更新する"
+        );
+        if let (Sharing::Clipboard(local), Sharing::Clipboard(peer)) =
+            (self.item.sharing, peer_features.sharing)
+        {
+            let (request, consent) = if self.source {
+                (local, peer)
+            } else {
+                (peer, local)
+            };
+            ensure!(
+                consent.agreed(request) == consent,
+                "相手が指定した方向と種類から選ぶ"
+            );
+        }
         let policy = peer_features
             .policy
             .context("相手の N2K を更新してから登録する")?;
@@ -313,6 +343,7 @@ impl Engine {
         }
         let control = Control::default();
         data.pair = Some(Pairing {
+            known: None,
             offer,
             busy: false,
             staging: None,
@@ -371,6 +402,16 @@ impl Engine {
             usb_id.is_none() || method == Method::Qr,
             "USB は QR で登録する"
         );
+        let policy = self.settings().default_route;
+        ensure!(
+            if usb_id.is_some() {
+                policy.usb()
+            } else {
+                policy.lan()
+            },
+            "通信設定で許可した経路を選ぶ"
+        );
+        let both = method == Method::Qr && policy == RoutePolicy::Auto;
         let link = if usb_id.is_some() {
             Link::Usb
         } else {
@@ -393,7 +434,7 @@ impl Engine {
         });
         let display = match method {
             Method::Code => secret.clone(),
-            Method::Qr => qr1(&self.id, &handle, &secret, link, self.port).into(),
+            Method::Qr => qr1(&self.id, &handle, &secret, link, self.port, both).into(),
         };
         let ticket = Ticket {
             target,
@@ -401,6 +442,7 @@ impl Engine {
             secret,
             method,
             link,
+            both,
             display: display.clone(),
             usb_id,
             usb_key,
@@ -468,7 +510,7 @@ impl Engine {
         if let Some(t) = &target {
             t.item.validate(&self.live_platform()?)?;
         }
-        let mut found = lan::discover(self.port, false, None)?;
+        let mut found = lan::discover(self.port, false, None, &self.settings().default_route)?;
         found.retain(|f| is_hex(&f.ticket, 32));
 
         ensure!(
@@ -491,7 +533,7 @@ impl Engine {
         let std::net::SocketAddr::V4(addr) = stream.peer_addr()? else {
             bail!("IPv4 が必要")
         };
-        control.attach(&stream)?;
+        let stream = control.attach(stream)?;
         let pending = n2k_secure::establish(
             stream,
             false,
@@ -499,6 +541,12 @@ impl Engine {
             &self.settings().name,
             |p| p.id != self.id,
         )?;
+        ensure!(
+            self.inner()
+                .prefs
+                .permits_registration(&pending.peer().id, Some(*addr.ip())),
+            "この機器の LAN 通信は許可されていない"
+        );
         let enrollment = pending.request_pairing(&found[0].ticket, false)?;
         let mut session = n2k_secure::verify_code(enrollment, &code)?;
         drop(code);
@@ -602,47 +650,66 @@ impl Engine {
             platform::scan_state(2, "")?;
             Ok(std::mem::take(&mut *scan()?))
         };
-        match invite.link {
-            Link::Lan => {
-                ensure!(
-                    self.live_platform()?.lan,
-                    "設定でローカルネットワークの利用を許可する"
-                );
-                let wifi = self.settings().wifi_only;
-                let (pending, addr) =
-                    self.dial(&invite.endpoints, invite.port, &invite.id, wifi, control)?;
-                control.timeout(180)?;
-                let enrollment = pending.request_pairing(&invite.handle, true)?;
-                let mut session =
-                    n2k_secure::confirm_qr(enrollment, &invite.secret, |_| confirm())?;
-                drop(invite.secret);
-                self.guest_register(&mut session, target, Some(addr), true, control)
-            }
-            Link::Usb => {
-                #[cfg(target_os = "android")]
-                {
-                    let name = self.settings().name;
-                    let stream = platform::open_usb(control.stop.clone())?;
-                    let pending =
-                        n2k_secure::establish(stream, false, &self.platform.state, &name, |p| {
-                            p.id == invite.id
-                        })?;
-                    let enrollment = pending.request_pairing(&invite.handle, true)?;
-                    let mut session =
-                        n2k_secure::confirm_qr(enrollment, &invite.secret, |_| confirm())?;
-                    drop(invite.secret);
-                    self.guest_register(&mut session, target, None, true, control)
+        let prefs = self.settings();
+        let policy = prefs.routes.get(&invite.id).unwrap_or(&prefs.default_route);
+        let platform = self.live_platform()?;
+        let lan = (invite.link == Link::Lan || invite.both) && policy.lan();
+        let usb = (invite.link == Link::Usb || invite.both) && policy.usb();
+        ensure!(lan || usb, "この通信経路は設定で無効");
+        if usb && (platform.usb || !lan) {
+            ensure!(platform.usb, "USB ケーブルを接続して使用を許可する");
+            #[cfg(target_os = "android")]
+            {
+                let pending = control.open_usb().and_then(|mut stream| {
+                    if lan && platform.lan {
+                        stream.first_response_timeout(Duration::from_secs(6));
+                    }
+                    n2k_secure::establish(stream, false, &self.platform.state, &prefs.name, |p| {
+                        p.id == invite.id
+                    })
+                });
+                match pending {
+                    Ok(pending) => {
+                        // After sending a one-time handle, never retry the proof
+                        // over another transport.
+                        let enrollment = pending.request_pairing(&invite.handle, true)?;
+                        let mut session =
+                            n2k_secure::confirm_qr(enrollment, &invite.secret, |_| confirm())?;
+                        drop(invite.secret);
+                        return self.guest_register(&mut session, target, None, true, control);
+                    }
+                    Err(e) if !lan || !platform.lan => return Err(e),
+                    Err(_) => control.check()?,
                 }
-                #[cfg(not(target_os = "android"))]
-                bail!("USB 接続側は Android で実行する")
             }
         }
+        ensure!(
+            lan && platform.lan,
+            "設定でローカルネットワークの利用を許可する"
+        );
+        let (pending, addr) = self.dial(
+            &invite.endpoints,
+            invite.port,
+            &invite.id,
+            prefs.wifi_only,
+            control,
+        )?;
+        control.timeout(180)?;
+        let enrollment = pending.request_pairing(&invite.handle, true)?;
+        let mut session = n2k_secure::confirm_qr(enrollment, &invite.secret, |_| confirm())?;
+        drop(invite.secret);
+        self.guest_register(&mut session, target, Some(addr), true, control)
     }
 
     pub fn cancel_pair(&self) {
         let mut state = self.inner();
         if let Some(pair) = state.pair.take() {
             pair.control.cancel();
+            if state.task.is_none()
+                && let Some(usb) = &state.usb
+            {
+                usb.cancel();
+            }
             #[cfg(target_os = "android")]
             let _ = platform::scan_state(6, "");
         }
@@ -663,6 +730,11 @@ impl Engine {
         if state.pair.as_ref().is_some_and(|p| p.control.same(control)) {
             state.pair = None;
             control.cancel();
+            let reason = if reason.contains("close_notify") || reason.contains("os error 10060") {
+                "相手との接続が途切れた。両端で登録をやり直す".into()
+            } else {
+                reason
+            };
             state.status.pair = PairView::Failed(reason);
             self.publish();
         }
@@ -698,12 +770,22 @@ impl Engine {
                 !pair.busy
                     && pair.expires > Instant::now()
                     && ticket.handle == handle
-                    && (ticket.link == Link::Lan) == addr.is_some(),
+                    && (ticket.both || (ticket.link == Link::Lan) == addr.is_some()),
                 "無効な登録要求"
             );
             pair.busy = true;
             pair.control = control.clone();
-            ticket.clone()
+            let ticket = ticket.clone();
+            #[cfg(not(target_os = "android"))]
+            if addr.is_none() {
+                state.usb_host.deadline = None;
+            } else if ticket.both
+                && state.task.is_none()
+                && let Some(usb) = &state.usb
+            {
+                usb.cancel();
+            }
+            ticket
         };
         let method = ticket.method;
         let tries = ticket.tries;
@@ -794,7 +876,7 @@ impl Engine {
             host: true,
             qr: ticket.method == Method::Qr,
             addr,
-            usb_key: ticket.usb_key,
+            usb_key: if addr.is_none() { ticket.usb_key } else { None },
         };
         if let Some(target) = ticket.target {
             return self.send_offer(session, target, route, control);
@@ -973,6 +1055,16 @@ impl Engine {
             offer.source || target.as_ref().is_some_and(|t| t.source),
             "同期元でファイルかフォルダーを指定する"
         );
+        offer.features.sharing.validate()?;
+        ensure!(
+            offer.features.sharing.normal()
+                || (offer.source
+                    && offer.features.extensions
+                    && !offer.features.one_way.is_some_and(|r| r.active())
+                    && offer.features.sharing.is_clipboard()
+                        == (offer.direction == Direction::Both)),
+            "相手の共有設定が不正"
+        );
         if offer.kind == Kind::File && offer.source {
             n2k_sync::validate_file_name(&offer.label)?;
         }
@@ -990,6 +1082,14 @@ impl Engine {
             .into_iter()
             .find(|t| t.binding(&peer.id).is_some_and(|b| b.remote == offer.id));
         let mut inbox = NewInbox::default();
+        if let Some(pair) = self.inner().pair.as_ref()
+            && pair.known.is_some()
+        {
+            ensure!(
+                existing.is_none(),
+                "この機器には登録済み。項目の設定を確認する"
+            );
+        }
         let ask = target.is_none() && existing.is_none();
         let mut local = match (existing, target) {
             (Some(previous), Some(chosen)) if previous.id != chosen.item.id => {
@@ -1172,7 +1272,41 @@ impl Engine {
                 && (!rules.active() || !both && offer.kind == Kind::Folder),
             "同期元の設定を確認できない。両端の N2K を更新する"
         );
+        if let Sharing::Clipboard(request) = offer.features.sharing {
+            ensure!(
+                offer.kind == Kind::Folder && both && !offer.features.gitignore,
+                "クリップボードの登録内容が不正"
+            );
+            let mut clip = Clipboard {
+                send: request.receive,
+                receive: request.send,
+                kinds: request.kinds,
+                ..Clipboard::default()
+            };
+            let (choice, _) = self.ask_destination(control, |expires| PairView::Destination {
+                label: "クリップボード".into(),
+                kind: Kind::Folder,
+                peer: peer.name.clone(),
+                both: true,
+                rules: Default::default(),
+                keep_expired: false,
+                fixed: Some("クリップボード".into()),
+                expires,
+                sharing: Sharing::Clipboard(clip),
+            })?;
+            match choice {
+                SaveTo::Clipboard(options) => {
+                    options.validate()?;
+                    clip = options;
+                }
+                #[cfg(test)]
+                SaveTo::Fixed => {}
+                _ => bail!("クリップボードの許可が必要"),
+            }
+            return Ok(PairTarget::new(Target::clipboard(&self.platform, clip)?));
+        }
         let (choice, keep) = self.ask_destination(control, |expires| PairView::Destination {
+            sharing: offer.features.sharing,
             label: offer.label.clone(),
             kind: offer.kind,
             peer: peer.name.clone(),
@@ -1214,8 +1348,15 @@ impl Engine {
                 }
                 self.inbox_target(offer, &peer.name, control, _inbox)?
             }
-            SaveTo::Fixed => bail!("登録済みの保存先がない"),
+            SaveTo::Fixed | SaveTo::Clipboard(_) => bail!("登録済みの保存先がない"),
         };
+        if local.is_new() {
+            local.item.sharing = offer.features.sharing;
+        }
+        ensure!(
+            local.item.sharing.compatible(offer.features.sharing),
+            "ほかの種類の同期が使用中"
+        );
         local.keep_expired = keep && rules.limited();
         Ok(local)
     }
@@ -1236,6 +1377,7 @@ impl Engine {
             return Ok(());
         }
         let (choice, keep) = self.ask_destination(control, |expires| PairView::Destination {
+            sharing: local.item.sharing,
             label: local.item.label(),
             kind: local.kind,
             peer: peer.name.clone(),
@@ -1391,9 +1533,36 @@ impl Engine {
             "この項目を同期中。完了後に機器を追加する"
         );
         state.pair.as_mut().unwrap().staging = Some(target.id.clone());
+        if let Some(k) = state.pair.as_ref().and_then(|p| p.known.as_ref()) {
+            ensure!(
+                k.authorized(&state.prefs) && binding.peer == k.binding.peer,
+                "機器の登録が変更された"
+            );
+        }
         let before = state.prefs.clone();
         drop(state);
         let mut prefs = before.clone();
+        let legacy = prefs
+            .targets
+            .iter()
+            .any(|t| t.binding(&binding.peer).is_some());
+        if !legacy && binding.remote_features.is_some_and(|f| f.extensions) {
+            prefs
+                .routes
+                .entry(binding.peer.clone())
+                .or_insert_with(|| prefs.default_route.clone());
+        }
+        ensure!(
+            prefs.permits(
+                &binding,
+                if binding.link == Link::Lan {
+                    Some(binding.address.parse()?)
+                } else {
+                    None
+                }
+            ) || (cfg!(test) && binding.link == Link::Usb && prefs.route(&binding).usb()),
+            "選択した経路は許可されていない"
+        );
         // The final file restriction is now known. Re-check even for a
         // previously added item, including one loaded from older settings.
         prefs.check_destination(target, previous.map(|_| target.id.as_str()))?;
@@ -1404,6 +1573,7 @@ impl Engine {
         let current = prefs.target_mut(&target.id)?;
         ensure!(
             current.enabled
+                && current.sharing == target.sharing
                 && current.scope == target.scope
                 && previous.is_none_or(|old| old == (current.gitignore, current.policy()))
                 && (current.profile.selected.is_none()
@@ -1460,6 +1630,9 @@ impl Engine {
             next,
             staged,
         } = pending;
+        if let Some(k) = data.pair.as_ref().and_then(|p| p.known.as_ref()) {
+            ensure!(k.authorized(&data.prefs), "機器の登録が変更された");
+        }
         let updated = next.target(&id)?;
         let filter_changed = before
             .target(&id)
@@ -1476,6 +1649,12 @@ impl Engine {
             );
             let mut prefs = data.prefs.clone();
             let updated = next.target(&id)?.clone();
+            if let Some(policy) = next.routes.get(&peer.id) {
+                prefs
+                    .routes
+                    .entry(peer.id.clone())
+                    .or_insert_with(|| policy.clone());
+            }
             prefs.check_destination(&updated, Some(&id))?;
             if let Ok(slot) = prefs.target_mut(&id) {
                 *slot = updated;

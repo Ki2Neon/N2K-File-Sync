@@ -4,7 +4,7 @@ use super::*;
 use crate::{DocumentTree, Mode, check};
 use std::{io::Read, sync::atomic::AtomicBool};
 
-pub struct ReceiverFiles(Root);
+pub struct ReceiverFiles(pub(crate) Root);
 
 // Neither the modification time nor the link count survives changing children.
 // Always obtain this metadata from an open handle for the Windows file index.
@@ -246,6 +246,26 @@ impl ReceiverFiles {
         cancel: &AtomicBool,
         #[cfg(windows)] dispose: impl FnOnce(&fs::File) -> Result<()>,
     ) -> Result<bool> {
+        self.remove_checked(
+            path,
+            version,
+            digest,
+            cancel,
+            || Ok(()),
+            #[cfg(windows)]
+            dispose,
+        )
+    }
+
+    pub(crate) fn remove_checked<G>(
+        &self,
+        path: &str,
+        version: &Digest,
+        digest: &Digest,
+        cancel: &AtomicBool,
+        authorize: impl FnOnce() -> Result<G>,
+        #[cfg(windows)] dispose: impl FnOnce(&fs::File) -> Result<()>,
+    ) -> Result<bool> {
         check(cancel)?;
         names::relative(path)?;
         let (dir, name) = self.0.parent(path)?;
@@ -289,6 +309,7 @@ impl ReceiverFiles {
             return Ok(false);
         }
         check(cancel)?;
+        let _guard = authorize()?;
         match &*dir {
             Folder::Documents(folder) => folder.remove_verified(name)?,
             #[cfg(windows)]
@@ -297,8 +318,23 @@ impl ReceiverFiles {
             Folder::Native(folder) => {
                 use rustix::fs::{RenameFlags, renameat_with};
                 let dir = &folder.dir;
+                let rename = |from: &str, to: &str| -> Result<()> {
+                    #[cfg(target_os = "android")]
+                    use rustix::io::Errno;
+                    match renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE) {
+                        Ok(()) => Ok(()),
+                        // Android FUSE may not implement RENAME_NOREPLACE.
+                        // Claim a fresh name exactly as for staged writes,
+                        // also when restoring a failed removal.
+                        #[cfg(target_os = "android")]
+                        Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
+                            publish_reserved(dir, from, to)
+                        }
+                        Err(err) => Err(io::Error::from(err).into()),
+                    }
+                };
                 let held = format!("n2k-recovery-{:032x}.bak", fastrand::u128(..));
-                renameat_with(dir, name, dir, held.as_str(), RenameFlags::NOREPLACE)?;
+                rename(name, &held)?;
                 let remove = || -> Result<()> {
                     ensure!(
                         &identity(&dir.symlink_metadata(&held)?)? == version,
@@ -308,7 +344,7 @@ impl ReceiverFiles {
                     Ok(())
                 };
                 if let Err(e) = remove() {
-                    renameat_with(dir, held.as_str(), dir, name, RenameFlags::NOREPLACE)
+                    rename(&held, name)
                         .with_context(|| format!("旧ファイルを復元できない。{held} を確認"))?;
                     return Err(e);
                 }

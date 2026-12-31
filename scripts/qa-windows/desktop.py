@@ -67,7 +67,7 @@ close_handle = bind(K, "CloseHandle", B, H)
 TIMEOUT = 258
 
 
-def spawn(exe, directory, desktop, port, logfile):
+def spawn(exe, directory, desktop, port, logfile, emulator=False):
     temp = str(directory / "tmp")
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith(("WEBVIEW2_", "N2K_", "DIOXUS_"))}
@@ -82,6 +82,8 @@ def spawn(exe, directory, desktop, port, logfile):
             "--disable-extensions"
         ),
     )
+    if emulator:
+        env["N2K_EMULATOR"] = "1"
     block = C.create_unicode_buffer("".join(
         f"{k}={v}\0" for k, v in sorted(env.items(), key=lambda pair: pair[0].upper())
     ) + "\0")
@@ -143,10 +145,10 @@ class Desktop:
     def running(self):
         return self.child is not None and wait(self.child.process, 0) == TIMEOUT
 
-    def start(self, port):
+    def start(self, port, *, emulator=False):
         assert self.child is None
         self.port = port
-        self.child = spawn(self.exe, self.directory, self.desktop, port, "app.log")
+        self.child = spawn(self.exe, self.directory, self.desktop, port, "app.log", emulator=emulator)
         webview = self.directory / "state" / "WebView"
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline and self.running():

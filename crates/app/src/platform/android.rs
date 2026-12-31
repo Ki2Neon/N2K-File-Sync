@@ -17,6 +17,8 @@ use tokio::sync::broadcast;
 
 use super::Platform;
 
+mod clipboard;
+pub(crate) use clipboard::*;
 mod folders;
 mod keystore;
 pub use folders::{FolderMonitor, open_folder};
@@ -80,8 +82,20 @@ extern "system" fn Java_io_n2k_sync_SyncService_nativeService(
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_io_n2k_sync_SyncService_nativeStop(_: JNIEnv, _: JObject) {
-    if let Ok(engine) = crate::service::engine() {
+extern "system" fn Java_io_n2k_sync_MainActivity_nativeResident(
+    _: JNIEnv,
+    _: JObject,
+) -> jni::sys::jboolean {
+    crate::service::engine()
+        .is_ok_and(|e| e.settings().resident)
+        .into()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_n2k_sync_SyncService_nativeStop(mut env: JNIEnv, owner: JObject) {
+    if init_device(&mut env, &owner).is_ok()
+        && let Ok(engine) = crate::service::engine()
+    {
         engine.stop_from_notification();
     }
 }
@@ -256,18 +270,26 @@ pub fn scan_state(step: i32, message: &str) -> Result<()> {
 }
 
 /// An empty title clears the temporary progress or restores the idle notice.
-pub fn transfer_progress(title: &str, text: &str, percent: i32) -> Result<()> {
+pub fn transfer_progress(
+    title: &str,
+    text: &str,
+    percent: i32,
+    live: bool,
+    clipboard: bool,
+) -> Result<()> {
     device(|env, app| {
         let title = env.new_string(title)?;
         let text = env.new_string(text)?;
         env.call_method(
             app,
             "transferProgress",
-            "(Ljava/lang/String;Ljava/lang/String;I)V",
+            "(Ljava/lang/String;Ljava/lang/String;IZZ)V",
             &[
                 JValue::Object(&title),
                 JValue::Object(&text),
                 JValue::Int(percent),
+                JValue::Bool(live.into()),
+                JValue::Bool(clipboard.into()),
             ],
         )?;
         Ok(())

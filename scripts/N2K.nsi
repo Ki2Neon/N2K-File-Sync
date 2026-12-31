@@ -69,6 +69,8 @@ Section "N2K"
   ClearErrors
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\N2K.lnk" "$INSTDIR\n2k.exe" "" "$INSTDIR\${APP_ICON}" 0
+  WriteRegStr HKCU "Software\Classes\AppUserModelId\io.n2k.sync" "DisplayName" "N2K"
+  WriteRegStr HKCU "Software\Classes\AppUserModelId\io.n2k.sync" "IconUri" "$INSTDIR\${APP_ICON}"
   WriteRegStr HKCU "${ARP}" "DisplayName" "N2K"
   WriteRegStr HKCU "${ARP}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${ARP}" "InstallLocation" "$INSTDIR"
@@ -100,6 +102,7 @@ Section "Uninstall"
   ${EndIf}
   Delete "$SMPROGRAMS\N2K.lnk"
   Delete "$INSTDIR\${APP_ICON}"
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\io.n2k.sync"
   DeleteRegKey HKCU "${ARP}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

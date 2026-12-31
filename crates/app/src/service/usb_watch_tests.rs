@@ -85,12 +85,12 @@ fn exchange(host: &Engine, phone: &Engine, selected: Option<&Key>, during: impl 
     thread::scope(|scope| {
         let a = scope.spawn(move || {
             let control = Control::default();
-            control.attach(&server).unwrap();
+            let server = control.attach(server).unwrap();
             host.incoming(server, None, &control, selected)
         });
         let b = scope.spawn(move || {
             let control = Control::default();
-            control.attach(&client).unwrap();
+            let client = control.attach(client).unwrap();
             phone.watch_phone(client, &control)
         });
         during();
@@ -233,11 +233,11 @@ fn notification_cannot_bypass_resume_or_change_its_authorized_direction() {
     thread::scope(|scope| {
         let result = scope.spawn(|| {
             let control = Control::default();
-            control.attach(&server).unwrap();
+            let server = control.attach(server).unwrap();
             host.incoming(server, None, &control, None)
         });
         let ctl = Control::default();
-        ctl.attach(&client).unwrap();
+        let client = ctl.attach(client).unwrap();
         let mut session = phone
             .connect_peer(client, Link::Usb, &host.id, &ctl)
             .unwrap()

@@ -100,7 +100,10 @@ fn watch_locations(target: &Target, sends: bool, locations: &mut Vec<Location>) 
 
 impl Inner {
     fn watch_enabled(&self, target: &Target) -> bool {
-        self.prefs.resident && target.enabled && target.devices.iter().any(|b| b.available())
+        self.prefs.resident
+            && target.sharing.normal()
+            && target.enabled
+            && target.devices.iter().any(|b| b.available())
     }
 
     pub(super) fn mark_changed(&mut self, id: Option<&str>) {
@@ -125,7 +128,7 @@ impl Inner {
                 let key = (t.id.clone(), b.peer.clone());
                 self.schedule.wake(&key, Instant::now());
                 self.schedule.dirty.insert(key);
-                if b.link == Link::Usb {
+                if self.prefs.usb(b) {
                     self.last_usb_check = None;
                 }
             }
@@ -214,7 +217,9 @@ impl Engine {
                             .filter(|b| {
                                 b.available()
                                     && !b.host
-                                    && b.link == Link::Lan
+                                    && b.address
+                                        .parse()
+                                        .is_ok_and(|ip| data.prefs.route(b).permits(ip))
                                     && b.remote_features.is_some()
                             })
                             .filter_map(|b| {
@@ -336,6 +341,7 @@ impl Engine {
                         Vec::new()
                     }
                 };
+                engine.confirmed(&mut signals.confirmed);
                 if !changed.is_empty() || !grants.is_empty() {
                     let mut data = engine.inner();
                     for id in changed {
@@ -352,7 +358,9 @@ impl Engine {
                                         let b = t.devices.iter().find(|b| {
                                             b.available()
                                                 && !b.host
-                                                && b.link == Link::Lan
+                                                && b.address
+                                                    .parse()
+                                                    .is_ok_and(|ip| data.prefs.route(b).permits(ip))
                                                 && b.grant == grant
                                         })?;
                                         Some((t.id.clone(), b.peer.clone()))

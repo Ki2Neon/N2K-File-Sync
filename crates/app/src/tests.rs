@@ -19,6 +19,8 @@ mod initial;
 mod new_features;
 #[path = "tests/retention.rs"]
 mod retention;
+#[path = "tests/sharing.rs"]
+mod sharing;
 
 fn device(dir: &Path, name: &str, port: u16) -> Arc<Engine> {
     let home = dir.join(name);
@@ -485,7 +487,7 @@ fn unknown_peers_only_see_the_placeholder_while_an_invitation_is_open() -> Resul
         thread::scope(|scope| -> Result<()> {
             let check = scope.spawn(|| {
                 let ctl = Control::default();
-                ctl.attach(&server)?;
+                let server = ctl.attach(server)?;
                 host.incoming(
                     server,
                     Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port)),
@@ -494,7 +496,7 @@ fn unknown_peers_only_see_the_placeholder_while_an_invitation_is_open() -> Resul
                 )
             });
             let ctl = Control::default();
-            ctl.attach(&stream)?;
+            let stream = ctl.attach(stream)?;
             let pending = guest.connect_peer(stream, Link::Lan, &host.id, &ctl)?;
             assert_eq!(pending.peer().name, "N2K");
             // Knowing the listener ID does not give the guest a registration.

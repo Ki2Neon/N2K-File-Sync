@@ -9,6 +9,10 @@ const WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Active {
+    pub peer: String,
+    pub link: super::Link,
+    pub started: Instant,
+    pub initiated: bool,
     pub target: String,
     pub label: String,
     pub progress: Option<Progress>,
@@ -45,6 +49,10 @@ fn remaining(seconds: u64) -> String {
 impl Active {
     pub(super) fn new(target: String, peer: &str) -> Self {
         Self {
+            peer: String::new(),
+            link: super::Link::Lan,
+            started: Instant::now(),
+            initiated: false,
             target,
             label: format!("{peer} と照合中"),
             progress: None,
@@ -112,7 +120,9 @@ impl Active {
     }
 
     // Keep filenames, paths and device names off the lock screen.
-    #[cfg(any(target_os = "android", test))]
+    pub fn elapsed(&self) -> String {
+        format!("経過 {}", remaining(self.started.elapsed().as_secs()))
+    }
     fn notification(&self, now: Instant) -> (String, String, i32) {
         let phase = self
             .progress
@@ -131,57 +141,88 @@ impl Active {
 }
 
 impl Engine {
-    /// publish() wakes this worker on start/end. No WebView or Activity is
-    /// required. Skip short, unchanged automatic checks to avoid flashing.
+    /// The WebView may be closed. Coalesce progress at one second but
+    /// publish changes of connection state immediately while idle.
     pub(super) fn start_progress(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         thread::spawn(move || {
-            let mut next = None;
+            let mut next = Instant::now();
             #[cfg(target_os = "android")]
+            let mut last = None;
+            #[cfg(windows)]
             let mut visible = false;
             while let Some(engine) = weak.upgrade() {
                 if engine.stopping() {
                     break;
                 }
                 engine.workers[3].get_or_init(thread::current);
-                let (active, manual) = {
+                let (active, manual, resident, counts, clipboard) = {
                     let state = engine.inner();
-                    let active = state.status.active.clone();
-                    // Keep one foreground service across the connection wait
-                    // and all pairs of a manual batch, even without a WebView.
-                    let manual = cfg!(target_os = "android")
-                        && !state.prefs.resident
-                        && (active.is_some() || !state.schedule.requested.is_empty());
-                    (active, manual)
+                    let clipboard = state.prefs.targets.iter().any(|t| {
+                        t.enabled
+                            && t.sharing.is_clipboard()
+                            && t.devices.iter().any(|b| b.available())
+                    });
+                    (
+                        state.status.active.clone(),
+                        !state.schedule.requested.is_empty(),
+                        state.prefs.resident,
+                        state.status.counts(&state.prefs).to_string(),
+                        clipboard,
+                    )
                 };
-                if manual || active.is_some() {
-                    let now = Instant::now();
-                    let deadline = next.get_or_insert(if manual { now } else { now + SECOND });
-                    if now >= *deadline {
-                        *deadline = now + SECOND;
-                        if active.as_ref().is_some_and(|job| !job.samples.is_empty()) {
-                            engine.changes.send_replace(());
-                        }
-                        #[cfg(target_os = "android")]
-                        {
-                            let (title, text, percent) = active.as_ref().map_or_else(
-                                || ("同期中".into(), "相手の端末への接続待ち".into(), -1),
-                                |job| job.notification(now),
-                            );
-                            let _ = crate::platform::transfer_progress(&title, &text, percent);
-                            visible = true;
-                        }
+                let now = Instant::now();
+                let busy = active.is_some() || manual;
+                if !busy || now >= next {
+                    if active.is_some() {
+                        engine.changes.send_replace(());
                     }
-                    drop(engine);
-                    thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
-                } else {
-                    next = None;
-                    drop(engine);
+                    next = if busy { now + SECOND } else { now };
+                    let (detail, percent, live) = if let Some(job) = active {
+                        let (title, text, p) = job.notification(now);
+                        (
+                            if p < 0 {
+                                format!("{title} · {}", job.elapsed())
+                            } else {
+                                format!("{title}\n{text} · {}", job.elapsed())
+                            },
+                            p,
+                            job.initiated && (0..100).contains(&p),
+                        )
+                    } else if manual {
+                        ("接続待ち".into(), -1, false)
+                    } else {
+                        ("自動同期を待機中".into(), -2, false)
+                    };
                     #[cfg(target_os = "android")]
-                    if visible {
-                        let _ = crate::platform::transfer_progress("", "", -1);
-                        visible = false;
+                    {
+                        let title = if resident || busy {
+                            counts
+                        } else {
+                            String::new()
+                        };
+                        let current = (title, detail, percent, live, clipboard);
+                        if last.as_ref() != Some(&current) {
+                            let _ = crate::platform::transfer_progress(
+                                &current.0, &current.1, percent, live, clipboard,
+                            );
+                            last = Some(current);
+                        }
                     }
+                    #[cfg(not(target_os = "android"))]
+                    let _ = (resident, live, clipboard);
+                    #[cfg(windows)]
+                    if percent >= 0 || visible {
+                        crate::platform::show_transfer(&counts, &detail, percent, visible);
+                        visible = percent >= 0;
+                    }
+                    #[cfg(not(any(windows, target_os = "android")))]
+                    let _ = (detail, percent, counts);
+                }
+                drop(engine);
+                if busy {
+                    thread::park_timeout(next.saturating_duration_since(Instant::now()));
+                } else {
                     thread::park();
                 }
             }

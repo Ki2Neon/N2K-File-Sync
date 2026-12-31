@@ -143,7 +143,7 @@ fn directory_receipts<'a>(
 }
 
 #[cfg(windows)]
-fn dispose(file: &std::fs::File) -> Result<()> {
+pub(in crate::service) fn dispose(file: &std::fs::File) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,

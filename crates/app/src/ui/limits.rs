@@ -2,22 +2,22 @@ use super::*;
 use crate::data::{Binding, SendRules};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct CapacityUnit {
+pub(super) struct CapacityUnit {
     label: &'static str,
     bytes: u64,
 }
 
-const MB: CapacityUnit = CapacityUnit {
+pub(super) const MB: CapacityUnit = CapacityUnit {
     label: "MB",
     bytes: 1_000_000,
 };
-const GB: CapacityUnit = CapacityUnit {
+pub(super) const GB: CapacityUnit = CapacityUnit {
     label: "GB",
     bytes: 1_000 * MB.bytes,
 };
 
 impl CapacityUnit {
-    fn for_bytes(bytes: u64) -> Self {
+    pub(super) fn for_bytes(bytes: u64) -> Self {
         if bytes < GB.bytes { MB } else { GB }
     }
 
@@ -25,7 +25,7 @@ impl CapacityUnit {
         self.bytes.ilog10() as usize
     }
 
-    fn format(self, bytes: u64) -> String {
+    pub(super) fn format(self, bytes: u64) -> String {
         let whole = bytes / self.bytes;
         let remainder = bytes % self.bytes;
         if remainder == 0 {
@@ -37,7 +37,7 @@ impl CapacityUnit {
     }
 
     // Concatenate the decimal digits, padding the fraction down to one byte.
-    fn parse(self, input: &str) -> Option<u64> {
+    pub(super) fn parse(self, input: &str) -> Option<u64> {
         let (whole, fraction) = input.split_once('.').unwrap_or((input, ""));
         let width = self.digits();
         if fraction.len() > width

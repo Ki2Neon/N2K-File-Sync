@@ -396,7 +396,7 @@ fn pre_delta_040_resume_uses_original_wire_then_modern_peers_reconcile_in_full()
     {
         let stream = lan::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port), false)?;
         let control = Control::default();
-        control.attach(&stream)?;
+        let stream = control.attach(stream)?;
         let mut session = guest
             .connect_peer(stream, Link::Lan, &host.id, &control)?
             .authenticate(&host.id)?;

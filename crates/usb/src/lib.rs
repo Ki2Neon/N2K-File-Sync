@@ -20,7 +20,7 @@ mod host;
 #[cfg(target_os = "android")]
 pub use accessory::from_fd;
 #[cfg(not(target_os = "android"))]
-pub use host::{DeviceInfo, devices, open, open_auto};
+pub use host::{DeviceInfo, devices, open, open_auto, open_identified};
 
 // The Android gadget driver can discard the tail of a short application
 // read. Both peers always receive an entire USB transfer, even if rustls
@@ -134,6 +134,7 @@ pub struct UsbStream {
     pos: usize,
     failed: bool,
     read_state: ReadState,
+    first_reply: Duration,
     #[cfg(any(target_os = "android", test))]
     read_ahead: Option<Arc<AtomicBool>>,
 }
@@ -147,6 +148,7 @@ impl UsbStream {
             pos: 0,
             failed: false,
             read_state: ReadState::Initial,
+            first_reply: IDLE,
             #[cfg(any(target_os = "android", test))]
             read_ahead: None,
         }
@@ -158,6 +160,12 @@ impl UsbStream {
     #[cfg(any(target_os = "android", test))]
     pub fn read_ahead_when(&mut self, enabled: Arc<AtomicBool>) {
         self.read_ahead = Some(enabled);
+    }
+
+    /// Bound only the first read of a client handshake when LAN fallback
+    /// is possible. Human confirmation and data transfers retain normal timeouts.
+    pub fn first_response_timeout(&mut self, limit: Duration) {
+        self.first_reply = limit.min(IDLE);
     }
 
     /// Allow an idle, attached peer to initiate a session at any time.
@@ -192,7 +200,15 @@ impl Read for UsbStream {
             self.pos += n;
             return Ok(n);
         }
-        let since = (self.read_state != ReadState::WaitingForPeer).then(Instant::now);
+        let since = match self.read_state {
+            ReadState::Initial => Some(
+                Instant::now()
+                    .checked_sub(IDLE - self.first_reply)
+                    .unwrap_or_else(Instant::now),
+            ),
+            ReadState::WaitingForPeer => None,
+            ReadState::Connected => Some(Instant::now()),
+        };
         self.read_state = ReadState::Connected;
         let packet = self
             .io

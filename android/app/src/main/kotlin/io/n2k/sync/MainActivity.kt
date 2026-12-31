@@ -41,8 +41,14 @@ class MainActivity : WryActivity() {
     }
     @Volatile private var resumed = false
     private var pendingResident: Boolean? = null
+    private val clips = ClipboardBridge(this)
+    private external fun nativeResident(): Boolean
+    fun shareClip() = runOnUiThread { clips.share() }
+    fun sendClipFolder() = runOnUiThread { clips.sendFolder() }
+    fun saveClip() = runOnUiThread { clips.save() }
     private var view: WebView? = null
-    private var dark = false
+    internal var dark = false
+        private set
     private val selectFolder = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val intent = result.data?.takeIf { result.resultCode == RESULT_OK }
         device.folderResult(intent?.data, intent?.flags ?: 0)
@@ -89,6 +95,7 @@ class MainActivity : WryActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         nativeInit()
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) clips.intent(intent)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         applyTheme()
         ContextCompat.registerReceiver(this, receiver, IntentFilter().apply {
@@ -160,6 +167,7 @@ class MainActivity : WryActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        clips.focus(hasFocus)
         if (hasFocus) wakeRenderer()
     }
 
@@ -173,12 +181,14 @@ class MainActivity : WryActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        clips.intent(intent)
         if (intent.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED && device.accessory() != null) {
             nativeEvent(ATTACHED)
         }
     }
 
     override fun onDestroy() {
+        clips.focus(false)
         unregisterReceiver(receiver)
         ScannerBridge.usbPermissionPending = false
         val old = view
@@ -206,6 +216,9 @@ class MainActivity : WryActivity() {
     }
 
     fun setResident(enabled: Boolean) = runOnUiThread {
+        // A stale UI callback can outlive a stop from the notification.
+        pendingResident = null
+        if (isDestroyed || enabled != nativeResident()) return@runOnUiThread
         pendingResident = if (resumed) null else enabled
         if (isDestroyed || (enabled && !resumed)) return@runOnUiThread
         SyncService.setEnabled(this, enabled)

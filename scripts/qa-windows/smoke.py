@@ -17,7 +17,7 @@ if sys.platform != "win32" or not __debug__:
 sys.dont_write_bytecode = True
 from desktop import Desktop
 
-START_CHOICES = ["ファイルを同期", "フォルダーを同期", "スマホから受け取る", "PC から受け取る"]
+START_CHOICES = ["ファイル同期", "バックアップ", "クリップボード", "受け取る"]
 
 
 def workspace():
@@ -105,15 +105,15 @@ def expect_copies(source, destination, names, timeout=45):
 
 
 def enroll(host, guest, check_qr=False):
-    host.click("作業資料", "機器を追加")
+    host.click("作業資料", "機器を追加", "機器を選ぶ")
     if check_qr:
         host.click("QR コードを表示")
         assert host.ui("qr")
-        host.click("キャンセル", "機器を追加")
+        host.click("キャンセル", "機器を追加", "機器を選ぶ")
     host.click("PC とコード", "コードを表示")
     code = host.ui("code")
     assert re.fullmatch("[A-Z0-9]{4} [A-Z0-9]{4}", code)
-    guest.click("作業資料", "機器を追加", "相手から受け取る", "PC とコード")
+    guest.click("作業資料", "機器を追加", "相手から受け取る", "機器を選ぶ", "PC とコード")
     assert not guest.ui("setup")["filters"] and guest.ui("setup")["direction"] is None
     guest.ui("enter", code)
     for src, dst in [(host, guest), (guest, host)]:
@@ -151,6 +151,9 @@ def smoke(a, b):
             assert a.ui("machines") == ["QA-B"]
             a.click("QA-B", "作業資料", "戻る", "戻る")
             assert a.ui("machines") == ["QA-B"]
+        if filename == "settings":
+            widths = a.ui("setup-layout", "theme")
+            assert all(not failures for failures in widths.values()), widths
         if filename == "history":
             rows = a.ui("history")
             assert rows and all(r["height"] < 65 and not r["overflow"] for r in rows), rows
@@ -196,22 +199,28 @@ def picker(stack, directory):
         assert app.ui("home")["targets"] == 0
         assert app.ui("setup")["actions"] == START_CHOICES
     sender.ui("shot", "start")
-    sender.ui("click", "フォルダーを同期")
+    sender.ui("click", "ファイル同期")
+    sender.ui("click", "フォルダー")
     sender.pick(folder)
     sender.ui("click", "閉じる")
     assert sender.ui("home")["targets"] == 0
-    sender.ui("click", "フォルダーを同期")
+    sender.ui("click", "ファイル同期")
+    sender.ui("click", "フォルダー")
     sender.pick()
-    sender.ui("click", "ファイルを同期")
+    sender.ui("click", "ファイル同期")
+    sender.ui("click", "ファイル")
     sender.pick(note)
-    sender.ui("click", "PC とコード")
+    sender.ui("click", "除外設定")
     setup = sender.ui("setup")
     assert setup["filters"] == [[".gitignore を適用", "false"], [".git を除外", "false"]], setup
     assert setup["direction"] == "both" and setup["priority"] == "この端末を優先", setup
     sender.ui("click", "相手を優先")
     assert sender.ui("setup")["priority"] == "相手を優先"
     sender.ui("shot", "priority")
+    sender.ui("click", "機器を選ぶ")
+    sender.ui("click", "PC とコード")
     sender.ui("click", "コードを表示")
+    receiver.ui("click", "受け取る")
     receiver.ui("click", "PC から受け取る")
     receiver.ui("enter", sender.ui("code"))
     deadline = time.monotonic() + 10
@@ -288,6 +297,7 @@ def changes(stack, directory):
 
     # Both isolated processes use the same loopback port. Close the phone
     # invitation before the other PC starts listening for a code.
+    select("受け取る")
     select("スマホから受け取る")
     select("QR コードを表示")
     assert receiver.ui("qr")
@@ -295,7 +305,8 @@ def changes(stack, directory):
     assert receiver.ui("home")["targets"] == 0 and not read().get("targets")
     host.click("設定", "変更時にすぐ同期")
     assert json.loads(host.settings.read_text(encoding="utf-8"))["instant"]
-    host.click("同期", "作業資料", "機器を追加", "PC とコード", ".gitignore を適用", ".git を除外", "コードを表示")
+    host.click("同期", "作業資料", "機器を追加", "除外設定", ".gitignore を適用", ".git を除外", "機器を選ぶ", "PC とコード", "コードを表示")
+    select("受け取る")
     select("PC から受け取る")
     assert not receiver.ui("setup")["filters"]
     receiver.ui("enter", host.ui("code").replace(" ", ""))
@@ -368,10 +379,10 @@ def one_way(sender, receiver):
     port = test_port()
     sender.start(port)
     receiver.start(port)
-    sender.click("作業資料", "機器を追加", "PC とコード", ".gitignore を適用", "相手を優先")
+    sender.click("作業資料", "機器を追加", "除外設定", ".gitignore を適用", "相手を優先")
     assert sender.ui("send-only") == "send"
-    sender.click("コードを表示")
-    receiver.click("作業資料", "機器を追加", "相手から受け取る", "PC とコード")
+    sender.click("機器を選ぶ", "PC とコード", "コードを表示")
+    receiver.click("作業資料", "機器を追加", "相手から受け取る", "機器を選ぶ", "PC とコード")
     receiver.ui("enter", sender.ui("code"))
     expect_copies(sender, receiver, ["site/readme.txt", "a.bin"])
     assert not (receiver.docs / "site/build.local").exists()
@@ -407,7 +418,7 @@ def limits(sender, receiver):
     port = test_port()
     sender.start(port)
     receiver.start(port)
-    sender.click("作業資料", "機器を追加", "PC とコード")
+    sender.click("作業資料", "機器を追加")
     assert "summary" not in sender.ui("limits")
     assert sender.ui("send-only") == "send"
     sender.click("直近の日数", "直近の容量")
@@ -426,8 +437,8 @@ def limits(sender, receiver):
     state = sender.ui("limits")
     assert state["unit"] == "MB" and state["controls"] == 2 and not state["blocked"], state
     sender.ui("shot", "source-limits")
-    sender.click("コードを表示")
-    receiver.click("追加", "PC から受け取る")
+    sender.click("機器を選ぶ", "PC とコード", "コードを表示")
+    receiver.click("追加", "受け取る", "PC から受け取る")
     receiver.ui("enter", sender.ui("code"))
     deadline = time.monotonic() + 12
     while "keep" not in (state := receiver.ui("limits")):
@@ -581,9 +592,114 @@ def compact(stack, directory):
     print("Compact history and detail verification passed", flush=True)
 
 
+def sharing(sender, receiver):
+    """Exercise new grants, restart, explicit cleanup consent and transport policies."""
+    port = test_port()
+    for app in (sender, receiver):
+        app.start(port)
+    enroll(sender, receiver)
+
+    def targets(app):
+        return json.loads(app.settings.read_text(encoding="utf-8"))["targets"]
+
+    def wait_for(condition, reason):
+        end = time.monotonic() + 25
+        while time.monotonic() < end:
+            if condition():
+                return
+            time.sleep(0.2)
+        raise AssertionError(reason)
+
+    def layout(app, stage):
+        widths = app.ui("setup-layout", stage)
+        assert all(not failures for failures in widths.values()), (stage, widths)
+
+    def clip(app):
+        return next((t for t in targets(app) if "Clipboard" in t.get("sharing", {})), None)
+
+    def accept():
+        receiver.click("追加", "受け取る", "QA-A", "この機器から受け取る")
+
+    try:
+        # No host clipboard access. Test instances use an isolated state
+        # directory, and the Windows adapter never subscribes in this mode.
+        sender.click("戻る", "追加", "クリップボード", "送信のみ", "フォルダー")
+        layout(sender, "clip")
+        sender.ui("shot", "clip-options")
+        sender.click("機器を選ぶ", "QA-B")
+        layout(sender, "known")
+        sender.ui("shot", "known")
+        sender.click("登録を依頼")
+        receiver.click("戻る")
+        accept()
+        wait_for(lambda: "この設定で許可" in (receiver.ui("detail") or ""), "Clipboard consent missing")
+        layout(receiver, "allow")
+        receiver.ui("shot", "clip-consent")
+        receiver.click("この設定で許可")
+        wait_for(lambda: all(clip(a) and clip(a)["devices"][0].get("last")
+                             for a in (sender, receiver)), "Clipboard link did not finish")
+        tx, rx = (clip(a)["sharing"]["Clipboard"] for a in (sender, receiver))
+        assert tx["send"] and not tx["receive"] and not rx["send"] and rx["receive"], (tx, rx)
+        assert tx["kinds"] == rx["kinds"] == 15
+        assert tx["exclude_private"] and tx["filters"] == 31
+        assert sender.bindings()[0]["grant"] != clip(sender)["devices"][0]["grant"]
+        sender.ui("shot", "clip-linked")
+        sender.click("一時停止")
+        assert not clip(sender)["enabled"]
+        sender.stop()
+        sender.start(port)
+        assert not clip(sender)["enabled"] and sender.bindings()[0]["enabled"]
+        sender.click("クリップボード", "再開")
+        assert clip(sender)["enabled"]
+        sender.click("戻る")
+
+        source = sender.directory / "files" / "album"
+        archive = receiver.directory / "files" / "archive"
+        source.mkdir()
+        archive.mkdir()
+        old = source / "photo.jpg"
+        old.write_bytes(b"photo, original")
+        (archive / "photo.jpg").write_bytes(b"another version")
+        then = time.time() - 31 * 86400
+        os.utime(old, (then, then))
+        (source / "today.jpg").write_bytes(b"new photo")
+        sender.click("追加", "バックアップ", "フォルダー")
+        sender.pick(source)
+        sender.click("転送後に元の容量を空ける", "削除候補を確認")
+        wait_for(lambda: "1 件" in (sender.ui("detail") or ""), "Preview did not count old files")
+        assert old.exists()
+        layout(sender, "backup")
+        sender.ui("shot", "preview")
+        sender.click("初回と今後の自動削除を許可", "機器を選ぶ", "QA-B", "登録を依頼")
+        receiver.click("戻る")
+        accept()
+        receiver.click("保存先を指定")
+        receiver.pick(archive)
+        wait_for(lambda: not old.exists(), "Verified backup did not release source")
+        assert (archive / "photo.jpg").read_bytes() == b"another version"
+        copies = list(archive.glob("photo (n2k-backup-*.jpg"))
+        assert len(copies) == 1 and copies[0].read_bytes() == b"photo, original"
+        assert (source / "today.jpg").read_bytes() == (archive / "today.jpg").read_bytes()
+        sender.ui("shot", "backup-linked")
+        sender.click("設定", "初期通信と同期", "指定 LAN のみ")
+        layout(sender, "policy")
+        sender.ui("shot", "network")
+        sender.click("LAN のみ", "保存")
+        prefs = json.loads(sender.settings.read_text(encoding="utf-8"))
+        assert prefs["default_route"] == "Lan" and set(prefs["routes"].values()) == {"Auto"}
+        assert not sender.ui("errors") and not receiver.ui("errors")
+    except BaseException:
+        for app in (sender, receiver):
+            if app.running():
+                app.ui("shot", "failure")
+        raise
+    print("Known peer, separate clipboard grant, persistent pause, backup cleanup and routing passed")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--sharing", action="store_true", help="clipboard grants, backup and transport settings")
     group.add_argument("--bridge", action="store_true", help="run the three-device relay scenario")
     group.add_argument("--picker", action="store_true", help="exercise the Windows file dialogs")
     group.add_argument("--changes", action="store_true", help="receive, filter, watch and change destinations")
@@ -604,7 +720,9 @@ if __name__ == "__main__":
             sys.exit(0)
         a = Device(stack, directory, "a", extra_targets=not (args.bridge or args.one_way or args.limits))
         b = Device(stack, directory, "b")
-        if args.bridge:
+        if args.sharing:
+            sharing(a, b)
+        elif args.bridge:
             bridge(a, b, Device(stack, directory, "c"))
         elif args.one_way:
             one_way(a, b)

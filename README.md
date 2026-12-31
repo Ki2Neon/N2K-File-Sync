@@ -1,8 +1,8 @@
-[![N2K — PCとスマホを、直接同期。Windowsの転送状況とAndroidの同期一覧](docs/assets/preview.png)](https://ki2neon.github.io/N2K-File-Sync/)
+[![N2K — PCとスマホを、直接同期。Windowsの登録依頼とAndroidのバックアップ設定](docs/assets/preview.png)](https://ki2neon.github.io/N2K-File-Sync/)
 
 <div align="center">
 
-**[操作画面を見る](https://ki2neon.github.io/N2K-File-Sync/)　・　[同期デモを試す](https://ki2neon.github.io/N2K-File-Sync/#demo)　・　[使い方](#同期を始める)　・　[リリースノート](https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.6.1)**
+**[操作画面を見る](https://ki2neon.github.io/N2K-File-Sync/)　・　[同期デモを試す](https://ki2neon.github.io/N2K-File-Sync/#demo)　・　[使い方](#同期を始める)　・　[リリースノート](https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.6.2)**
 
 </div>
 
@@ -10,14 +10,16 @@
 
 Windows と Android の端末間でファイルやクリップボードを同期する。写真を別の端末にバックアップして、元の端末の容量も空けられる。アカウントやクラウドは不要。
 
-> **0.6.1 の新機能**　Android で N2K の画面を開かずに[クリップボードから貼り付け](#クリップボード)ができる。Windows・Android ともに[通知](#通知)を種類ごとに設定できる。
+> **0.6.2 の新機能**　登録済みの機器から届いた[登録依頼](https://ki2neon.github.io/N2K-File-Sync/#notifications)を、OS 通知とアプリ内の両方で確認できる。通知を開いただけで共有は始まらない。
+>
+> **ブラウザーで試す**　[クリップボードの貼り付け例](https://ki2neon.github.io/N2K-File-Sync/#clipboard) ・ [バックアップの削除候補を試算](https://ki2neon.github.io/N2K-File-Sync/#backup)
 
 | ダウンロード | 動作条件 |
 | --- | --- |
-| **[Windows 0.6.1 インストーラー](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.1/N2K-0.6.1-x64-Setup.exe)** ・ [単体版 EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.1/n2k.exe) | x64、[WebView2 Runtime](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/) と [Visual C++ ランタイム x64](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist) |
-| **[Android 0.6.1 APK](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.1/N2K-0.6.1-Android.apk)** | Android 11 以降、arm64-v8a または x86_64 |
+| **[Windows 0.6.2 インストーラー](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-x64-Setup.exe)** ・ [単体版 EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/n2k.exe) | x64、[WebView2 Runtime](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/) と [Visual C++ ランタイム x64](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist) |
+| **[Android 0.6.2 APK](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-Android.apk)** | Android 11 以降、arm64-v8a または x86_64 |
 
-[Windows・Android の SHA-256](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.1/SHA256SUMS.txt) ・ [検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)
+[Windows・Android の SHA-256](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/SHA256SUMS.txt) ・ [検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)
 
 Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開発用の local 版からは上書きできない。** 0.4.x 以前の Android 版は、移行後の端末鍵を読み取れない。更新前に[更新時の注意](#以前の版からの更新)を確認する。
 
@@ -38,7 +40,9 @@ Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開�
 
 ## 以前の版からの更新
 
-**0.6.0 からは登録を維持したまま更新できる。** Android では許可済みのクリップボード受信をロック中も自動で反映する。手動に切り替えるには[自動コピーの設定](docs/assets/android-notifications.png)をオフにする。
+**0.6.0・0.6.1 からは登録を維持したまま更新できる。** 登録依頼を通知で受け取るには両端を 0.6.2 以降に更新する。
+
+Android では許可済みのクリップボード受信をロック中も自動で反映する。手動に切り替えるには[自動コピーの設定](docs/assets/android-notifications.png)をオフにする。
 
 **新規登録の前に両方の端末を 0.6.0 以降に更新する。** PC 同士のコード登録とスマホの QR 登録の両方が対象。0.4.x・0.5.x で登録済みの機器は登録し直す必要がない。既存の通信経路は引き継ぎ、新しい共有は両端で許可する。片方が 0.4.x の間も手動・定期同期は使えるが、LAN で変更をすぐに通知するには両端の更新が必要。
 
@@ -67,7 +71,14 @@ Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開�
 | コピーした内容を渡す | クリップボード | 接続中の新しいコピーだけを送受信 |
 | 相手が設定する共有に参加する | 受け取る | 相手と内容を確認し、保存場所またはクリップボードの許可を選ぶ |
 
-**登録済みの機器**なら、送信側で対象を指定し「機器を選ぶ」→ 相手 →「登録を依頼」。相手側は「受け取る」→ 登録済みの相手 →「この機器から受け取る」。両端に残る登録と端末鍵で照合するので、QR やコードの再入力は不要。新しい共有ごとに許可を分ける。ファイルの登録だけでクリップボードの読み書きが有効になることはない。
+**登録済みの機器**では、両端に残る登録と端末鍵を使う。QR コードや英数字の再入力は不要。
+
+1. 両端で自動同期をオンにし、共通の登録を少なくとも 1 件有効にする。
+2. 送信側で対象を指定し、「機器を選ぶ」→ 相手 →「登録を依頼」を選ぶ。
+3. 受信側の OS 通知から N2K を開く。アプリ内ではどのタブでも[画面上部の登録依頼](docs/assets/windows-request.png)から機器名と種類を確認できる。
+4. 「内容を確認」から保存先またはクリップボードの設定を選ぶ。共有ごとに許可が必要。ファイルの登録だけでクリップボードの読み書きは有効にならない。
+
+依頼の有効期限は 3 分。× はその依頼の表示だけを閉じる。通知を閉じたときや旧版の相手とは「受け取る」→ 登録済みの相手 →「この機器から受け取る」からも確認できる。
 
 **新しい機器**なら両端を更新し、次の方法で登録する。既存のファイル同期は元の登録・鍵・履歴・経路を引き継ぐ。
 
@@ -111,7 +122,7 @@ Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開�
 
 1. 写真などがたまる端末で「バックアップ」→「フォルダー」または「ファイル」を選ぶ。
 2. 元の容量を空けたい場合は「転送後に元の容量を空ける」をオンにする。保持期間はファイルの**最終更新**からの日数で、初期値は 30 日。1 日を 24 時間として扱う。
-3. 「削除候補を確認」で現在の件数とサイズを確認し「初回と今後の自動削除を許可」にチェックする。**古い写真は初回転送直後から削除対象になる。** 先に保存先をすべて追加してから、詳細画面で有効にすることもできる。
+3. [「削除候補を確認」](docs/assets/android-backup.png)で現在の件数とサイズを確認し「初回と今後の自動削除を許可」にチェックする。**古い写真は初回転送直後から削除対象になる。** 先に保存先をすべて追加してから、詳細画面で有効にすることもできる。
 4. 相手の保存先を選ぶと、日付にかかわらず全ファイルをバックアップする。履歴で解放した容量、件数と保護理由を確認する。
 
 保存先では同じパス・同じ内容を再利用する。同名で内容が異なるファイルは `n2k-backup-` 付きの別名で残す。元での削除を保存先へ伝えず、フォルダー、更新日時が不明なファイル、競合コピーは元に残す。保存先の自動整理は行わない。
@@ -120,7 +131,7 @@ Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開�
 
 ### クリップボード
 
-- [「クリップボード」の設定画面](docs/assets/windows-clipboard.png)で双方向・送信のみ・受信のみを選ぶ。最初はテキストだけが対象。URL はテキスト、画像・動画・音声はメディア、それ以外はファイル。フォルダーは選択した種類だけを階層ごと送る。両端が許可した方向と種類の組み合わせが有効。両端の設定が異なる場合は、項目詳細の「同期する機器」に共通の設定を表示する。
+- 「クリップボード」の設定画面（[Windows](docs/assets/windows-clipboard.png) ・ [Android](docs/assets/android-clipboard.png)）で双方向・送信のみ・受信のみを選ぶ。最初はテキストだけが対象。URL はテキスト、画像・動画・音声はメディア、それ以外はファイル。フォルダーは選択した種類だけを階層ごと送る。両端が許可した方向と種類の組み合わせが有効。両端の設定が異なる場合は、項目詳細の「同期する機器」に共通の設定を表示する。
 - 両端で自動同期をオンにする。接続前のコピーや過去の履歴を送り直さず、受信した内容は送り返さない。
 - **受信**　Windows はタスクトレイで、Android は常駐サービスで受信し、N2K の画面を開かずに貼り付けられる。テキストや画像は対応アプリ、ファイルやフォルダーは対応ファイラーで貼り付ける。
 - **Android の自動コピー**　初期設定では許可した種類をロック中も受信完了時にコピーする。ほかのアプリでコピーした内容を上書きしたくない場合は「設定」→「クリップボード」→「受信した内容を自動でコピー」をオフにする。受信通知か「同期」画面で「コピー」を押す。手動でテキストをコピーする場合は、接続が続いている間に受信から 2 分以内に行う。
@@ -181,7 +192,7 @@ Android を経由して紹介された PC 間の直接接続は、日数・容�
 
 ### 通知
 
-[「設定」→「通知」](docs/assets/android-notifications.png)では、接続状況、転送進捗、クリップボード受信、転送の確認依頼、個人情報・機密情報の除外、エラーを端末ごとにオン・オフできる。初期値はすべてオン。通知を消しても同期方向、対象の種類、確認容量や除外条件は変わらない。確認通知がオフなら、アプリ内か相手の端末で許可する。
+[「設定」→「通知」](docs/assets/android-notifications.png)では、接続状況、転送進捗、登録依頼、クリップボード受信、転送の確認依頼、個人情報・機密情報の除外、エラーを端末ごとにオン・オフできる。初期値はすべてオン。登録依頼の OS 通知をオフにしても、アプリ内では確認できる。通知を消しても同期方向、対象の種類、確認容量や除外条件は変わらない。確認通知がオフなら、アプリ内か相手の端末で許可する。
 
 Windows ではタスクトレイと転送通知、Android では常駐通知で進捗を確認できる。Android 16 以降の対応端末では、手動転送中に [Live Updates](https://developer.android.com/develop/ui/views/notifications/live-update) を要求する。許可や OS の条件を満たさない場合と自動同期中は通常の通知を使う。自動同期がオンなら完了後に待受通知に戻る。オフのときは手動同期の接続待ちから一時的にサービスを起動し、完了・中止時に通知を消して停止する。自動同期の設定は変わらない。
 
@@ -269,7 +280,7 @@ rustup target add aarch64-linux-android x86_64-linux-android
 ~~~
 
 - Android 版だけを作るには `.\scripts\android.ps1 -Abi all -Variant local` を実行する。ファイル名のバージョンには Gradle の `versionName` を使う。
-- `-Abi arm64-v8a` または `-Abi x86_64` を指定した場合は、`n2k-0.6.1-arm64-v8a-local.apk` のように対象の CPU もファイル名に入る。
+- `-Abi arm64-v8a` または `-Abi x86_64` を指定した場合は、`n2k-0.6.2-arm64-v8a-local.apk` のように対象の CPU もファイル名に入る。
 - `-Variant debug` は開発用。`-Variant release` は未署名 APK。GitHub Releases の APK は両 CPU を含む release ビルドをローカルで配布用の鍵で署名したもの。
 - [Dioxus 画面・接続制御](crates/app/src) と [Android の権限・USB 連携](android/app/src/main/kotlin/io/n2k/sync/MainActivity.kt) を含む。Android のビルドスクリプトが Wry の Kotlin コードと Rust の共有ライブラリを生成してから Gradle を実行する。
 

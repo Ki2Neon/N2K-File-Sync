@@ -21,6 +21,7 @@ document.addEventListener("keydown", event => {
 const screens = document.querySelectorAll("[data-screen]");
 const descriptions = {
   sync: "同期対象と進捗",
+  request: "登録依頼の表示",
   devices: "登録した機器",
   history: "ファイルの送受信履歴",
   dark: "ダークテーマの同期一覧",
@@ -31,12 +32,103 @@ for (const button of screens) {
     for (const [selector, platform] of [[".computer", "windows"], [".mobile", "android"]]) {
       const img = $(selector + " img");
       const view = button.dataset.screen;
-      img.src = "assets/" + platform + "-" + view + ".png";
-      img.alt = (platform === "windows" ? "Windows" : "Android") + "版の" + descriptions[view];
-      img.style.background = view === "dark" ? "#111419" : "";
+      const settings = view === "request" && platform === "android";
+      img.src = "assets/" + platform + "-" + (settings ? "notifications" : view) + ".png";
+      img.alt = settings ? "Android版の通知設定" :
+        (platform === "windows" ? "Windows" : "Android") + "版の" + descriptions[view];
+      img.style.background = view === "dark" || (view === "request" && !settings) ? "#111419" : "";
     }
   };
 }
+
+// Keep deep links and keyboard navigation usable. Without JS all three
+// articles and the original screenshots remain available.
+const featureTabs = [...document.querySelectorAll(".feature-switch a")];
+const featureList = $(".feature-switch");
+featureList.setAttribute("role", "tablist");
+for (const tab of featureTabs) {
+  const panel = $(tab.hash);
+  tab.setAttribute("role", "tab");
+  tab.setAttribute("aria-controls", panel.id);
+  panel.setAttribute("role", "tabpanel");
+  panel.tabIndex = 0;
+  panel.setAttribute("aria-labelledby", tab.id);
+  tab.addEventListener("click", event => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    selectFeature(tab);
+    history.replaceState(null, "", tab.hash);
+  });
+}
+function selectFeature(active) {
+  for (const tab of featureTabs) {
+    const selected = active === tab;
+    tab.tabIndex = selected ? 0 : -1;
+    tab.setAttribute("aria-selected", String(selected));
+    $(tab.hash).hidden = !selected;
+  }
+}
+function showLinkedFeature() {
+  const active = featureTabs.find(tab => tab.hash === location.hash);
+  if (active) {
+    selectFeature(active);
+    featureList.scrollIntoView({ block: "start" });
+  }
+}
+selectFeature(featureTabs.find(tab => tab.hash === location.hash) || featureTabs[0]);
+window.addEventListener("hashchange", showLinkedFeature);
+featureList.addEventListener("keydown", event => {
+  const index = featureTabs.indexOf(event.target);
+  if (event.key === " " && index >= 0) {
+    event.preventDefault();
+    featureTabs[index].click();
+    return;
+  }
+  const offsets = { ArrowLeft: -1, ArrowRight: 1, Home: -index, End: featureTabs.length - index - 1 };
+  if (index < 0 || offsets[event.key] === undefined) return;
+  event.preventDefault();
+  const next = featureTabs[(index + offsets[event.key] + featureTabs.length) % featureTabs.length];
+  next.focus();
+  next.click();
+});
+
+// Synthetic examples only. This page never reads files or the clipboard.
+const examples = {
+  text: ["リンクをコピー → メモに貼り付け", "URLもテキストとして送る。接続する前にコピーした内容は送らない。"],
+  media: ["写真をコピー → チャットに貼り付け", "画像・動画・音声が対象。対応するアプリの入力欄に貼り付けられる。"],
+  file: ["PDFをコピー → ファイラーに貼り付け", "初期設定では100 MB以上で転送前に確認。Androidではロック解除後に通知から許可できる。"],
+  folder: ["旅行フォルダー → 階層ごと貼り付け", "選んだ種類だけを転送。フォルダーに対応しないアプリには、通知でZIPに切り替えて渡せる。"],
+};
+const kinds = document.querySelectorAll("[data-kind]");
+function showExample(active) {
+  const [title, detail] = examples[active.dataset.kind];
+  for (const kind of kinds) kind.setAttribute("aria-pressed", String(kind === active));
+  $(".paste-result strong").textContent = title;
+  $(".paste-result p").textContent = detail;
+}
+for (const kind of kinds) kind.onclick = () => showExample(kind);
+showExample(kinds[0]);
+$(".clip-try").hidden = false;
+
+// Last modified (in days) and file size (in tenths of a MiB).
+const photos = [[1, 32], [6, 38], [12, 42], [23, 33], [32, 47], [42, 36], [59, 36], [87, 35]];
+function updateBackup() {
+  const days = $("#retain").valueAsNumber;
+  const saved = $("#all-saved").checked;
+  const candidates = photos.filter(([age]) => saved && age > days);
+  const total = candidates.reduce((sum, [, size]) => sum + size, 0);
+  const remaining = photos.length - candidates.length;
+  $("#retention").textContent = days + " 日";
+  $("#retain").setAttribute("aria-valuetext", days + " 日");
+  $(".retained-bar").style.setProperty("--kept", remaining / photos.length * 100 + "%");
+  $(".space-result span").textContent = "元に残す " + remaining + " 件";
+  $(".space-result strong").textContent = saved
+    ? "削除候補 " + candidates.length + " 件 · " + (total / 10).toFixed(1) + " MiB"
+    : "確認待ち · 削除なし";
+}
+$(".backup-try").addEventListener("input", updateBackup);
+updateBackup();
+$(".backup-try").hidden = false;
 
 const dialog = $("#zoom");
 for (const button of document.querySelectorAll("[data-zoom]")) {

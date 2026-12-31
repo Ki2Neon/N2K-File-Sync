@@ -151,6 +151,7 @@ async function execute() {
       editable: document.querySelectorAll(".target-settings .toggle").length,
     }));
     case "machines": return evaluate(() => [...document.querySelectorAll(".machine strong")].map(e => e.innerText));
+    case "incoming": return evaluate(() => document.querySelector(".registration-banner")?.innerText || "");
     case "notices": return evaluate(() => {
       const panel = document.querySelector(".notification-settings");
       const states = [...panel.querySelectorAll('button[role="switch"]')].map(el =>
@@ -160,8 +161,9 @@ async function execute() {
     });
     case "setup-layout": {
       const target = value === "theme" ? ".preference.theme" :
+        value === "incoming" ? ".registration-banner" :
         value === "notices" ? ".notification-settings" : ".dialog";
-      if (!["clip", "allow", "known", "backup", "policy", "theme", "notices"].includes(value) ||
+      if (!["clip", "allow", "known", "backup", "policy", "theme", "notices", "incoming"].includes(value) ||
           await evaluate(selector => !document.querySelector(selector) ||
             !!document.querySelector(".qr,.code.output,input.code"), target)) {
         throw Error("Expected a non-secret settings panel");

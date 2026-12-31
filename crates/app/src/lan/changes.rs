@@ -74,6 +74,12 @@ pub struct Subscriptions {
 }
 
 impl Subscriptions {
+    pub(crate) fn has_subscriber(&self, grant: &str) -> bool {
+        self.active
+            .get(grant)
+            .is_some_and(|s| s.valid_until > Instant::now())
+    }
+
     pub(super) fn allowed(&self, ip: Ipv4Addr) -> bool {
         (self.policies.is_empty() && self.invite.is_none())
             || self.invite.as_ref().is_some_and(|p| p.permits(ip))

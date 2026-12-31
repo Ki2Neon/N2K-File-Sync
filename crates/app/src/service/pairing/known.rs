@@ -6,10 +6,56 @@ pub(in crate::service) struct Known {
     pub(in crate::service) binding: Binding,
     candidates: Vec<Binding>,
     source: Option<PairTarget>,
+    proposal: Option<Proposal>,
+    next_hint: Instant,
+    pub(super) review_until: Option<Instant>,
 }
 
 impl Known {
-    fn live(prefs: &Settings, expected: &Binding) -> bool {
+    pub(super) fn notice(&self, expires: Instant) -> Option<(Proposal, u16)> {
+        self.source.as_ref()?;
+        let seconds = expires.saturating_duration_since(Instant::now()).as_secs();
+        if seconds == 0 {
+            return None;
+        }
+        Some((self.proposal.clone()?, seconds as u16))
+    }
+
+    pub(in crate::service) fn hint(
+        &mut self,
+        prefs: &Settings,
+        subscriptions: &lan::Subscriptions,
+        now: Instant,
+    ) -> Option<String> {
+        if self.source.is_none() || now < self.next_hint || !prefs.resident {
+            return None;
+        }
+        let grant = self
+            .candidates
+            .iter()
+            .find(|b| {
+                b.host
+                    && prefs.route(b).lan()
+                    && subscriptions.has_subscriber(&b.grant)
+                    && prefs
+                        .targets
+                        .iter()
+                        .filter(|t| t.enabled)
+                        .filter_map(|t| t.binding(&b.peer))
+                        .any(|current| {
+                            current.host
+                                && current.available()
+                                && current.grant == b.grant
+                                && current.via == b.via
+                        })
+            })?
+            .grant
+            .clone();
+        self.next_hint = now + SECOND * 8;
+        Some(grant)
+    }
+
+    pub(super) fn live(prefs: &Settings, expected: &Binding) -> bool {
         prefs
             .targets
             .iter()
@@ -55,7 +101,16 @@ impl Inner {
 }
 
 impl Engine {
-    pub fn attach_item(self: &Arc<Self>, peer: &str, mut source: Option<PairTarget>) -> Result<()> {
+    pub fn attach_item(self: &Arc<Self>, peer: &str, source: Option<PairTarget>) -> Result<()> {
+        self.start_known(peer, source, None)
+    }
+
+    pub(super) fn start_known(
+        self: &Arc<Self>,
+        peer: &str,
+        mut source: Option<PairTarget>,
+        answer: Option<(Proposal, String)>,
+    ) -> Result<()> {
         let prefs = self.settings();
         if let Some(t) = &mut source {
             ensure!(
@@ -83,6 +138,9 @@ impl Engine {
             .filter_map(|t| t.binding(peer))
             .filter(|b| {
                 !b.via.as_ref().is_some_and(|v| v.restricted)
+                    && answer
+                        .as_ref()
+                        .is_none_or(|(_, grant)| b.grant == *grant && b.available())
                     && (prefs.route(b).lan() || prefs.usb(b))
             })
             .cloned()
@@ -93,11 +151,22 @@ impl Engine {
             .context("登録した機器と通信経路を確認する")?
             .clone();
         let prompt = if source.is_some() {
-            "「受け取る」でこの端末を選ぶ"
+            "登録依頼を確認するか、「受け取る」でこの端末を選ぶ"
         } else {
             "共有する項目とこの端末を選ぶ"
         };
-        let control = self.begin(None, PairView::Joining(format!("{} で{prompt}", b.name)))?;
+        let review_until = answer.as_ref().map(|_| Instant::now() + SECOND * 15);
+        let proposal = source
+            .as_ref()
+            .map(Proposal::new)
+            .transpose()?
+            .or_else(|| answer.map(|(p, _)| p));
+        let message = if source.is_none() && proposal.is_some() {
+            format!("{} の登録依頼を確認中", b.name)
+        } else {
+            format!("{} で{prompt}", b.name)
+        };
+        let control = self.begin(None, PairView::Joining(message))?;
         let sending = source.is_some();
         {
             let mut data = self.inner();
@@ -110,7 +179,11 @@ impl Engine {
                 binding: b.clone(),
                 candidates: candidates.clone(),
                 source,
+                proposal,
+                next_hint: Instant::now(),
+                review_until,
             });
+            data.status.registrations.retain(|r| r.peer() != peer);
             data.last_usb_check = None;
             self.publish();
         }
@@ -177,11 +250,32 @@ impl Engine {
         let Ok(mut session) = pending.authenticate(&b.peer) else {
             return false;
         };
+        let registration = {
+            let data = self.inner();
+            let Some(pair) = data
+                .pair
+                .as_ref()
+                .filter(|p| p.control.same(control) && !p.busy)
+            else {
+                return false;
+            };
+            let Some(known) = &pair.known else {
+                return false;
+            };
+            if sending {
+                known.notice(pair.expires)
+            } else {
+                // A banner review is bound to that particular request. An
+                // explicit manual receive also works with older senders.
+                known.proposal.clone().map(|p| (p, 0))
+            }
+        };
         if send(
             &mut session,
             &protocol::Hello::Add {
                 grant: b.grant.clone(),
                 source: sending,
+                registration,
             },
         )
         .is_err()
@@ -217,6 +311,7 @@ impl Engine {
         control: &Control,
         grant: &str,
         sending: bool,
+        registration: Option<(Proposal, u16)>,
     ) -> Result<()> {
         let (b, source) = {
             let mut data = self.inner();
@@ -235,11 +330,23 @@ impl Engine {
                 .cloned()
             else {
                 drop(data);
+                if sending
+                    && let Some(request) = registration
+                    && self.registration_notice(&session.peer().id, true, grant, addr, request)
+                {
+                    control.authorize()?;
+                }
                 return send(session, &false);
             };
             let pair = data.pair.as_mut().unwrap();
             let k = pair.known.as_mut().unwrap();
-            if k.source.is_some() == sending {
+            let received = registration.as_ref().map(|(p, _)| p);
+            let (answer, request) = if sending {
+                (k.proposal.as_ref(), received)
+            } else {
+                (received, k.proposal.as_ref())
+            };
+            if k.source.is_some() == sending || (answer.is_some() && answer != request) {
                 drop(data);
                 return send(session, &false);
             }

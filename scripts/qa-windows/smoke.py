@@ -630,9 +630,18 @@ def sharing(sender, receiver):
         sender.click("機器を選ぶ", "QA-B")
         layout(sender, "known")
         sender.ui("shot", "known")
-        sender.click("登録を依頼")
         receiver.click("戻る")
-        accept()
+        receiver.hide()
+        sender.click("登録を依頼")
+        wait_for(lambda: "登録依頼 · クリップボード" in receiver.ui("incoming"),
+                 "Registration notice missing on hidden receiver")
+        assert clip(receiver) is None
+        receiver.restore()
+        assert "QA-A" in receiver.ui("incoming")
+        layout(receiver, "incoming")
+        receiver.ui("shot", "incoming")
+        receiver.click("内容を確認")
+        assert not receiver.ui("incoming") and clip(receiver) is None
         wait_for(lambda: "この設定で許可" in (receiver.ui("detail") or ""), "Clipboard consent missing")
         layout(receiver, "allow")
         receiver.ui("shot", "clip-consent")
@@ -648,8 +657,8 @@ def sharing(sender, receiver):
         sender.click("一時停止")
         assert not clip(sender)["enabled"]
         sender.click("戻る", "設定")
-        names = ["接続状況", "転送進捗", "クリップボード受信", "転送の確認依頼", "個人情報・機密情報の除外", "エラー"]
-        flags = ["connections", "transfer", "receipt", "approval", "excluded", "error"]
+        names = ["接続状況", "転送進捗", "登録依頼", "クリップボード受信", "転送の確認依頼", "個人情報・機密情報の除外", "エラー"]
+        flags = ["connections", "transfer", "registration", "receipt", "approval", "excluded", "error"]
 
         def check_notices(app, disabled):
             expected = [[name, "false" if i < disabled else "true"] for i, name in enumerate(names)]
@@ -657,6 +666,7 @@ def sharing(sender, receiver):
 
         check_notices(sender, 0)
         layout(sender, "notices")
+        sender.ui("shot", "notifications")
         for i, label in enumerate(names, 1):
             sender.click(label)
             check_notices(sender, i)
@@ -667,7 +677,7 @@ def sharing(sender, receiver):
         sender.start(port)
         assert not clip(sender)["enabled"] and sender.bindings()[0]["enabled"]
         sender.click("設定")
-        check_notices(sender, 6)
+        check_notices(sender, len(names))
         sender.click("同期", "クリップボード", "再開")
         assert clip(sender)["enabled"]
         sender.click("戻る")
@@ -691,6 +701,7 @@ def sharing(sender, receiver):
         sender.ui("shot", "preview")
         sender.click("初回と今後の自動削除を許可", "機器を選ぶ", "QA-B", "登録を依頼")
         receiver.click("戻る")
+        wait_for(lambda: "登録依頼 · バックアップ" in receiver.ui("incoming"), "Backup notice missing")
         accept()
         receiver.click("保存先を指定")
         receiver.pick(archive)
@@ -712,7 +723,7 @@ def sharing(sender, receiver):
             if app.running():
                 app.ui("shot", "failure")
         raise
-    print("Known peer, clipboard grant, persistent pause, six notification switches, backup and routing passed")
+    print("Known peer, clipboard grant, persistent pause, incoming requests, seven notification switches, backup and routing passed")
 
 
 if __name__ == "__main__":

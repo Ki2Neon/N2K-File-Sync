@@ -91,6 +91,7 @@ fn NotificationRow(kind: NoticeKind, checked: bool) -> Element {
                 "速度・残り時間・進捗バー"
             },
         ),
+        NoticeKind::Registration => ("devices", "登録済みの機器からの依頼。アプリ内には常に表示"),
         NoticeKind::Receipt => (
             "clipboard",
             if MOBILE {
@@ -117,6 +118,42 @@ fn NotificationRow(kind: NoticeKind, checked: bool) -> Element {
             {icon(glyph)}
             span {class:"grow",strong {"{label}"} span {class:"sub","{detail}"}}
             span {class:"toggle",aria_hidden:"true",i {}}
+        }
+    }
+}
+
+#[component]
+pub(super) fn RegistrationBanner() -> Element {
+    let ui = use_context::<Ui>();
+    let status = ui.status.read();
+    let mut requests = status.registrations();
+    let Some(request) = requests.next() else {
+        return rsx! {};
+    };
+    let others = requests.count();
+    let label = request.label();
+    let name = &request.name;
+    let fingerprint = request.peer().chars().take(8).collect::<String>();
+    let review = request.clone();
+    let dismiss = request.clone();
+    rsx! {
+        div { class:"registration-banner",
+            div { class:"wrap line",
+                {icon("devices")}
+                div { class:"grow", role:"alert", aria_atomic:"true",
+                    strong { "登録依頼 · {label}" if others > 0 { "（ほか {others} 件）" } }
+                    span { class:"sub line", title:"{name} · {fingerprint}",
+                        bdi { class:"cut", "{name}" }
+                        small { "ID {fingerprint}" }
+                    }
+                }
+                button { class:"primary", disabled:*ui.busy.read(),
+                    onclick:move |_| ui.pairing(ui.engine.review_registration(&review)), "内容を確認"
+                }
+                button { class:"plain square", aria_label:"この登録依頼を非表示", title:"この依頼を非表示",
+                    onclick:move |_| ui.engine.dismiss_registration(&dismiss), {icon("close")}
+                }
+            }
         }
     }
 }

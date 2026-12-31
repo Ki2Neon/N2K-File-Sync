@@ -26,6 +26,7 @@ internal object Notices {
     const val APPROVAL = 8
     const val EXCLUDED = 16
     const val ERROR = 32
+    const val REGISTRATION = 64
     const val SYNC_CHANNEL = "sync"
     const val PROGRESS_CHANNEL = "transfer"
     private const val CLIP_CHANNEL = "clipboard"
@@ -40,7 +41,8 @@ internal object Notices {
         RECEIPT to Category(CLIP_CHANNEL, "クリップボード受信", 3),
         APPROVAL to Category("clipboard_approval", "転送の確認依頼", 4),
         EXCLUDED to Category("clipboard_excluded", "個人情報・機密情報の除外", 5),
-        ERROR to Category("sync_error", "エラー", 6)
+        ERROR to Category("sync_error", "エラー", 6),
+        REGISTRATION to Category("registration", "登録依頼", 7)
     )
 
     // Identifiers invalidate old buttons without putting authority, names,
@@ -62,7 +64,7 @@ internal object Notices {
 
     fun enabled(context: Context, kind: Int): Boolean {
         // A newly started foreground service must post before Rust has loaded.
-        val value = flags.takeIf { it >= 0 } ?: preferences(context).getInt("notice_mask", 63)
+        val value = flags.takeIf { it >= 0 } ?: preferences(context).getInt("notice_mask", 127)
         return value and kind != 0
     }
 
@@ -108,6 +110,7 @@ internal object Notices {
     fun reset(context: Context) {
         cancel(context, RECEIPT)
         cancel(context, APPROVAL)
+        cancel(context, REGISTRATION)
     }
 
     private fun action(context: Context, key: String, type: String, label: String): Notification.Action {
@@ -140,13 +143,17 @@ internal object Notices {
                 .setStyle(Notification.BigTextStyle().bigText(text))
                 .setOnlyAlertOnce(true).setAutoCancel(kind != APPROVAL)
                 .setTimeoutAfter(timeout).setContentIntent(open)
+                .apply {
+                    // Open the in-app review. A notification never grants access.
+                    if (kind == REGISTRATION) addAction(Notification.Action.Builder(null, "依頼を確認", open).build())
+                }
                 .apply(decorate).build()
             manager.notify(category.id, notification)
         }
     }
 
     fun message(context: Context, kind: Int, text: String) {
-        main.post { post(context, kind, text, 90_000) }
+        main.post { post(context, kind, text, if (kind == REGISTRATION) 180_000 else 90_000) }
     }
 
     fun approval(context: Context, token: String, peer: String, sending: Boolean, bytes: Long, count: Int) {

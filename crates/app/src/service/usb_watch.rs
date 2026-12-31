@@ -17,6 +17,8 @@ struct Notice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     // Indices into the query avoid echoing two 128-grant lists in 8 KiB.
     active: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration: Option<(u8, Proposal, u16)>,
 }
 
 fn notices(data: &Inner, peer: &str, grants: &[String], selected: Option<&Key>) -> Notice {
@@ -26,6 +28,14 @@ fn notices(data: &Inner, peer: &str, grants: &[String], selected: Option<&Key>) 
             requested: 0,
             busy: true,
             active: Some(Vec::new()),
+            registration: if selected.is_none() && data.pair.is_some() {
+                grants.iter().enumerate().find_map(|(i, g)| {
+                    data.outgoing_registration(peer, g, None)
+                        .map(|(request, seconds)| (i as u8, request, seconds))
+                })
+            } else {
+                None
+            },
         };
     }
     let mut active = Vec::new();
@@ -60,6 +70,7 @@ fn notices(data: &Inner, peer: &str, grants: &[String], selected: Option<&Key>) 
         requested: manual,
         busy: false,
         active: Some(active),
+        registration: None,
     }
 }
 
@@ -296,6 +307,19 @@ mod phone {
                 let notice: Notice = read(&mut session)?;
                 self.usb_response(&peer, &grants, notice.active.as_deref());
                 control.check()?;
+                if let Some((index, request, seconds)) = &notice.registration {
+                    if let Some(g) = grants.get(usize::from(*index)) {
+                        self.registration_notice(
+                            &peer,
+                            false,
+                            g,
+                            None,
+                            (request.clone(), *seconds),
+                        );
+                    }
+                } else if !notice.busy {
+                    self.clear_host_notice(&peer, &grants);
+                }
                 let key = choose(&mut self.inner(), &peer, &grants, &notice, Instant::now());
                 if let Some(key) = key {
                     if let Err(e) = self.resume(session, None, &key, control) {

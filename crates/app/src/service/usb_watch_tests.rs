@@ -264,6 +264,7 @@ fn notification_cannot_bypass_resume_or_change_its_authorized_direction() {
                 grant: b.grant.clone(),
                 direction: Direction::Phone,
                 features: Some(Features::default()),
+                registrations: true,
             },
         )
         .unwrap();
@@ -349,4 +350,27 @@ fn query_frames_rotate_within_the_control_bound_and_busy_watchdogs_spare_transfe
     data.task = None;
     assert!(!available(&data, now));
     assert!(ctl.check().is_err());
+}
+
+#[test]
+fn usb_watch_reports_a_pending_registration_without_exchanging_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, phone) = pair(dir.path());
+    host.attach_item(
+        &phone.id,
+        Some(host.prepare_clipboard(Clipboard::default()).unwrap()),
+    )
+    .unwrap();
+    exchange(&host, &phone, None, || {});
+    let (_, status) = phone.snapshot();
+    let notice = status.registrations().next().expect("USB registration");
+    assert_eq!(notice.peer(), host.id);
+    assert_eq!(notice.label(), "クリップボード");
+    assert_eq!(phone.settings().targets.len(), 2);
+    assert!(phone.settings().history.is_empty());
+    assert!(matches!(status.pair, PairView::None));
+    host.cancel_pair();
+    exchange(&host, &phone, None, || {});
+    assert!(phone.snapshot().1.registrations().next().is_none());
+    assert!(phone.review_registration(notice).is_err());
 }

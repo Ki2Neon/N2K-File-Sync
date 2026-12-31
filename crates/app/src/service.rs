@@ -108,6 +108,8 @@ pub enum PairView {
     Failed(String),
 }
 
+use pairing::Proposal;
+pub use pairing::RegistrationRequest;
 pub use progress::Active;
 
 #[derive(Clone, Default)]
@@ -118,6 +120,7 @@ pub struct Status {
     pub clip_notice: Option<clipboard::Notice>,
     pub receipt: Option<clipboard::Receipt>,
     pub pair: PairView,
+    registrations: Vec<RegistrationRequest>,
     pub requests: HashSet<String>,
     pub manual: HashSet<String>,
     pub queued: HashSet<String>,
@@ -130,6 +133,12 @@ pub struct Status {
     waiting: HashSet<Key>,
 }
 impl Status {
+    pub fn registrations(&self) -> impl Iterator<Item = &RegistrationRequest> {
+        // The scheduler publishes removals. A cloned UI snapshot must not
+        // age out a request that was renewed without a visible change.
+        self.registrations.iter().filter(|r| !r.dismissed)
+    }
+
     pub fn waiting(&self, id: &str, peer: &str) -> bool {
         self.waiting.contains(&(id.into(), peer.into()))
     }
@@ -434,7 +443,7 @@ struct Schedule {
     dialing: Option<(Key, Control)>,
     priority: direct::Priority,
     requested: HashMap<Key, Instant>,
-    // Registration and relay wake-ups also use requested.
+    // RegistrationRequest and relay wake-ups also use requested.
     manual: HashMap<Key, Manual>,
     batch_size: usize,
     // Distinct from a manual request: never overrides pause or background settings.
@@ -666,6 +675,7 @@ impl Engine {
         }
         next.save(&self.platform.state)?;
         let previous = std::mem::replace(&mut state.prefs, next);
+        state.prune_registrations();
         if previous.resident != state.prefs.resident {
             for t in &state.prefs.targets {
                 self.index.invalidate(&t.id);
@@ -731,6 +741,7 @@ impl Engine {
         state.schedule.backup_proofs.clear();
         state.clips.clear();
         state.status.receipt = None;
+        state.status.registrations.clear();
         state.status.seen.clear();
         if let Err(e) = state.prefs.save(&self.platform.state) {
             state.status.issue = e.to_string();
@@ -1156,6 +1167,7 @@ impl Engine {
 
     fn stop_locked(state: &mut Inner, id: &str, peer: Option<&str>) {
         let matches = |(t, p): &Key| t == id && peer.is_none_or(|b| b == p);
+        state.status.registrations.retain(|r| !matches(&r.key));
         if let Some((key, control)) = &state.schedule.dialing
             && matches(key)
             && state

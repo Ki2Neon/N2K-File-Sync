@@ -629,6 +629,15 @@ fn Shell() -> Element {
                 job.elapsed()
             ));
         }
+        if prefs.notifications.enabled(NoticeKind::Registration)
+            && let Some(request) = status.registrations().next()
+        {
+            tip.push_str(&format!(
+                "\n登録依頼 · {} · {}",
+                request.name,
+                request.label()
+            ));
+        }
         crate::tray::use_tray(prefs.resident, &tip);
     }
     let theme = if MOBILE && prefs.theme == Theme::Auto {
@@ -687,6 +696,7 @@ fn Shell() -> Element {
                         }
                         span { class: "live {tone}", i {} "{state}" }
                     }
+                    notices::RegistrationBanner {}
                 }
                 main { key: "{current:?}-{_machine}-{detail}", class: "scroll",
                     if pull {

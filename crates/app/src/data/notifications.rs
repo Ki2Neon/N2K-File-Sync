@@ -11,12 +11,14 @@ pub enum NoticeKind {
     Approval = 8,
     Excluded = 16,
     Error = 32,
+    Registration = 64,
 }
 
 impl NoticeKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Connections,
         Self::Transfer,
+        Self::Registration,
         Self::Receipt,
         Self::Approval,
         Self::Excluded,
@@ -27,6 +29,7 @@ impl NoticeKind {
         match self {
             Self::Connections => "接続状況",
             Self::Transfer => "転送進捗",
+            Self::Registration => "登録依頼",
             Self::Receipt => "クリップボード受信",
             Self::Approval => "転送の確認依頼",
             Self::Excluded => "個人情報・機密情報の除外",
@@ -40,6 +43,7 @@ impl NoticeKind {
 pub struct Notifications {
     connections: bool,
     transfer: bool,
+    registration: bool,
     receipt: bool,
     approval: bool,
     excluded: bool,
@@ -51,6 +55,7 @@ impl Default for Notifications {
         Self {
             connections: true,
             transfer: true,
+            registration: true,
             receipt: true,
             approval: true,
             excluded: true,
@@ -64,6 +69,7 @@ impl Notifications {
         match kind {
             NoticeKind::Connections => self.connections,
             NoticeKind::Transfer => self.transfer,
+            NoticeKind::Registration => self.registration,
             NoticeKind::Receipt => self.receipt,
             NoticeKind::Approval => self.approval,
             NoticeKind::Excluded => self.excluded,
@@ -75,6 +81,7 @@ impl Notifications {
         let setting = match kind {
             NoticeKind::Connections => &mut self.connections,
             NoticeKind::Transfer => &mut self.transfer,
+            NoticeKind::Registration => &mut self.registration,
             NoticeKind::Receipt => &mut self.receipt,
             NoticeKind::Approval => &mut self.approval,
             NoticeKind::Excluded => &mut self.excluded,
@@ -102,18 +109,18 @@ mod tests {
         let mut prefs: crate::data::Settings = serde_json::from_str(legacy).unwrap();
         assert!(prefs.auto_copy);
         assert!(!prefs.resident && prefs.wifi_only);
-        assert_eq!(prefs.notifications.mask(), 63);
+        assert_eq!(prefs.notifications.mask(), 127);
         prefs.auto_copy = false;
         for kind in NoticeKind::ALL {
             let mut settings = Notifications::default();
             settings.set(kind, false);
-            assert_eq!(settings.mask(), 63 & !(kind as i32));
+            assert_eq!(settings.mask(), 127 & !(kind as i32));
             prefs.notifications = settings;
             let stored = serde_json::to_string(&prefs).unwrap();
             let restored: crate::data::Settings = serde_json::from_str(&stored).unwrap();
             assert_eq!(restored, prefs);
         }
         let partial: Notifications = serde_json::from_str(r#"{"receipt":false}"#).unwrap();
-        assert_eq!(partial.mask(), 59);
+        assert_eq!(partial.mask(), 123);
     }
 }

@@ -285,6 +285,18 @@ impl Engine {
                 }
             }
         }
+        let handle = offer
+            .filter(|t| t.method == Method::Code)
+            .map(|t| t.handle.clone());
+        // Wake a single subscribed route. Only the authenticated resume
+        // can deliver the request, never the datagram itself.
+        let Inner { pair, prefs, .. } = &mut *data;
+        if let Some(p) = pair.as_mut().filter(|p| !p.busy && p.expires > now)
+            && let Some(known) = p.known.as_mut()
+            && let Some(grant) = known.hint(prefs, subscriptions, now)
+        {
+            grants.insert(grant, true);
+        }
         if !listen {
             *listener = None;
             subscriptions.suspend();
@@ -293,6 +305,7 @@ impl Engine {
                 self.publish();
             }
             return if data.pair.is_some()
+                || !data.status.registrations.is_empty()
                 || !data.status.seen.is_empty()
                 || !data.schedule.requested.is_empty()
             {
@@ -301,9 +314,6 @@ impl Engine {
                 SECOND * 60
             };
         }
-        let handle = offer
-            .filter(|t| t.method == Method::Code)
-            .map(|t| t.handle.clone());
         drop(data);
         if listener.is_none() {
             if now < *retry {

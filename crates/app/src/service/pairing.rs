@@ -2,11 +2,14 @@
 //! the host until mutual proof of the code or both optical scans succeeds.
 use super::*;
 mod known;
+mod registration;
 pub(super) use known::Known;
 #[cfg(not(target_os = "android"))]
 use n2k_secure::CODE_LENGTH;
 use n2k_secure::{Enrollment, Peer, Session};
 use protocol::{read, send};
+pub(super) use registration::Proposal;
+pub use registration::RegistrationRequest;
 use std::sync::mpsc;
 #[cfg(any(target_os = "android", test))]
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -741,12 +744,23 @@ impl Engine {
     }
 
     pub(super) fn expire(&self) {
-        let control = self
-            .inner()
+        let mut data = self.inner();
+        if data.prune_registrations() {
+            self.publish();
+        }
+        let control = data
             .pair
             .as_ref()
-            .filter(|p| p.expires <= Instant::now())
+            .filter(|p| {
+                p.expires <= Instant::now()
+                    || (!p.busy
+                        && p.known
+                            .as_ref()
+                            .and_then(|k| k.review_until)
+                            .is_some_and(|until| until <= Instant::now()))
+            })
             .map(|p| p.control.clone());
+        drop(data);
         if let Some(control) = control {
             self.fail_pair(&control, "登録の有効期限が切れた。もう一度登録する".into());
             #[cfg(target_os = "android")]

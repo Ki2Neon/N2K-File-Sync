@@ -16,6 +16,8 @@ pub(super) enum Hello {
     Add {
         grant: String,
         source: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registration: Option<(Proposal, u16)>,
     },
     Lane {
         ticket: String,
@@ -31,11 +33,14 @@ pub(super) enum Hello {
         direction: Direction,
         #[serde(default)]
         features: Option<Features>,
+        #[serde(default)]
+        registrations: bool,
     },
 }
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    ReadyWithRegistration(Features, Proposal, u16),
     Ready,
     ReadyWith(Features),
     Busy,
@@ -348,10 +353,14 @@ impl Engine {
             };
             hello = resume;
         }
-        let (id, remote, grant, direction, remote_features) = match hello {
-            Hello::Add { grant, source } => {
+        let (id, remote, grant, direction, remote_features, registrations) = match hello {
+            Hello::Add {
+                grant,
+                source,
+                registration,
+            } => {
                 ensure!(selected_usb.is_none(), "現在は USB 同期を実行中");
-                return self.host_known(&mut session, addr, control, &grant, source);
+                return self.host_known(&mut session, addr, control, &grant, source, registration);
             }
             Hello::Lane { ticket } => {
                 return self.accept_lane(
@@ -368,7 +377,8 @@ impl Engine {
                 grant,
                 direction,
                 features,
-            } => (host, guest, grant, direction, features),
+                registrations,
+            } => (host, guest, grant, direction, features, registrations),
         };
         let key = (id, session.peer().id.clone());
         let Some((target, device)) = self
@@ -391,7 +401,19 @@ impl Engine {
             send(&mut session, &Reply::Unavailable)?;
             bail!("相手の N2K が同期設定に未対応");
         } else if remote_features.is_some() {
-            Reply::ReadyWith(target.resume_features(self.inner().prefs.instant, &device))
+            // A listening PC cannot dial its guest. Piggyback on the
+            // authorized resume so existing transfers continue during review.
+            // Older clients never receive an unknown reply.
+            let data = self.inner();
+            let features = target.resume_features(data.prefs.instant, &device);
+            if registrations
+                && selected_usb.is_none()
+                && let Some((proposal, seconds)) = data.outgoing_registration(&key.1, &grant, addr)
+            {
+                Reply::ReadyWithRegistration(features, proposal, seconds)
+            } else {
+                Reply::ReadyWith(features)
+            }
         } else if target.gitignore {
             self.incompatible(&key);
             send(&mut session, &Reply::Unavailable)?;
@@ -549,9 +571,19 @@ impl Engine {
                 grant: binding.grant.clone(),
                 direction: binding.direction,
                 features: Some(local),
+                registrations: true,
             },
         )?;
-        match read::<_, Reply>(&mut session)? {
+        let reply = read::<_, Reply>(&mut session)?;
+        if matches!(reply, Reply::Ready | Reply::ReadyWith(_)) {
+            self.clear_host_notice(&key.1, std::slice::from_ref(&binding.grant));
+        }
+        match reply {
+            Reply::ReadyWithRegistration(remote, proposal, seconds) => {
+                control.check()?;
+                self.registration_notice(&key.1, false, &binding.grant, addr, (proposal, seconds));
+                self.run_sync(session, control, target, binding, addr, Some(remote))
+            }
             Reply::Ready if local.gitignore || binding.source.is_some() => {
                 self.incompatible(key);
                 bail!("相手の N2K を更新してから同期する")
@@ -1036,6 +1068,12 @@ impl Engine {
         {
             data.schedule.next.insert(key, now);
         } else {
+            // Renew an outstanding notice even when UDP is unavailable.
+            let interval = if data.status.registrations.iter().any(|r| r.key == key) {
+                interval.min(SECOND * 10)
+            } else {
+                interval
+            };
             data.schedule.next.insert(key, now + interval);
         }
         let report_failure = entry.error.is_some() && !muted;

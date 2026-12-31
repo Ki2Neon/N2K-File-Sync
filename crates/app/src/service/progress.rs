@@ -1,7 +1,6 @@
 //! One transfer at a time. Both directions contribute to the same byte
 //! total, but a change in direction starts a fresh speed measurement.
 use super::{Arc, Duration, Engine, Instant, SECOND, thread};
-#[cfg(windows)]
 use crate::data::NoticeKind;
 use crate::data::bytes;
 use n2k_sync::{Phase, Progress};
@@ -149,6 +148,7 @@ impl Engine {
         let weak = Arc::downgrade(self);
         thread::spawn(move || {
             let mut next = Instant::now();
+            let mut last_registration = None;
             #[cfg(target_os = "android")]
             let mut last = None;
             #[cfg(target_os = "android")]
@@ -162,7 +162,16 @@ impl Engine {
                     break;
                 }
                 engine.workers[3].get_or_init(thread::current);
-                let (active, manual, resident, counts, clipboard, notices, current_receipt) = {
+                let (
+                    active,
+                    manual,
+                    resident,
+                    counts,
+                    clipboard,
+                    notices,
+                    current_receipt,
+                    registration,
+                ) = {
                     let state = engine.inner();
                     let clipboard = state.prefs.targets.iter().any(|t| {
                         t.enabled
@@ -177,8 +186,28 @@ impl Engine {
                         clipboard,
                         state.prefs.notifications,
                         state.status.receipt.as_ref().map(|r| r.serial),
+                        state
+                            .status
+                            .registrations()
+                            .next()
+                            .filter(|_| state.prefs.notifications.enabled(NoticeKind::Registration))
+                            .map(|r| {
+                                let count = state.status.registrations().count();
+                                let mut text = format!("{} から{}の登録依頼", r.name, r.label());
+                                if count > 1 {
+                                    text.push_str(&format!("（ほか {} 件）", count - 1));
+                                }
+                                (r.peer().to_owned(), r.id().to_owned(), text)
+                            }),
                     )
                 };
+                if registration != last_registration {
+                    let message = registration
+                        .as_ref()
+                        .map_or("", |(_, _, text)| text.as_str());
+                    crate::platform::notice(NoticeKind::Registration, message);
+                    last_registration = registration;
+                }
                 #[cfg(target_os = "android")]
                 if current_receipt != receipt {
                     if let Some(old) = receipt {

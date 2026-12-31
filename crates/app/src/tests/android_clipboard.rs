@@ -64,7 +64,9 @@ fn send_to_android() -> Result<()> {
     fs::write(&text, b"folder document")?;
     fs::write(&video, b"video file fixture")?;
     image::RgbImage::from_pixel(48, 36, image::Rgb([38, 124, 223])).save(&photo)?;
-    eprintln!("Ready: pair | status | text | image | files | folder | mixed | large | exit");
+    eprintln!(
+        "Ready: pair | request | cancel | status | text | image | files | folder | mixed | large | exit"
+    );
     for line in std::io::stdin().lock().lines() {
         let cmd = line?;
         let paths = match cmd.trim() {
@@ -84,6 +86,19 @@ fn send_to_android() -> Result<()> {
                 thread::sleep(Duration::from_millis(650));
                 frame(&serial, &code(&pc))?;
                 eprintln!("Confirm clipboard types on the emulator.");
+                continue;
+            }
+            "request" => {
+                let mut profile = Profile::new(&pc.platform);
+                profile.root = folder.clone();
+                let target = pc.prepare(profile, Kind::Folder, true)?;
+                let peer = pc.settings().targets[0].devices[0].peer.clone();
+                pc.attach_item(&peer, Some(target))?;
+                eprintln!("Requested a folder on the registered emulator.");
+                continue;
+            }
+            "cancel" => {
+                pc.cancel_pair();
                 continue;
             }
             "status" => {

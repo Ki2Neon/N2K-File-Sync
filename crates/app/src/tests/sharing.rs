@@ -586,13 +586,115 @@ fn clipboard_registered_first_does_not_claim_the_default_inbox() -> Result<()> {
     Ok(())
 }
 
+fn incoming(engine: &Engine) -> RegistrationRequest {
+    wait("registration notice before selecting the sender", || {
+        engine.snapshot().1.registrations().next().is_some()
+    });
+    engine.snapshot().1.registrations().next().unwrap().clone()
+}
+
+#[test]
+fn registration_banner_from_guest_requires_review_and_deduplicates() -> Result<()> {
+    let temp = tempdir()?;
+    let (host, guest, id, _) = registered(temp.path());
+    host.edit(|p| {
+        p.notifications.set(NoticeKind::Registration, false);
+        Ok(())
+    })?;
+    let folder = temp.path().join("photos");
+    fs::create_dir_all(&folder)?;
+    let send = || guest.attach_item(&host.id, Some(backup_pending(&guest, &folder, false)?));
+    send()?;
+    let first = incoming(&host);
+    assert_eq!(first.name, guest.settings().name);
+    assert_eq!(first.label(), "バックアップ");
+    assert_eq!(first.peer(), guest.id);
+    assert!(matches!(
+        host.snapshot().1.pair,
+        PairView::None | PairView::Done(..)
+    ));
+    assert_eq!(host.settings().targets.len(), 1);
+    assert!(guest.snapshot().1.registrations().next().is_none());
+    host.dismiss_registration(&first);
+    thread::sleep(SECOND + Duration::from_millis(250));
+    assert!(host.snapshot().1.registrations().next().is_none());
+    assert!(host.review_registration(&first).is_err());
+    guest.cancel_pair();
+    send()?;
+    let second = incoming(&host);
+    assert_ne!(first.id(), second.id());
+    assert!(host.review_registration(&first).is_err());
+    host.review_registration(&second)?;
+    assert!(host.snapshot().1.registrations().next().is_none());
+    choose_folder(&host, &temp.path().join("received"))?;
+    let item = paired(&host);
+    paired(&guest);
+    assert_ne!(item, id);
+    assert!(host.settings().target(&item)?.sharing.is_backup());
+    stop(host);
+    stop(guest);
+    Ok(())
+}
+
+#[test]
+fn registration_notice_rejects_another_grant_route_or_paused_item() -> Result<()> {
+    let temp = tempdir()?;
+    let (host, guest, id, _) = registered(temp.path());
+    let proposal = serde_json::from_value::<Proposal>(serde_json::json!({
+        "kind": "Folder", "id": "b".repeat(32)
+    }))?;
+    let grant = host.settings().target(&id)?.devices[0].grant.clone();
+    let addr = Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, guest.port));
+    let receive = |peer: &str, grant: &str, addr, seconds| {
+        host.registration_notice(peer, true, grant, addr, (proposal.clone(), seconds))
+    };
+    assert!(!receive(&guest.id, &"c".repeat(32), addr, 180));
+    assert!(!receive(&"a".repeat(64), &grant, addr, 180));
+    assert!(!receive(&guest.id, &grant, None, 180));
+    assert!(!receive(&guest.id, &grant, addr, 0));
+    assert!(!receive(&guest.id, &grant, addr, 181));
+    assert!(host.snapshot().1.registrations().next().is_none());
+    assert!(receive(&guest.id, &grant, addr, 1));
+    let expired = incoming(&host);
+    wait("expired notification removed", || {
+        host.inner().status.registrations.is_empty()
+    });
+    assert!(host.review_registration(&expired).is_err());
+    assert!(receive(&guest.id, &grant, addr, 180));
+    assert!(receive(&guest.id, &grant, addr, 179));
+    assert_eq!(host.snapshot().1.registrations().count(), 1);
+    let request = incoming(&host);
+    host.toggle(&id, None, false)?;
+    assert!(host.snapshot().1.registrations().next().is_none());
+    assert!(!receive(&guest.id, &grant, addr, 179));
+    assert!(host.review_registration(&request).is_err());
+    stop(host);
+    stop(guest);
+    Ok(())
+}
+
 #[test]
 fn clipboard_can_use_existing_registration_and_revoke_separately() -> Result<()> {
     let temp = tempdir()?;
     let (a, b, host_id, _) = registered(temp.path());
     let initial = a.settings().target(&host_id)?.devices[0].grant.clone();
     a.attach_item(&b.id, Some(a.prepare_clipboard(Clipboard::default())?))?;
-    b.attach_item(&a.id, None)?;
+    let request = incoming(&b);
+    assert_eq!(request.label(), "クリップボード");
+    assert_eq!(request.peer(), a.id);
+    assert_eq!(b.settings().targets.len(), 1);
+    // The pending clipboard request must not monopolize normal Resume.
+    fs::write(a.platform.inbox.join("while-pending"), "file sync")?;
+    b.request(&b.settings().targets[0].id)?;
+    wait("existing sync continues", || {
+        b.platform.inbox.join("while-pending").exists()
+    });
+    assert_eq!(b.snapshot().1.registrations().count(), 1);
+    b.review_registration(&request)?;
+    wait("review still needs explicit permission", || {
+        matches!(b.snapshot().1.pair, PairView::Destination { .. })
+    });
+    assert_eq!(b.settings().targets.len(), 1);
     accept_inbox(&b);
     let clip_id = paired(&a);
     paired(&b);

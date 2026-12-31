@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>N2K — PCとスマホを、直接同期。</title>
-  <meta name="description" content="WindowsとAndroidで、写真やファイルをLAN・USBで直接同期。日数・容量で最新分を選べて、スマホを介したPC間の同期も可能。クラウドやアカウントは不要。">
+  <meta name="description" content="WindowsとAndroidでファイルやクリップボードを直接同期。写真をバックアップしてスマホの空き容量を増やせる。LAN・USBに対応。クラウドやアカウントは不要。">
   <meta name="theme-color" content="#030716">
   <link rel="canonical" href="https://ki2neon.github.io/N2K-File-Sync/">
   <meta property="og:title" content="N2K — PCとスマホを、直接同期。">
@@ -53,12 +53,12 @@
     <div class="copy">
       <div class="eyebrow"><i></i> N2K FILE SYNC</div>
       <h1>PCとスマホを、<br><strong>直接同期。</strong></h1>
-      <p>WindowsとAndroidをLANやUSBでつなぐ。<br>写真も資料も、クラウドを通さずに。</p>
+      <p>WindowsとAndroidをLANやUSBでつなぐ。<br>写真のバックアップも、コピーした内容の共有も。</p>
       <div class="actions">
-        <a class="btn primary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.5.0/N2K-0.5.0-x64-Setup.exe"><svg><use href="#win"/></svg>Windows 版</a>
-        <a class="btn secondary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.5.0/N2K-0.5.0-Android.apk"><svg><use href="#android"/></svg>Android 版</a>
+        <a class="btn primary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.0/N2K-0.6.0-x64-Setup.exe"><svg><use href="#win"/></svg>Windows 版</a>
+        <a class="btn secondary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.0/N2K-0.6.0-Android.apk"><svg><use href="#android"/></svg>Android 版</a>
       </div>
-      <a class="release" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.5.0">v0.5.0 <span>リリースノート</span><svg><use href="#external"/></svg></a>
+      <a class="release" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.6.0">v0.6.0 <span>リリースノート</span><svg><use href="#external"/></svg></a>
     </div>
     <div class="showcase">
       <div class="stage">
@@ -104,7 +104,7 @@
     <article class="paths">
       <div class="ports" aria-hidden="true"><svg><use href="#wifi"/></svg><svg><use href="#usb"/></svg></div>
       <h3>LANでも、USBでも。</h3>
-      <p>同じネットワークで自動同期。Wi-Fiがない場所では、対応するAndroidとPCをデータ用ケーブルで接続。</p>
+      <p>対応するAndroidとPCはUSBを優先し、使えないときはLANで接続。LANのみ、指定したIPアドレスのみ、USBのみも選べる。</p>
       <a href="https://github.com/Ki2Neon/N2K-File-Sync/blob/main/crates/usb/README.md">USBの接続条件 <svg><use href="#external"/></svg></a>
     </article>
     <article class="recent">
@@ -153,27 +153,27 @@
     <span class="eyebrow">QUICK START</span>
     <h2>QRコードで、同期を始める。</h2>
     <ol>
-      <li><h3>PCでフォルダーを選ぶ</h3>「フォルダーを同期」で送りたい場所を選び、双方向か送信のみかを決める。</li>
-      <li><h3>スマホでQRコードを読み取る</h3>PCで「スマホと QR」からLANかUSB-AOAを選択。Androidのカメラで、続けて表示される2枚のQRコードを読み取る。</li>
+      <li><h3>PCでフォルダーを選ぶ</h3>「ファイル同期」→「フォルダー」で場所を選び、双方向か送信のみかを決める。</li>
+      <li><h3>スマホでQRコードを読み取る</h3>PCの「機器を選ぶ」からQRコードを表示。Androidの「受け取る」で、2枚のQRコードを順に読み取る。</li>
       <li><h3>保存先を決める</h3>Androidで相手と対象を確認し、保存先を選ぶと初回同期が始まる。双方向では保存先の既存ファイルもPCに送られる。</li>
     </ol>
     <a href="https://github.com/Ki2Neon/N2K-File-Sync#同期を始める">Androidから送る方法・PC同士の登録 <svg><use href="#external"/></svg></a>
   </div>
-  <button data-zoom class="guide-img" aria-label="対象を追加する画面を拡大"><img loading="lazy" src="assets/windows-add.png" alt="Windows版でファイルやフォルダーの同期を追加する画面"></button>
+  <button data-zoom class="guide-img" aria-label="対象を追加する画面を拡大"><img loading="lazy" src="assets/windows-add.png" alt="Windows版でファイル同期、バックアップ、クリップボード、受け取りを選ぶ画面"></button>
 </section>
 <section id="download">
   <div class="wrap">
     <div class="section-title">
       <img src="assets/n2k.png" alt="" width="64" height="64">
       <h2>N2K をダウンロード</h2>
-      <p>Windows v0.5.0　·　Android v0.5.0</p>
+      <p>Windows v0.6.0　·　Android v0.6.0</p>
     </div>
     <div class="actions">
-      <a class="btn primary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.5.0/N2K-0.5.0-x64-Setup.exe"><svg><use href="#win"/></svg>Windows x64 <small>EXE</small></a>
-      <a class="btn secondary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.5.0/N2K-0.5.0-Android.apk"><svg><use href="#android"/></svg>Android 11+ <small>APK</small></a>
+      <a class="btn primary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.0/N2K-0.6.0-x64-Setup.exe"><svg><use href="#win"/></svg>Windows x64 <small>EXE</small></a>
+      <a class="btn secondary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.0/N2K-0.6.0-Android.apk"><svg><use href="#android"/></svg>Android 11+ <small>APK</small></a>
     </div>
-    <div class="links"><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.5.0/n2k.exe">Windows 単体版</a><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.5.0/SHA256SUMS.txt">SHA-256</a><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases">すべてのリリース <svg><use href="#external"/></svg></a></div>
-    <p class="fine">Windows版は未署名。WebView2 と Visual C++ ランタイム x64 が必要。<br>Android版は arm64-v8a / x86_64 に対応。開発用署名のAPKからは上書き更新できない。<br>新規登録には両端の更新が必要。Androidは初回起動時に端末鍵を暗号化し、移行後の鍵は旧版では使えない。<br><a href="https://github.com/Ki2Neon/N2K-File-Sync#以前の版からの更新">旧版を使っている場合の注意点</a></p>
+    <div class="links"><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.0/n2k.exe">Windows 単体版</a><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.0/SHA256SUMS.txt">SHA-256</a><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases">すべてのリリース <svg><use href="#external"/></svg></a></div>
+    <p class="fine">Windows版は未署名。WebView2 と Visual C++ ランタイム x64 が必要。<br>Android版は arm64-v8a / x86_64 に対応。開発用署名のAPKからは上書き更新できない。<br>新規登録や新機能の利用前に両端を更新。Androidは0.5.0配布版の端末鍵を引き継ぐ。<br><a href="https://github.com/Ki2Neon/N2K-File-Sync#以前の版からの更新">旧版を使っている場合の注意点</a></p>
   </div>
 </section>
 <footer class="wrap"><a class="brand" href="#top"><img src="assets/n2k.png" alt="" width="30" height="30">N2K</a><a href="https://github.com/Ki2Neon/N2K-File-Sync">GitHub <svg><use href="#external"/></svg></a><a href="https://github.com/Ki2Neon/N2K-File-Sync/blob/main/docs/verification.md">検証記録 <svg><use href="#external"/></svg></a></footer>

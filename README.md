@@ -2,24 +2,24 @@
 
 <div align="center">
 
-**[操作画面を見る](https://ki2neon.github.io/N2K-File-Sync/)　・　[同期デモを試す](https://ki2neon.github.io/N2K-File-Sync/#demo)　・　[使い方](#同期を始める)　・　[リリースノート](https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.5.0)**
+**[操作画面を見る](https://ki2neon.github.io/N2K-File-Sync/)　・　[同期デモを試す](https://ki2neon.github.io/N2K-File-Sync/#demo)　・　[使い方](#同期を始める)　・　[リリースノート](https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.6.0)**
 
 </div>
 
 # N2K
 
-Windows と Android の端末間で写真や仕事の資料を同期する。アカウントやクラウドは不要。
+Windows と Android の端末間でファイルやクリップボードを同期する。写真を別の端末にバックアップして、元の端末の容量も空けられる。アカウントやクラウドは不要。
 
-> **開発版** の [バックアップ](#バックアップ)・[クリップボード](#クリップボード)・[通信経路の選択](#lan-と-usb-の接続条件)は両端の更新が必要。下の 0.5.0 の配布物には含まれない。
+> **0.6.0 の新機能**　[バックアップ](#バックアップ)・[クリップボード](#クリップボード)・[通信経路の選択](#lan-と-usb-の接続条件)を使うには、両方の端末を更新する。
 
 | ダウンロード | 動作条件 |
 | --- | --- |
-| **[Windows 0.5.0 インストーラー](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.5.0/N2K-0.5.0-x64-Setup.exe)** ・ [単体版 EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.5.0/n2k.exe) | x64、[WebView2 Runtime](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/) と [Visual C++ ランタイム x64](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist) |
-| **[Android 0.5.0 APK](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.5.0/N2K-0.5.0-Android.apk)** | Android 11 以降、arm64-v8a または x86_64 |
+| **[Windows 0.6.0 インストーラー](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.0/N2K-0.6.0-x64-Setup.exe)** ・ [単体版 EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.0/n2k.exe) | x64、[WebView2 Runtime](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/) と [Visual C++ ランタイム x64](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist) |
+| **[Android 0.6.0 APK](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.0/N2K-0.6.0-Android.apk)** | Android 11 以降、arm64-v8a または x86_64 |
 
-[Windows・Android の SHA-256](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.5.0/SHA256SUMS.txt) ・ [検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)
+[Windows・Android の SHA-256](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.0/SHA256SUMS.txt) ・ [検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)
 
-Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開発用の local 版からは上書きできない。** Android は端末鍵の移行後に旧版を使えなくなる。更新前に[更新時の注意](#以前の版からの更新)を確認する。
+Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開発用の local 版からは上書きできない。** 0.4.x 以前の Android 版は、移行後の端末鍵を読み取れない。更新前に[更新時の注意](#以前の版からの更新)を確認する。
 
 ## 同期するのは、今使う分だけ
 
@@ -38,9 +38,9 @@ Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開�
 
 ## 以前の版からの更新
 
-**新規登録の前に両方の端末を 0.5.0 以降に更新する。** PC 同士のコード登録とスマホの QR 登録の両方が対象。0.4.x で登録済みの機器は登録し直す必要がない。片方が 0.4.x の間も手動・定期同期は使えるが、LAN で変更をすぐに通知するには両端の更新が必要。
+**新規登録の前に両方の端末を 0.6.0 以降に更新する。** PC 同士のコード登録とスマホの QR 登録の両方が対象。0.4.x・0.5.x で登録済みの機器は登録し直す必要がない。既存の通信経路は引き継ぎ、新しい共有は両端で許可する。片方が 0.4.x の間も手動・定期同期は使えるが、LAN で変更をすぐに通知するには両端の更新が必要。
 
-**Android は更新後の初回起動時に端末鍵を自動で暗号化する。** 端末 ID は変わらない。移行後は履歴を変換しても旧版の APK で端末鍵を読み込めない。移行に失敗した場合は元の鍵を残して同期を停止する。アプリを削除したり、データを消去したりしないこと。
+**Android は 0.4.x 以前からの更新後、初回起動時に端末鍵を自動で暗号化する。** 0.5.0 で暗号化済みの鍵は引き継ぐ。端末 ID は変わらない。移行後は履歴を変換しても 0.4.x 以前の APK で端末鍵を読み込めない。移行に失敗した場合は元の鍵を残して同期を停止する。アプリを削除したり、データを消去したりしないこと。
 
 高速同期は両端が対応しているときに自動で有効になる。片方向の範囲指定や削除を使う場合も両端を更新する。従来の登録は日数・容量制限と削除の同期をオフで引き継ぐ。非対応の相手とは制限付きの同期を停止する。
 
@@ -56,7 +56,7 @@ Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開�
 
 ## 同期を始める
 
-「同期」から目的を選ぶ。2 件目からは「追加」、同じ対象を複数の機器に送るときは項目詳細の「機器を追加」を使う。
+[「同期」から目的を選ぶ](docs/assets/windows-add.png)。2 件目からは「追加」、同じ対象を複数の機器に送るときは項目詳細の「機器を追加」を使う。
 
 | 目的 | 選ぶ項目 | 変更と削除の扱い |
 | --- | --- | --- |
@@ -118,7 +118,7 @@ Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開�
 
 ### クリップボード
 
-- 「クリップボード」を選び、双方向・送信のみ・受信のみを設定する。最初はテキストだけが対象。URL はテキスト、画像・動画・音声はメディア、それ以外はファイル。フォルダーは選択した種類だけを階層ごと送る。両端が許可した方向と種類の組み合わせが有効。両端の設定が異なる場合は、項目詳細の「同期する機器」に共通の設定を表示する。
+- [「クリップボード」の設定画面](docs/assets/windows-clipboard.png)で双方向・送信のみ・受信のみを選ぶ。最初はテキストだけが対象。URL はテキスト、画像・動画・音声はメディア、それ以外はファイル。フォルダーは選択した種類だけを階層ごと送る。両端が許可した方向と種類の組み合わせが有効。両端の設定が異なる場合は、項目詳細の「同期する機器」に共通の設定を表示する。
 - 両端で自動同期をオンにする。Windows はバックグラウンドでもコピーの変更を検出する。[Android のクリップボード読み取り制限](https://developer.android.com/about/versions/10/privacy/changes#clipboard-data)により、他のアプリでコピーしたら通知から N2K を開くか「共有」→「N2K」で送る。フォルダーは項目詳細からも共有できる。キーボードの変更は不要。
 - 接続前のコピーや過去の履歴を送り直さない。受信内容を再送せず、転送中の新しいコピーを優先する。Android でバックグラウンド受信した場合は 2 分以内に N2K を開く。貼り付けに対応しないアプリへは「保存」または「共有」を使う。フォルダーは共有時に ZIP にまとめる。受信ファイルは一時保管で、直近 4 回分まで、最長 24 時間が目安。必要なファイルは別の場所に保存する。
 - 受信側で確認容量を設定する。対象の合計が初期値 100 MB 以上なら、両端のどちらかで許可して転送する。拒否・90 秒経過・切断・停止・新しいコピーで取り消す。
@@ -220,7 +220,7 @@ LAN の待受は TLS 接続とその後の認証・接続先の判定に各 10 �
 登録情報に両端の項目 ID、相手の公開鍵 ID、通信方法、同期方向、登録ごとの識別子を保存する。再接続時も機器と登録を照合し、IP アドレス・端末名・USB シリアルだけでは許可しない。
 
 - Windows は `%LOCALAPPDATA%\N2K` に設定を保存し、現在のユーザーの DPAPI で端末秘密鍵を保護する。
-- Android は端末秘密鍵を [Android Keystore](https://developer.android.com/privacy-and-security/keystore) の鍵で暗号化し、アプリ専用の `noBackupFilesDir` に保存する。**更新後の初回起動時に従来の鍵も自動で暗号化する。** 端末 ID は変わらない。移行に失敗した場合は元の鍵を保持して同期を停止する。暗号化後の鍵ファイルは旧版のアプリや別端末では使えない。
+- Android は端末秘密鍵を [Android Keystore](https://developer.android.com/privacy-and-security/keystore) の鍵で暗号化し、アプリ専用の `noBackupFilesDir` に保存する。**更新後の初回起動時に従来の鍵も自動で暗号化する。** 端末 ID は変わらない。移行に失敗した場合は元の鍵を保持して同期を停止する。暗号化後の鍵ファイルは 0.4.x 以前のアプリや別端末では使えない。
 - 鍵や設定の読み込み時に所有者・アクセス権・リンクを検査する。登録情報を含む `settings.json` は OS のアクセス制御で保護する。同期後のファイルは通常の形式で保存する。
 
 ## ソースからビルド
@@ -258,7 +258,7 @@ rustup target add aarch64-linux-android x86_64-linux-android
 ~~~
 
 - Android 版だけを作るには `.\scripts\android.ps1 -Abi all -Variant local` を実行する。ファイル名のバージョンには Gradle の `versionName` を使う。
-- `-Abi arm64-v8a` または `-Abi x86_64` を指定した場合は、`n2k-0.5.0-arm64-v8a-local.apk` のように対象の CPU もファイル名に入る。
+- `-Abi arm64-v8a` または `-Abi x86_64` を指定した場合は、`n2k-0.6.0-arm64-v8a-local.apk` のように対象の CPU もファイル名に入る。
 - `-Variant debug` は開発用。`-Variant release` は未署名 APK。GitHub Releases の APK は両 CPU を含む release ビルドをローカルで配布用の鍵で署名したもの。
 - [Dioxus 画面・接続制御](crates/app/src) と [Android の権限・USB 連携](android/app/src/main/kotlin/io/n2k/sync/MainActivity.kt) を含む。Android のビルドスクリプトが Wry の Kotlin コードと Rust の共有ライブラリを生成してから Gradle を実行する。
 

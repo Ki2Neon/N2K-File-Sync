@@ -11,8 +11,8 @@ android {
         applicationId = "io.n2k.sync"
         minSdk = 30
         targetSdk = 37
-        versionCode = 7
-        versionName = "0.6.0"
+        versionCode = 8
+        versionName = "0.6.1"
         ndk {
             abiFilters += providers.gradleProperty("n2kAbis")
                 .orElse("arm64-v8a,x86_64").get().split(",")

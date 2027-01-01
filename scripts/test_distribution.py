@@ -82,6 +82,52 @@ class DistributionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             d.collect(None, {"assets": [{"name": "x"}] * 2}, ["x"])
 
+    def test_candidates_and_releases_have_different_verified_apks(self):
+        for mode in ("qa", "release"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                dist = Path(root) / "local"
+                windows = d.filename("windows-x64")
+                android = d.filename("android") if mode == "release" else d.staged_name("android", mode)
+                payloads = {windows: b"MZ" + bytes(101000)}
+                apk = Path(root) / "test.apk"
+                with ZipFile(apk, "w") as z:
+                    for abi in ("arm64-v8a", "x86_64"):
+                        z.writestr("lib/" + abi + "/libn2k.so", bytes(101000))
+                payloads[android] = apk.read_bytes()
+                build = {"windows-x64": d.hashlib.sha256(payloads[windows]).hexdigest(),
+                         "android": "unsigned hash" if mode == "release" else d.sha256(apk)}
+                env = {"BUILD_DIGESTS": json.dumps(build), "ANDROID_DIGEST": d.sha256(apk)}
+
+                def draft():
+                    return {"assets": [{"id": k, "name": k, "state": "uploaded",
+                                         "digest": "sha256:" + d.hashlib.sha256(v).hexdigest()}
+                                        for k, v in payloads.items()]}
+
+                def download(args, stdout, check):
+                    stdout.write(payloads[args[2].split("/")[-1]])
+
+                def upload(path, name):
+                    self.assertEqual(name, d.CHECKSUM)
+                    payloads[name] = path.read_bytes()
+
+                with (patch.dict(os.environ, env), patch.object(d, "DIST", dist),
+                      patch.object(d, "draft", side_effect=draft),
+                      patch.object(d, "select", return_value=["windows-x64", "android"]),
+                      patch.object(d.subprocess, "run", side_effect=download),
+                      patch.object(d, "upload", side_effect=upload) as put):
+                    _, files, sums = d.verify_draft(mode)
+                    self.assertEqual(set(files), {windows, android})
+                    self.assertEqual(payloads[d.CHECKSUM], sums.encode())
+                    self.assertNotIn("unsigned.apk", sums)
+                    self.assertIn(d.sha256(apk) + "  " + android, sums)
+                    shutil.rmtree(dist)
+                    d.verify_draft(mode)
+                    put.assert_called_once()
+                    shutil.rmtree(dist)
+                    payloads[windows] += b"replaced"
+                    with self.assertRaisesRegex(ValueError, "differs from windows-x64"):
+                        d.verify_draft(mode)
+
     @patch.dict(os.environ, {"DRAFT_ID": "77", "BUILD_MODE": "release", "GITHUB_SHA": "abc"})
     def test_draft_is_bound_to_commit_and_tag(self):
         r = {"draft": True, "target_commitish": "abc", "tag_name": "v" + d.version()}

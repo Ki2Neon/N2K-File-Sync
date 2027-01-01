@@ -91,6 +91,8 @@ jobs:
           rustup target add $triple
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./scripts/windows.ps1 -Installer -Arch $arch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/test-installer.ps1 -Arch $arch
       - name: Linux package and tests
         if: runner.os == 'Linux'
         run: |

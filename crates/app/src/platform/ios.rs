@@ -20,6 +20,7 @@ use std::{
 
 mod budget;
 mod clipboard;
+mod container;
 pub(crate) use clipboard::*;
 mod photos;
 pub(crate) use photos::{PHOTOS, open_tree, photo_batch, photo_state, tree_label};
@@ -140,6 +141,7 @@ pub(crate) fn check_access(profile: &Profile, p: &Platform) -> Result<()> {
 pub(crate) fn restore(settings: &mut Settings, p: &Platform) -> Result<()> {
     // iOS can move the app container at update time. Only remap a previously
     // recorded internal Documents root. External roots require their bookmark.
+    let documents = p.shared.canonicalize()?;
     for t in &mut settings.targets {
         if t.sharing.is_clipboard() || t.profile.tree_uri.is_some() {
             continue;
@@ -148,24 +150,19 @@ pub(crate) fn restore(settings: &mut Settings, p: &Platform) -> Result<()> {
             // Revoked roots are checked again on access. Do not prevent startup
             // or silently fall back to another, less restricted destination.
             let _ = check_access(&t.profile, p);
-        } else if let Some(relative) = t
-            .profile
-            .root
-            .iter()
-            .position(|c| c == "Documents")
-            .map(|at| t.profile.root.iter().skip(at + 1).collect::<PathBuf>())
-            && relative
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        } else if let Some(root) =
+            container::relocated_path(&t.profile.root, &t.scope.resolved, &documents)
+            && root.canonicalize().is_ok_and(|path| path == root)
+            && root.symlink_metadata().is_ok_and(|md| {
+                if t.scope.directory {
+                    md.is_dir()
+                } else {
+                    md.is_file()
+                }
+            })
         {
-            let root = p.shared.join(relative);
-            if root
-                .canonicalize()
-                .is_ok_and(|path| path.starts_with(&p.shared) && path == root)
-            {
-                t.scope.resolved = root.clone();
-                t.profile.root = root;
-            }
+            t.scope.resolved = root.clone();
+            t.profile.root = root;
         }
     }
     Ok(())
@@ -230,22 +227,28 @@ unsafe extern "C" fn n2k_ios_event(raw: *const c_char) {
         Some("background") => {
             SUSPENDED.store(false, Ordering::Release);
             std::thread::spawn(move || {
-                if let Ok(engine) = service::engine()
-                    && engine.settings().resident
-                {
-                    engine.wake();
-                    for n in 0..100 {
-                        std::thread::sleep(Duration::from_secs(1));
-                        if suspended()
-                            || !engine.settings().resident
-                            || ACTIVE.load(Ordering::Acquire)
-                            || (n >= 10 && engine.snapshot().1.active.is_none())
-                        {
-                            break;
+                let mut success = false;
+                if let Ok(engine) = service::engine() {
+                    if !engine.settings().resident {
+                        success = true;
+                    } else {
+                        engine.wake();
+                        for n in 0..100 {
+                            std::thread::sleep(Duration::from_secs(1));
+                            if suspended() {
+                                break;
+                            }
+                            if !engine.settings().resident
+                                || foreground()
+                                || (n >= 10 && engine.snapshot().1.active.is_none())
+                            {
+                                success = true;
+                                break;
+                            }
                         }
                     }
                 }
-                let _ = call(json!({"op":"finished","task":event["task"]}));
+                let _ = call(json!({"op":"finished","task":event["task"],"success":success}));
             });
         }
         _ => {}

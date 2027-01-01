@@ -159,7 +159,7 @@ impl Profile {
         let state = platform.state.canonicalize()?;
         ensure!(root.parent().is_some(), "ドライブ全体は選択できない");
         ensure!(
-            !root.starts_with(&state) && !state.starts_with(&root),
+            !n2k_sync::contains_path(&state, &root) && !n2k_sync::contains_path(&root, &state),
             "N2K の端末鍵・設定を含む場所は選択できない"
         );
         #[cfg(target_os = "android")]
@@ -789,7 +789,9 @@ impl Target {
     /// Compare the actual selected entry. Different single files may share
     /// one native parent or persisted tree without sharing an authorization.
     fn comparison_path(path: &Path) -> PathBuf {
-        if cfg!(any(target_os = "android", target_os = "ios", windows)) {
+        if cfg!(target_vendor = "apple") {
+            PathBuf::from(n2k_sync::file_name_key(&path.to_string_lossy()))
+        } else if cfg!(any(target_os = "android", windows)) {
             PathBuf::from(path.to_string_lossy().to_lowercase())
         } else {
             path.to_owned()

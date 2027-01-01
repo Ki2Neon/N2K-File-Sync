@@ -115,6 +115,10 @@ pub use android::*;
 mod ios_budget;
 
 #[cfg(all(test, not(target_os = "ios")))]
+#[path = "platform/ios/container.rs"]
+mod ios_container;
+
+#[cfg(all(test, not(target_os = "ios")))]
 #[path = "platform/ios/watch.rs"]
 mod ios_watch;
 

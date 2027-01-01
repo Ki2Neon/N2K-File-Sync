@@ -23,8 +23,10 @@ mod receipts;
 pub use receipts::ReceiverFiles;
 pub(crate) use receipts::identity;
 
-fn contains(parent: &Path, child: &Path) -> bool {
-    #[cfg(windows)]
+/// Conservative collision checks on platforms that commonly fold case and
+/// Unicode normalization. Never use a comparison key to actually open a path.
+pub fn contains_path(parent: &Path, child: &Path) -> bool {
+    #[cfg(any(windows, target_vendor = "apple"))]
     {
         let mut parts = child.components();
         parent.components().all(|p| {
@@ -34,8 +36,22 @@ fn contains(parent: &Path, child: &Path) -> bool {
             })
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_vendor = "apple")))]
     child.starts_with(parent)
+}
+
+#[cfg(all(test, any(windows, target_vendor = "apple")))]
+#[test]
+fn state_path_rejects_folded_and_normalized_aliases() {
+    let parent = Path::new("Data/Café/N2K");
+    assert!(contains_path(
+        parent,
+        Path::new("data/Cafe\u{301}/n2k/state")
+    ));
+    assert!(!contains_path(
+        parent,
+        Path::new("data/Café/N2K-copy/state")
+    ));
 }
 
 fn root_metadata(path: &Path) -> Result<fs::Metadata> {
@@ -75,7 +91,7 @@ impl Root {
         fs::create_dir_all(&options.state_dir)?;
         let state = options.state_dir.canonicalize()?;
         ensure!(
-            !contains(&canonical, &state) && !contains(&state, &canonical),
+            !contains_path(&canonical, &state) && !contains_path(&state, &canonical),
             "アプリの管理領域と重なるファイルやフォルダーは同期できない"
         );
         let (path, selection) = if md.is_file() {

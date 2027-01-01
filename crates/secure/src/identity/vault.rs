@@ -76,7 +76,12 @@ pub(super) fn store() -> Store {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn password_key(slot: &Slot, create: bool, prompt: Prompt) -> Result<Secret> {
+fn with_password<T>(
+    slot: &Slot,
+    create: bool,
+    prompt: Prompt,
+    use_key: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
     use argon2::{Algorithm, Argon2, Params, Version};
     use std::sync::Mutex;
     // The engine loads the identity for every handshake. Keep only the
@@ -88,7 +93,7 @@ fn password_key(slot: &Slot, create: bool, prompt: Prompt) -> Result<Secret> {
     if let Some((id, key)) = &*unlocked
         && id == slot
     {
-        return Ok(key.clone());
+        return use_key(key);
     }
     let password = prompt(create)?;
     ensure!(!password.is_empty(), "パスワードが空");
@@ -98,8 +103,10 @@ fn password_key(slot: &Slot, create: bool, prompt: Prompt) -> Result<Secret> {
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(password.as_bytes(), slot, &mut key)
         .map_err(|_| anyhow::anyhow!("パスワード保護を適用できない"))?;
-    *unlocked = Some((*slot, key.clone()));
-    Ok(key)
+    // Keep a derived key only after successful encryption or authentication.
+    let result = use_key(&key)?;
+    *unlocked = Some((*slot, key));
+    Ok(result)
 }
 
 fn cipher(key: &[u8]) -> Result<RandomizedNonceKey> {
@@ -133,24 +140,33 @@ fn unseal(stored: &[u8], store: Store) -> Result<Secret> {
     );
     let (header, payload) = stored.split_at(HEADER);
     let slot = header[MAGIC.len() + 1..].try_into()?;
-    let key = match header[MAGIC.len()] {
-        OS => Zeroizing::new((store.keyring)(slot, None).context("OS の鍵保管サービスを確認")?),
-        #[cfg(any(target_os = "linux", test))]
-        PASSWORD => password_key(slot, false, store.prompt.context("パスワード入力が必要")?)?,
-        _ => anyhow::bail!("この端末では読み取れない端末鍵の形式"),
-    };
     let (nonce, payload) = payload.split_at(NONCE);
-    let mut plain = Zeroizing::new(payload.to_vec());
-    let len = cipher(&key)?
-        .open_in_place(
-            Nonce::assume_unique_for_key(nonce.try_into()?),
-            Aad::from(header),
-            &mut plain,
-        )
-        .map_err(|_| anyhow::anyhow!("端末鍵の復号に失敗。鍵またはパスワードを確認"))?
-        .len();
-    plain.truncate(len);
-    Ok(plain)
+    let decrypt = |key: &[u8]| -> Result<Secret> {
+        let mut plain = Zeroizing::new(payload.to_vec());
+        let len = cipher(key)?
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce.try_into()?),
+                Aad::from(header),
+                &mut plain,
+            )
+            .map_err(|_| anyhow::anyhow!("端末鍵の復号に失敗。鍵またはパスワードを確認"))?
+            .len();
+        plain.truncate(len);
+        Ok(plain)
+    };
+    match header[MAGIC.len()] {
+        OS => decrypt(&Zeroizing::new(
+            (store.keyring)(slot, None).context("OS の鍵保管サービスを確認")?,
+        )),
+        #[cfg(any(target_os = "linux", test))]
+        PASSWORD => with_password(
+            slot,
+            false,
+            store.prompt.context("パスワード入力が必要")?,
+            decrypt,
+        ),
+        _ => anyhow::bail!("この端末では読み取れない端末鍵の形式"),
+    }
 }
 
 pub(super) fn seal(plain: &[u8], store: Store) -> Result<Vec<u8>> {
@@ -159,19 +175,20 @@ pub(super) fn seal(plain: &[u8], store: Store) -> Result<Vec<u8>> {
     rand::fill(&mut slot)
         .and_then(|_| rand::fill(&mut random))
         .map_err(|_| anyhow::anyhow!("端末鍵の保護に必要な乱数を取得できない"))?;
-    let (mode, key) = match (store.keyring)(&slot, Some(&random)) {
+    let envelope = match (store.keyring)(&slot, Some(&random)) {
         Ok(key) => {
             let key = Zeroizing::new(key);
             ensure!(key == random, "OS に保存した保護鍵の検証に失敗");
-            (OS, key)
+            encrypt(plain, &slot, OS, &key)?
         }
         #[cfg(any(target_os = "linux", test))]
         Err(_) if store.prompt.is_some() => {
-            (PASSWORD, password_key(&slot, true, store.prompt.unwrap())?)
+            with_password(&slot, true, store.prompt.unwrap(), |key| {
+                encrypt(plain, &slot, PASSWORD, key)
+            })?
         }
         Err(error) => return Err(error.context("OS に保護鍵を保存できない")),
     };
-    let envelope = encrypt(plain, &slot, mode, &key)?;
     ensure!(
         unseal(&envelope, store)?.as_slice() == plain,
         "端末鍵の復元結果が一致しない"
@@ -208,6 +225,34 @@ mod tests {
 
     fn unavailable(_: &Slot, _: Option<&[u8]>) -> Result<Vec<u8>> {
         anyhow::bail!("unavailable")
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn startup_migrates_only_a_private_legacy_identity() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir()?;
+        let state = home.path().join("N2K");
+        let dir = StateDir::open(&state)?;
+        let lock = dir.instance_lock()?;
+        lock.try_lock()?;
+        let path = state.join(KEY_FILE);
+        let original = generate()?;
+        let id = hex::encode(parse(&original)?.id);
+        let mut key = dir.temporary()?;
+        key.write_all(&original)?;
+        key.persist(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        assert!(crate::local_id(&state).is_err());
+        assert!(fs::read(&path)? == *original);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(crate::local_id(&state)?, id);
+        let protected = fs::read(&path)?;
+        assert!(protected.starts_with(MAGIC));
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+        assert_eq!(crate::local_id(&state)?, id);
+        assert!(fs::read(path)? == protected);
+        Ok(())
     }
 
     #[test]
@@ -277,8 +322,9 @@ mod tests {
         let mut corrupted = saved.clone();
         *corrupted.last_mut().unwrap() ^= 1;
         assert!(unseal(&corrupted, store).is_err());
-        let fresh_slot = [0x42; 16];
-        let envelope = encrypt(&original, &fresh_slot, PASSWORD, &[0; 32])?;
+        // Unlock another valid identity to clear the one-entry cache.
+        let other = seal(&original, store)?;
+        assert_ne!(other, saved);
         let wrong = Store {
             keyring: |_, _| panic!("must not silently switch to system storage"),
             prompt: Some(|new| {
@@ -286,7 +332,9 @@ mod tests {
                 Ok(Zeroizing::new("incorrect passphrase".to_owned()))
             }),
         };
-        assert!(unseal(&envelope, wrong).is_err());
+        // A failed attempt for the actual identity must not poison a
+        // subsequent retry in the same process.
+        assert!(unseal(&saved, wrong).is_err());
         let reopened = Store {
             keyring: wrong.keyring,
             prompt: Some(|new| {

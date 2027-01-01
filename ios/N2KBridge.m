@@ -9,10 +9,10 @@
 extern void n2k_ios_event(const char *);
 extern bool n2k_ios_can_copy(uint64_t serial);
 extern NSDictionary *N2KPhotos(NSDictionary *request);
-static NSString *const TaskID = @"io.n2k.sync.refresh";
+static NSString *TaskID;
 static BGTask *backgroundTask;
 static NSString *taskToken;
-static UIBackgroundTaskIdentifier grace = UIBackgroundTaskInvalid;
+static UIBackgroundTaskIdentifier grace;
 static void EndGrace(void) {
     if (grace == UIBackgroundTaskInvalid) return;
     [UIApplication.sharedApplication endBackgroundTask:grace];
@@ -50,6 +50,7 @@ static UIViewController *Presenter(void) {
     return nil;
 }
 static void Schedule(void) {
+    if (!TaskID) return;
     BGTaskScheduler *scheduler = BGTaskScheduler.sharedScheduler;
     [scheduler cancelTaskRequestWithIdentifier:TaskID];
     if (!resident) return;
@@ -166,7 +167,7 @@ static NSDictionary *Grant(NSURL *url, NSString *bookmark) {
     NSError *error = nil;
     __block NSURL *checked;
     NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
-    [coordinator coordinateReadingItemAtURL:url options:0 error:&error byAccessor:^(NSURL *item) {
+    [coordinator coordinateReadingItemAtURL:url options:NSFileCoordinatorReadingImmediatelyAvailableMetadataOnly error:&error byAccessor:^(NSURL *item) {
         if ([item.path.stringByResolvingSymlinksInPath isEqualToString:path]) checked = item;
     }];
     if (!checked || error) {
@@ -194,15 +195,17 @@ static NSDictionary *Grant(NSURL *url, NSString *bookmark) {
 }
 static NSDictionary *Access(NSDictionary *r) {
     NSString *bookmark = r[@"bookmark"], *path = r[@"path"];
-    @synchronized (grants) {
-        NSURL *held = grants[bookmark];
-        if (held && [held.path.stringByResolvingSymlinksInPath isEqualToString:path]) return @{};
-    }
     NSData *data = [[NSData alloc] initWithBase64EncodedString:bookmark options:0];
     BOOL stale = NO;
     NSURL *url = data ? [NSURL URLByResolvingBookmarkData:data options:0 relativeToURL:nil bookmarkDataIsStale:&stale error:nil] : nil;
     if (!url || stale || ![url.path.stringByResolvingSymlinksInPath isEqualToString:path])
         return Failure(@"保存場所の許可が切れた。「ファイル」で選択し直す");
+    // Check the bookmark even if its scope is already open. A moved file
+    // must not confer permission on the replacement at its former path.
+    @synchronized (grants) {
+        NSURL *held = grants[bookmark];
+        if (held && [held.path.stringByResolvingSymlinksInPath isEqualToString:path]) return @{};
+    }
     return Grant(url, bookmark);
 }
 
@@ -251,6 +254,10 @@ static N2KCoordinator *coordinator;
 @end
 
 static void Install(void) {
+    // Duplicate BGTask registration terminates the process. Read the final
+    // identifier from the installed bundle in case a signer rebased it.
+    if (coordinator) return;
+    grace = UIBackgroundTaskInvalid;
     grants = [NSMutableDictionary new];
     coordinator = [N2KCoordinator new];
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -259,7 +266,11 @@ static void Install(void) {
     [nc addObserver:coordinator selector:@selector(inactive:) name:UIApplicationWillResignActiveNotification object:nil];
     [nc addObserver:coordinator selector:@selector(background:) name:UIApplicationDidEnterBackgroundNotification object:nil];
     [nc addObserver:coordinator selector:@selector(battery:) name:UIDeviceBatteryStateDidChangeNotification object:nil];
-    [BGTaskScheduler.sharedScheduler registerForTaskWithIdentifier:TaskID usingQueue:dispatch_get_main_queue()
+    NSArray *identifiers = [NSBundle.mainBundle objectForInfoDictionaryKey:@"BGTaskSchedulerPermittedIdentifiers"];
+    if (![identifiers isKindOfClass:NSArray.class] || identifiers.count != 1 ||
+        ![identifiers.firstObject isKindOfClass:NSString.class] || ![identifiers.firstObject length]) return;
+    TaskID = [identifiers.firstObject copy];
+    BOOL registered = [BGTaskScheduler.sharedScheduler registerForTaskWithIdentifier:TaskID usingQueue:dispatch_get_main_queue()
         launchHandler:^(__kindof BGTask *job) {
             EndGrace();
             backgroundTask = job;
@@ -277,6 +288,7 @@ static void Install(void) {
             };
             Event(@{@"op":@"background",@"task":token});
         }];
+    if (!registered) TaskID = nil;
 }
 
 static NSDictionary *Clipboard(NSDictionary *r) {
@@ -327,7 +339,12 @@ static NSDictionary *Clipboard(NSDictionary *r) {
         return @{};
     }
     if ([r[@"auto"] boolValue] && (paste.changeCount != seen || !n2k_ios_can_copy([r[@"serial"] unsignedLongLongValue]))) return @{};
-    if (r[@"text"]) paste.string = r[@"text"];
+    if (r[@"text"]) {
+        // An authenticated peer's text must not be forwarded to other
+        // devices through Universal Clipboard.
+        [paste setItems:@[@{UTTypeUTF8PlainText.identifier:r[@"text"]}]
+                options:@{UIPasteboardOptionLocalOnly:@YES}];
+    }
     else {
         NSMutableArray *urls = [NSMutableArray new];
         for (NSString *path in r[@"paths"]) [urls addObject:[NSURL fileURLWithPath:path]];
@@ -380,10 +397,25 @@ static NSDictionary *MainCommand(NSDictionary *r) {
             [root presentViewController:picker animated:YES completion:nil];
         }
     } else if ([op isEqualToString:@"open"]) {
-        NSURL *url = [r[@"photos"] boolValue] ? [NSURL URLWithString:@"photos-redirect://"] :
-            [NSURL URLWithString:[@"shareddocuments://" stringByAppendingString:
-                [r[@"path"] stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet]]];
-        [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+        UIViewController *root = Presenter();
+        if (!root) return Failure(@"前面で開く");
+        if ([r[@"photos"] boolValue]) {
+            [UIApplication.sharedApplication openURL:[NSURL URLWithString:@"photos-redirect://"] options:@{}
+                completionHandler:^(BOOL opened) {
+                    if (opened) return;
+                    UIAlertController *info = [UIAlertController alertControllerWithTitle:@"写真とビデオ"
+                        message:@"「写真」アプリを開いて原本を確認する。" preferredStyle:UIAlertControllerStyleAlert];
+                    [info addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                    [root presentViewController:info animated:YES completion:nil];
+                }];
+        } else {
+            // Never include the user's private file-provider path in a
+            // custom URL scheme that another application could register.
+            UIDocumentPickerViewController *browser = [[UIDocumentPickerViewController alloc]
+                initForOpeningContentTypes:@[UTTypeData] asCopy:NO];
+            browser.directoryURL = [NSURL fileURLWithPath:r[@"path"] isDirectory:YES];
+            [root presentViewController:browser animated:YES completion:nil];
+        }
     } else if ([op isEqualToString:@"scan"]) {
         NSInteger step = [r[@"step"] integerValue];
         if (step == 1) {
@@ -402,7 +434,7 @@ static NSDictionary *MainCommand(NSDictionary *r) {
     } else if ([op isEqualToString:@"finished"]) {
         if ([taskToken isEqualToString:r[@"task"]]) {
             Event(@{@"op":@"expired"});
-            [backgroundTask setTaskCompletedWithSuccess:YES];
+            [backgroundTask setTaskCompletedWithSuccess:[r[@"success"] boolValue]];
             backgroundTask=nil;
             taskToken=nil;
         }

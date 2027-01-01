@@ -28,7 +28,7 @@
 
 1. 通常の push と Pull Request で `ci.yml` がテストと全ターゲットのビルドを行う。Android は開発署名。CI で生成したファイルは公開しない。ローカルの `cargo dist` も引き続き Windows と Android の開発確認専用。
 2. 新規 OS・CPU は下記の実機検証を行う。機能と検証が揃ったものだけ `public` に変更する。Cargo.toml、Cargo.lock、Gradle の版を揃え、Android の versionCode を増やす。ビルド・検証に使うコミットを main に統合する。
-3. 新しい公開対象がある場合、タグを付ける前に main で「Verify release candidates on devices」を手動実行する。Release 一覧の `Device QA` 下書きから検証用のファイルを取得する。実機で下記の検証を終えたら `device-qa` で承認する。記録は Actions の実行とコミットに紐づく。検証後にコミットが変わったら再実行する。QA の下書きは公開しない。
+3. 新しい公開対象がある場合、タグを付ける前に main で「Verify release candidates on devices」を手動実行する。Actions の概要から `Device QA` 下書きを開く。検証用ファイルの SHA-256 を概要と照合する。Android は開発用署名のため、正式版を入れていない検証端末を使う。実機で下記の検証を終えたら `device-qa` で承認する。記録は Actions の実行とコミットに紐づく。検証後にコミットが変わったら再実行する。QA の下書きは公開しない。
 4. 検証済みのコミットに `vX.Y.Z` 形式のタグを付けて push する。例の X、Y、Z はアプリの版と同じ数値にする。タグから `release.yml` が公開対象を再ビルドし、下書きに集約する。
 5. `android-release` の承認画面で対象リポジトリ・タグ・コミット・署名ジョブを照合する。承認後に既存鍵で署名し、証明書・アプリ ID・バージョン・ABI・16 KiB 整列を確認する。GitHub の Environment Secrets には `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` を登録する。署名ジョブ以外に秘密情報を渡さない。
 6. 一覧・ハッシュ照合後に正式公開し、公開ファイルを再取得する。成功後に README と Pages のリンクを更新する。公開前の失敗時は下書きのまま原因を確認し、同じ実行の失敗ジョブだけ再試行する。競合するファイルや別の下書きがあれば自動上書きしない。公開後のリンク更新失敗時は downloads ジョブだけを再実行する。配布物に不具合があれば既存タグを移動せず修正版を発行する。

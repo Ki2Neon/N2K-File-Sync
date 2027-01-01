@@ -5,7 +5,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -54,6 +53,12 @@ def select(mode, states=None):
 
 def filename(target, ver=None):
     return f"N2K-{ver or version()}-{TARGETS[target][1]}"
+
+
+def staged_name(target, mode):
+    if target != "android":
+        return filename(target)
+    return "unsigned.apk" if mode == "release" else f"n2k-{version()}-local.apk"
 
 
 def matrix(mode):
@@ -191,16 +196,17 @@ def collect(directory, release, names):
         require(a["digest"] == "sha256:" + sha256(path), "Downloaded asset does not match GitHub digest")
 
 
-def publish():
+def verify_draft(mode):
     r = draft()
-    files = {filename(t): t for t in select("release")}
+    files = {(filename(t) if mode == "release" else staged_name(t, mode)): t for t in select(mode)}
     previous_sum = [a for a in r["assets"] if a["name"] == CHECKSUM]
     require(len(previous_sum) <= 1, "Duplicate checksums")
     collect(DIST, {"assets": [a for a in r["assets"] if a["name"] != CHECKSUM]}, files.keys())
-    require(sha256(DIST / filename("android")) == os.environ["ANDROID_DIGEST"], "APK was replaced after signing")
     for name, t in files.items():
         validate_package(DIST / name, t)
-        if t != "android":
+        if t == "android" and mode == "release":
+            require(sha256(DIST / name) == os.environ["ANDROID_DIGEST"], "APK was replaced after signing")
+        else:
             check_digest(DIST / name, t)
     sums = "".join(f"{sha256(DIST / name)}  {name}\n" for name in sorted(files))
     (DIST / CHECKSUM).write_bytes(sums.encode())
@@ -212,6 +218,20 @@ def publish():
     verify = DIST / "verified"
     collect(verify, r, [*files, CHECKSUM])
     require(all(sha256(verify / f) == sha256(DIST / f) for f in [*files, CHECKSUM]), "Draft changed")
+    return r, files, sums
+
+
+def report_candidates():
+    r, _, sums = verify_draft("qa")
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+        print(f"### [実機検証用の下書き]({r['html_url']})", file=summary)
+        print(f"対象コミット `{os.environ['GITHUB_SHA']}`\n", file=summary)
+        print("Android は開発用署名。配布版が入っていない検証端末を使用。", file=summary)
+        print(f"\n```\n{sums}```", file=summary)
+
+
+def publish():
+    r, files, _ = verify_draft("release")
     notes = api("releases/generate-notes", "-X", "POST", "-f", "tag_name=" + r["tag_name"])["body"]
     notes += "\n\n" + "\n".join("- " + TARGETS[t][2] for t in files.values())
     notes += "\n\n[導入手順と署名の注意](https://github.com/" + REPO + "/blob/" + r["tag_name"] + "/docs/distribution.md)"
@@ -223,7 +243,7 @@ def publish():
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("action", choices=["version", "matrix", "prepare", "stage", "publish", "pages"])
+    p.add_argument("action", choices=["version", "matrix", "prepare", "stage", "candidates", "publish", "pages"])
     p.add_argument("target", nargs="?")
     args = p.parse_args()
     mode = os.environ.get("BUILD_MODE", "ci")
@@ -237,16 +257,17 @@ def main():
     elif args.action == "stage":
         target = args.target
         require(target in select(mode), "Disabled platform")
-        name = filename(target)
+        name = staged_name(target, mode)
         file = DIST / name
-        if target == "android":
-            suffix = "release" if mode == "release" else "local"
-            file = DIST / f"n2k-{version()}-{suffix}.apk"
-            name = "unsigned.apk" if mode == "release" else file.name
+        if target == "android" and mode == "release":
+            file = DIST / f"n2k-{version()}-release.apk"
         validate_package(file, target)
         if mode != "ci":
             output(target, sha256(file))
             upload(file, name)
+    elif args.action == "candidates":
+        require(mode == "qa", "Candidates require a device QA run")
+        report_candidates()
     elif args.action == "publish":
         require(mode == "release", "Public release requires a tag")
         publish()

@@ -50,10 +50,17 @@ EOF
   test "$(dpkg-deb -f "$out" Version)" = "$version"
   test "$(dpkg-deb -f "$out" Architecture)" = "$arch"
   dpkg-deb --contents "$out"
+  apt-get install -y --no-install-recommends "$out"
+  cmp "$root/usr/bin/n2k" /usr/bin/n2k
+  dpkg -r n2k
 else
   top=$(mktemp -d)
   rpmbuild --define "_topdir $top" --define "app_root $root" --define "app_version $version" -bb scripts/linux/n2k.spec
   cp "$top/RPMS/$arch/n2k-$version-1.$arch.rpm" "$out"
   test "$(rpm -qp --qf '%{VERSION}-%{ARCH}' "$out")" = "$version-$arch"
   rpm -qpl "$out"
+  dnf -y --setopt=install_weak_deps=False install "$out"
+  rpm -V n2k
+  rpm -e n2k
 fi
+test ! -e /usr/bin/n2k

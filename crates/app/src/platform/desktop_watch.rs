@@ -25,9 +25,33 @@ struct Target {
     scope: WatchScope,
     pending: Mutex<PendingPaths>,
     lost: AtomicBool,
+    #[cfg(target_os = "macos")]
+    identity: Mutex<Option<(u64, u64)>>,
+}
+
+#[cfg(target_os = "macos")]
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = path.symlink_metadata().ok()?;
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
 }
 
 impl Target {
+    fn root_event(&self, _event: &Event, repair: &AtomicBool) {
+        // FSEvents may deliver the directory's original creation after
+        // subscription. It is not a replacement if the same object is still
+        // there. Always honour an explicit RootChanged or a removal.
+        #[cfg(target_os = "macos")]
+        if matches!(_event.kind, EventKind::Create(_))
+            && let Some(initial) = *self.identity.lock().unwrap()
+            && identity(&self.folder) == Some(initial)
+        {
+            return;
+        }
+        self.lost.store(true, Ordering::Release);
+        repair.store(true, Ordering::Release);
+    }
+
     fn record(&self, path: Option<&Path>) {
         let relative = path
             .and_then(|p| p.strip_prefix(&self.folder).ok())
@@ -43,6 +67,8 @@ fn named(path: &Path, name: &str) -> bool {
         return false;
     };
     actual == name
+        || (cfg!(target_os = "macos")
+            && n2k_sync::file_name_key(actual) == n2k_sync::file_name_key(name))
         || (cfg!(windows)
             && (actual.eq_ignore_ascii_case(name)
                 || (!(actual.is_ascii() && name.is_ascii())
@@ -72,18 +98,11 @@ impl Directory {
         }
     }
 
-    fn install(
-        &self,
-        watcher: &mut RecommendedWatcher,
-        path: &Path,
-        key: u64,
-    ) -> notify::Result<()> {
+    fn config(&self, path: &Path, key: u64) -> notify::Result<WatchPathConfig> {
         // notify accepts either a file or a directory. A previously registered
         // folder replaced by a file or symlink must not become a file watch.
         match path.symlink_metadata() {
-            Ok(meta) if meta.is_dir() => {
-                watcher.watch_with(path, WatchPathConfig::new(self.mode()).with_user_data(key))
-            }
+            Ok(meta) if meta.is_dir() => Ok(WatchPathConfig::new(self.mode()).with_user_data(key)),
             Ok(_) => {
                 Err(notify::Error::generic("フォルダー以外に変更された").add_path(path.to_owned()))
             }
@@ -118,7 +137,8 @@ impl Directory {
             event.kind,
             EventKind::Create(CreateKind::Folder)
                 | EventKind::Remove(RemoveKind::Folder | RemoveKind::Any)
-                | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+                // FSEvents does not identify the old end of a rename.
+                | EventKind::Modify(ModifyKind::Name(RenameMode::From | RenameMode::Any))
         );
         for path in &event.paths {
             // Windows reports a directory's last-write time when a child
@@ -134,8 +154,7 @@ impl Directory {
             }
             for t in &self.targets {
                 if path == &t.folder && structural {
-                    t.lost.store(true, Ordering::Release);
-                    repair.store(true, Ordering::Release);
+                    t.root_event(event, repair);
                 } else if path.starts_with(&t.folder)
                     && match &t.scope {
                         WatchScope::Tree => true,
@@ -160,13 +179,39 @@ impl Directory {
                             .and_then(|n| n.to_str())
                             .is_some_and(|n| named(path, n))
                     {
-                        t.lost.store(true, Ordering::Release);
-                        repair.store(true, Ordering::Release);
+                        t.root_event(event, repair);
                     }
                 }
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn install_batch(
+    groups: &[(PathBuf, Directory)],
+    watcher: &mut RecommendedWatcher,
+) -> Result<Vec<notify::Result<()>>> {
+    use notify::PathOp;
+    // watch_with starts a new FSEvents stream for each additional root,
+    // replaying the previous stream's history. A fresh batch starts at
+    // SinceNow once, after the parent and nested scopes are all registered.
+    let mut ops = Vec::new();
+    let mut results = Vec::with_capacity(groups.len());
+    for (index, (path, dir)) in groups.iter().enumerate() {
+        results.push(dir.config(path, index as u64).map(|config| {
+            ops.push(PathOp::Watch(path.clone(), config));
+        }));
+    }
+    while let Err(err) = watcher.update_paths(ops) {
+        let Some(PathOp::Watch(_, config)) = err.origin else {
+            return Err(err.source).context("フォルダーの変更監視を開始できない");
+        };
+        let key = config.user_data().context("監視先を識別できない")? as usize;
+        results[key] = Err(err.source);
+        ops = err.remaining;
+    }
+    Ok(results)
 }
 
 fn route_event(
@@ -236,8 +281,19 @@ impl FolderMonitor {
                         scope: scope.clone(),
                         pending: Mutex::default(),
                         lost: AtomicBool::new(false),
+                        #[cfg(target_os = "macos")]
+                        identity: Mutex::default(),
                     })
                 });
+            #[cfg(target_os = "macos")]
+            {
+                let mut id = t.identity.lock().unwrap();
+                let current = identity(folder);
+                if id.is_some() && *id != current {
+                    t.lost.store(true, Ordering::Release);
+                }
+                *id = current;
+            }
             groups
                 .entry(folder.clone())
                 .or_default()
@@ -267,8 +323,15 @@ impl FolderMonitor {
         )
         .context("フォルダーの変更監視を開始できない")?;
         let mut issue = None;
-        for (i, (path, dir)) in groups.iter().enumerate() {
-            if let Err(e) = dir.install(&mut watcher, path, i as u64) {
+        #[cfg(target_os = "macos")]
+        let results = install_batch(&groups, &mut watcher)?;
+        #[cfg(not(target_os = "macos"))]
+        let results = groups
+            .iter()
+            .enumerate()
+            .map(|(i, (path, dir))| watcher.watch_with(path, dir.config(path, i as u64)?));
+        for ((_, dir), result) in groups.iter().zip(results) {
+            if let Err(e) = result {
                 // A parent watch is optional when only the selected folder
                 // is accessible. Do not let one offline disk stop the rest.
                 for t in &dir.targets {
@@ -424,6 +487,40 @@ mod tests {
         expect(&mut monitor, &["rules"]);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn delayed_directory_create_only_invalidates_a_replaced_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let target = Arc::new(Target {
+            id: "root".into(),
+            folder: folder.clone(),
+            scope: WatchScope::Tree,
+            pending: Mutex::default(),
+            lost: AtomicBool::new(false),
+            identity: Mutex::new(identity(&folder)),
+        });
+        let parent = Directory {
+            children: vec![target.clone()],
+            ..Directory::default()
+        };
+        let watched = Directory {
+            targets: vec![target.clone()],
+            ..Directory::default()
+        };
+        let repair = AtomicBool::new(false);
+        let create = Ok(Event::new(EventKind::Create(CreateKind::Folder)).add_path(folder.clone()));
+        parent.record(&create, &repair);
+        watched.record(&create, &repair);
+        assert!(!repair.load(Ordering::Acquire));
+        fs::rename(&folder, temp.path().join("old")).unwrap();
+        fs::create_dir(&folder).unwrap();
+        parent.record(&create, &repair);
+        assert!(repair.load(Ordering::Acquire));
+        assert!(target.lost.load(Ordering::Acquire));
+    }
+
     #[test]
     fn editor_replacement_and_rename_only_touch_selected_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -545,6 +642,8 @@ mod tests {
                     scope,
                     pending: Mutex::default(),
                     lost: AtomicBool::new(false),
+                    #[cfg(target_os = "macos")]
+                    identity: Mutex::default(),
                 }));
         }
         let groups: Vec<_> = groups.into_iter().collect();

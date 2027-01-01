@@ -37,12 +37,12 @@ use crate::{
     wire::Hello,
 };
 pub use delta::{Delta, DeltaReport, IndexedFile};
-pub use disk::{ReceiverFiles, validate_destination_file};
+pub use disk::{ReceiverFiles, contains_path, validate_destination_file};
 pub use documents::{DocumentStage, DocumentTree, validate_document_file};
 pub use gitignore::gitignore_ancestors;
 pub use history::restore_legacy_history;
 pub use lanes::{Duplex, Lane, LaneSetup};
-pub use names::component as validate_file_name;
+pub use names::{component as validate_file_name, key as file_name_key};
 pub use one_way::{OneWay, SourceFile, WindowBaseline};
 
 type Digest = [u8; 32];

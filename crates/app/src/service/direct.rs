@@ -1,4 +1,4 @@
-//! An Android target may introduce its paired PCs to one another. Introductions
+//! A mobile target may introduce its paired PCs to one another. Introductions
 //! travel only in a resumed, authenticated session for that same target. Each
 //! PC still pins its counterpart's key and checks a separate reciprocal grant.
 use super::*;

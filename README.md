@@ -2,7 +2,7 @@
 
 <div align="center">
 
-**[操作画面を見る](https://ki2neon.github.io/N2K-File-Sync/)　・　[同期デモを試す](https://ki2neon.github.io/N2K-File-Sync/#demo)　・　[使い方](#同期を始める)　・　[リリースノート](https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.6.3)**
+**[操作画面を見る](https://ki2neon.github.io/N2K-File-Sync/)　・　[同期デモを試す](https://ki2neon.github.io/N2K-File-Sync/#demo)　・　[使い方](#同期を始める)　・　[リリースノート](https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.7.0)**
 
 </div>
 
@@ -17,10 +17,17 @@ PC とスマホ、または PC 同士でファイルやクリップボードを�
 <!-- downloads:start -->
 | インストーラー | 動作条件 |
 | --- | --- |
-| **[Windows 0.6.3 · EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.3/N2K-0.6.3-Windows-x64-Setup.exe)** | x64 · Windows 10 22H2 / 11 |
-| **[Android 0.6.3 · APK](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.3/N2K-0.6.3-Android.apk)** | 11+ · arm64-v8a / x86_64 |
+| **[Windows 0.7.0 · EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-Windows-x64-Setup.exe)** | x64 · Windows 10 22H2 / 11 |
+| **[Windows 0.7.0 · EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-Windows-arm64-Setup.exe)** | ARM64 · Windows 11 |
+| **[Ubuntu / Debian 0.7.0 · DEB](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-Linux-amd64.deb)** | x64 · Ubuntu 22.04+ / Debian 12+ |
+| **[Ubuntu / Debian 0.7.0 · DEB](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-Linux-arm64.deb)** | ARM64 · Ubuntu 22.04+ / Debian 12+ |
+| **[Fedora 0.7.0 · RPM](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-Linux-x86_64.rpm)** | x64 · サポート期間内の OS |
+| **[Fedora 0.7.0 · RPM](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-Linux-aarch64.rpm)** | ARM64 · サポート期間内の OS |
+| **[macOS 0.7.0 · DMG](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-macOS-Universal.dmg)** | 13+ · Intel / Apple Silicon |
+| **[Android 0.7.0 · APK](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-Android.apk)** | 11+ · arm64-v8a / x86_64 |
+| **[iOS 0.7.0 · IPA](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-iOS-arm64.ipa)** | 16+ · ARM64 · 再署名が必要 |
 
-[SHA-256](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.3/SHA256SUMS.txt) ・ [インストール手順と OS ごとの制限](docs/distribution.md) ・ [検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)
+[SHA-256](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/SHA256SUMS.txt) ・ [インストール手順と OS ごとの制限](docs/distribution.md) ・ [検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)
 <!-- downloads:end -->
 
 - **Windows・Linux**　Windows 版は未署名。Linux では Ubuntu・Debian 向けの DEB または Fedora 向けの RPM から CPU に合うものを選ぶ。

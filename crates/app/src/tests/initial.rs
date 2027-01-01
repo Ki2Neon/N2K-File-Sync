@@ -9,7 +9,7 @@ fn folder(engine: &Engine, source: bool) -> PairTarget {
 }
 
 fn registered(device: &Engine, peer: &Engine) -> Target {
-    wait("automatic first transfer", || {
+    wait_for_peers("automatic first transfer", device, peer, || {
         if let PairView::Failed(error) = device.snapshot().1.pair {
             panic!("{} failed to pair: {error}", device.platform.device);
         }

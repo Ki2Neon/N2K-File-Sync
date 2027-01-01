@@ -78,6 +78,32 @@ pub fn agree<S: Read + Write>(
     Ok(())
 }
 
+/// The caller continues on the same stream. The guest can send receipt
+/// timestamps immediately after its final ACK, even in the same TLS read.
+/// End buffering at the preceding ready barrier, before sending our ACK.
+pub fn saved<S: Read + Write>(stream: BufReader<&mut S>, host: bool) -> Result<()> {
+    const ACK: &[u8; 5] = b"saved";
+    ensure!(
+        stream.buffer().is_empty(),
+        "同期完了前に予期しないデータを受信した"
+    );
+    let stream = stream.into_inner();
+    let send = |stream: &mut S| -> Result<()> {
+        stream.write_all(ACK)?;
+        stream.flush()?;
+        Ok(())
+    };
+    if host {
+        send(stream)?;
+    }
+    let received = read::<5>(stream)?;
+    if !host {
+        send(stream)?;
+    }
+    ensure!(&received == ACK, "同期内容の確認に失敗した");
+    Ok(())
+}
+
 /// A quick scan costs a single status exchange, with no sleep or polling.
 /// A slower scanner periodically meets its peer here even if the peer has
 /// already finished. Only one endpoint writes at a time, including over USB.
@@ -512,6 +538,40 @@ pub fn digests<S: Read + Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_ack_leaves_coalesced_receipt_times_for_the_caller() -> Result<()> {
+        struct Session {
+            incoming: &'static [u8],
+            sent: Vec<u8>,
+            first: usize,
+        }
+        impl Read for Session {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let limit = std::mem::replace(&mut self.first, usize::MAX).min(buf.len());
+                self.incoming.read(&mut buf[..limit])
+            }
+        }
+        impl Write for Session {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.sent.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for first in [usize::MAX, 1, 2, 3, 4, 5] {
+            let mut session = Session {
+                incoming: b"saved12345678",
+                sent: vec![],
+                first,
+            };
+            saved(BufReader::new(&mut session), true)?;
+            assert_eq!(session.sent, b"saved");
+            assert_eq!(session.incoming, b"12345678");
+        }
+        Ok(())
+    }
 
     #[test]
     fn completed_scan_stays_in_step_with_a_busy_peer() -> Result<()> {

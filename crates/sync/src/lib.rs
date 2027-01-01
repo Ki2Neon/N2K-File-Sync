@@ -697,7 +697,7 @@ fn run<S: Read + Write>(
     if let Some(staged) = staged {
         history.commit(staged)?;
     }
-    wire::agree(&mut stream, host, b"saved")?;
+    wire::saved(stream, host)?;
     let details = if delta.is_some() {
         let mut details = DeltaReport::new(full, host, &plan, &mine, &theirs, published);
         if let Some(window) = window {

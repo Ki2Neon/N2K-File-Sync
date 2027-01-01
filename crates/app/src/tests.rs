@@ -55,6 +55,29 @@ fn add(e: &Engine) -> String {
     item(e, &e.platform.inbox)
 }
 fn wait(hint: &str, check: impl Fn() -> bool) {
+    wait_with_details(hint, check, String::new);
+}
+
+fn wait_for_peers(hint: &str, a: &Engine, b: &Engine, check: impl Fn() -> bool) {
+    wait_with_details(hint, check, || {
+        let describe = |engine: &Engine| {
+            let data = engine.inner();
+            format!(
+                "{} active={} pending={} waiting={} issue={:?} errors={:?} last error={:?}",
+                engine.platform.device,
+                data.task.is_some(),
+                data.schedule.requested.len(),
+                data.status.waiting.len(),
+                data.status.issue,
+                data.status.errors.values().collect::<Vec<_>>(),
+                data.prefs.history.first().and_then(|e| e.error.as_deref()),
+            )
+        };
+        format!("\n{}\n{}", describe(a), describe(b))
+    });
+}
+
+fn wait_with_details(hint: &str, check: impl Fn() -> bool, details: impl Fn() -> String) {
     // Hosted Windows runners can take longer to flush a three-peer transfer.
     // This changes only the test deadline. Production timeouts stay unchanged.
     let limit = std::env::var("N2K_TEST_WAIT_SECONDS")
@@ -66,7 +89,8 @@ fn wait(hint: &str, check: impl Fn() -> bool) {
     while !check() {
         assert!(
             start.elapsed() < Duration::from_secs(limit),
-            "timeout: {hint}"
+            "timeout: {hint}{}",
+            details()
         );
         thread::sleep(Duration::from_millis(35));
     }
@@ -201,7 +225,7 @@ fn qr_roles(
     let PairView::Done(local, _) = guest.snapshot().1.pair else {
         unreachable!()
     };
-    wait("initial sync", || {
+    wait_for_peers("initial sync", host, guest, || {
         guest
             .settings()
             .target(&local)
@@ -211,7 +235,7 @@ fn qr_roles(
             .last
             .is_some()
     });
-    wait("both acknowledged", || {
+    wait_for_peers("both acknowledged", host, guest, || {
         host.settings()
             .target(id)
             .unwrap()

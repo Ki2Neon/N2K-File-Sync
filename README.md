@@ -10,7 +10,7 @@
 
 PC とスマホ、または PC 同士でファイルやクリップボードを直接同期する。写真を別の端末にバックアップして、元の端末の容量も空けられる。N2K のアカウントやクラウドは不要。現在の対応 OS と CPU は下の配布一覧で確認できる。
 
-> **0.6.2 の新機能**　登録済みの機器から届いた[登録依頼](https://ki2neon.github.io/N2K-File-Sync/#notifications)を、OS 通知とアプリ内の両方で確認できる。通知を開いただけで共有は始まらない。
+> **0.6.3 の修正**　スマホから PC にファイルを送った直後に初回同期が完了しない場合がある問題を修正。LAN の許可範囲を変更した直後の接続表示も改善した。
 >
 > **ブラウザーで試す**　[クリップボードの貼り付け例](https://ki2neon.github.io/N2K-File-Sync/#clipboard) ・ [バックアップの削除候補を試算](https://ki2neon.github.io/N2K-File-Sync/#backup)
 
@@ -42,7 +42,7 @@ Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開�
 
 ## 以前の版からの更新
 
-**0.6.0・0.6.1 からは登録を維持したまま更新できる。** 登録依頼を通知で受け取るには両端を 0.6.2 以降に更新する。
+**0.6.0～0.6.2 からは登録を維持したまま更新できる。** 登録依頼を通知で受け取るには両端を 0.6.2 以降に更新する。0.6.3 の初回同期の修正を利用するには受信側の PC を更新する。
 
 Android では許可済みのクリップボード受信をロック中も自動で反映する。手動に切り替えるには[自動コピーの設定](docs/assets/android-notifications.png)をオフにする。
 
@@ -284,7 +284,7 @@ rustup target add aarch64-linux-android x86_64-linux-android
 ~~~
 
 - Android 版だけを作るには `.\scripts\android.ps1 -Abi all -Variant local` を実行する。ファイル名のバージョンには Gradle の `versionName` を使う。
-- `-Abi arm64-v8a` または `-Abi x86_64` を指定した場合は、`n2k-0.6.2-arm64-v8a-local.apk` のように対象の CPU もファイル名に入る。
+- `-Abi arm64-v8a` または `-Abi x86_64` を指定した場合は、`n2k-0.6.3-arm64-v8a-local.apk` のように対象の CPU もファイル名に入る。
 - `-Variant debug` は開発用。`-Variant release` は未署名 APK。両 CPU を含む release ビルドを GitHub Actions の承認付き環境で署名する。0.6.2 までの配布版と同じ鍵を使う。
 - [Dioxus 画面・接続制御](crates/app/src) と [Android の権限・USB 連携](android/app/src/main/kotlin/io/n2k/sync/MainActivity.kt) を含む。Android のビルドスクリプトが Wry の Kotlin コードと Rust の共有ライブラリを生成してから Gradle を実行する。
 

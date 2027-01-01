@@ -1,0 +1,41 @@
+name: Verify release candidates on devices
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: verify-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      draft: ${{ steps.create.outputs.draft }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_MODE: qa
+        run: python3 scripts/distribution.py prepare
+  build:
+    needs: prepare
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      mode: qa
+      draft: ${{ needs.prepare.outputs.draft }}
+  device-check:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    environment:
+      name: device-qa
+      url: https://github.com/${{ github.repository }}/releases
+    steps:
+      - name: Record physical device approval for this SHA
+        run: echo "Device QA approved for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

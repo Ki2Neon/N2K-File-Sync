@@ -373,6 +373,7 @@ impl Ui {
         });
     }
 
+    #[cfg_attr(target_os = "ios", allow(unused_mut))]
     fn pick_as(mut self, action: FolderAction) {
         if *self.busy.peek() {
             return;

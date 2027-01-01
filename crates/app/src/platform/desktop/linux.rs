@@ -186,6 +186,10 @@ pub(super) fn write(data: Data) -> Result<()> {
     let target = |name, value| TargetEntry::new(name, TargetFlags::empty(), value);
     let mut targets = vec![target(MARKER, 0)];
     let mut urls = Vec::new();
+    let png = paste_png(&data);
+    if png.is_some() {
+        targets.push(target("image/png", 4));
+    }
     match &data {
         Data::Text(_) => {
             for name in [
@@ -219,6 +223,11 @@ pub(super) fn write(data: Data) -> Result<()> {
             8,
             format!("copy\n{}", urls.join("\n")).as_bytes(),
         ),
+        4 => {
+            if let Some(bytes) = &png {
+                selection.set(&selection.target(), 8, bytes);
+            }
+        }
         _ => selection.set(&selection.target(), 8, &[1]),
     });
     ensure!(ok, "クリップボードに書き込めない");

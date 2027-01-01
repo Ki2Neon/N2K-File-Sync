@@ -67,6 +67,11 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def check_digest(path, target):
+    expected = json.loads(os.environ["BUILD_DIGESTS"]).get(target)
+    require(sha256(path) == expected, f"Draft differs from {target} build")
+
+
 def validate_package(path, target):
     require(path.is_file() and not path.is_symlink() and path.stat().st_size > 100_000, f"Missing/truncated {path.name}")
     with path.open("rb") as f:
@@ -189,12 +194,20 @@ def collect(directory, release, names):
 def publish():
     r = draft()
     files = {filename(t): t for t in select("release")}
-    collect(DIST, r, files.keys())
+    previous_sum = [a for a in r["assets"] if a["name"] == CHECKSUM]
+    require(len(previous_sum) <= 1, "Duplicate checksums")
+    collect(DIST, {"assets": [a for a in r["assets"] if a["name"] != CHECKSUM]}, files.keys())
+    require(sha256(DIST / filename("android")) == os.environ["ANDROID_DIGEST"], "APK was replaced after signing")
     for name, t in files.items():
         validate_package(DIST / name, t)
+        if t != "android":
+            check_digest(DIST / name, t)
     sums = "".join(f"{sha256(DIST / name)}  {name}\n" for name in sorted(files))
     (DIST / CHECKSUM).write_bytes(sums.encode())
-    upload(DIST / CHECKSUM, CHECKSUM)
+    if previous_sum:
+        require(previous_sum[0]["digest"] == "sha256:" + sha256(DIST / CHECKSUM), "Mismatched checksums on retry")
+    else:
+        upload(DIST / CHECKSUM, CHECKSUM)
     r = draft()
     verify = DIST / "verified"
     collect(verify, r, [*files, CHECKSUM])
@@ -232,6 +245,7 @@ def main():
             name = "unsigned.apk" if mode == "release" else file.name
         validate_package(file, target)
         if mode != "ci":
+            output(target, sha256(file))
             upload(file, name)
     elif args.action == "publish":
         require(mode == "release", "Public release requires a tag")

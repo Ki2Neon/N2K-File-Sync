@@ -17,7 +17,7 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$contents/Resources/N2K.icns"
 lipo -create target/{x86_64,aarch64}-apple-darwin/release/n2k -output "$contents/MacOS/n2k"
-lipo -verify_arch arm64 x86_64 "$contents/MacOS/n2k"
+lipo "$contents/MacOS/n2k" -verify_arch arm64 x86_64
 cat > "$contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

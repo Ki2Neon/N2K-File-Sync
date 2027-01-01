@@ -596,7 +596,7 @@ fn SaveLocation(expires: Instant, keep_expired: bool) -> Element {
     let inbox = rsx! {};
     #[cfg(target_os = "ios")]
     let inbox = rsx! {
-        p { class:"path", "この iPhone 内 / N2K / Sync / {label}" }
+        p { class:"path", "「ファイル」/ N2K / Sync / {label}" }
         button { class:"primary full", disabled:*ui.busy.read(),
             onclick:move |_| ui.engine.choose_destination(expires,service::SaveTo::Inbox {}, keep()), "標準の保存先を使う" }
     };

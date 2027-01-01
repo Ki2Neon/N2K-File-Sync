@@ -1,5 +1,5 @@
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+    if cfg!(target_os = "macos") && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
         ios();
     }
     #[cfg(windows)]
@@ -60,6 +60,7 @@ fn ios() {
     for framework in [
         "Foundation",
         "UIKit",
+        "CoreGraphics",
         "QuartzCore",
         "AVFoundation",
         "Photos",

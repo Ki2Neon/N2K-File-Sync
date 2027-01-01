@@ -1,4 +1,6 @@
 import os
+import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,9 +8,55 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import distribution as d
+import downloads
+import sign_android
 
 
 class DistributionTest(unittest.TestCase):
+    def test_first_release_does_not_link_unverified_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            self.assertTrue((d.ROOT / "docs/distribution.md").is_file())
+            for f in ("README.md", "docs/index.html"):
+                shutil.copyfile(d.ROOT / f, root / f)
+            files = [d.filename(t, "1.2.3") for t in ("windows-x64", "android")]
+            downloads.update("1.2.3", files, root)
+            page = root / "docs/index.html"
+            first = page.read_text(encoding="utf-8")
+            self.assertEqual(first.count("data-package="), 2)
+            self.assertNotIn("/n2k.exe", first)
+            self.assertNotIn("releases/download/v0.6.2/", first)
+            downloads.update("1.2.3", files, root)
+            self.assertEqual(page.read_text(encoding="utf-8"), first)
+            full = [d.filename(t, "2.0.1") for t in d.TARGETS]
+            downloads.update("2.0.1", full, root)
+            for f in (page, root / "README.md"):
+                text = f.read_text(encoding="utf-8")
+                for name in full:
+                    self.assertIn("/v2.0.1/" + name, text)
+            self.assertEqual(page.read_text(encoding="utf-8").count("data-package="), 9)
+
+    def test_build_digest_is_independent_of_github_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "unsigned.apk"
+            p.write_bytes(b"verified")
+            with patch.dict(os.environ, {"BUILD_DIGESTS": json.dumps({"android": d.sha256(p)})}):
+                d.check_digest(p, "android")
+                p.write_bytes(b"changed")
+                with self.assertRaises(ValueError):
+                    d.check_digest(p, "android")
+
+    def test_android_identity_and_minimum_sdk(self):
+        good = "V3.0 Signer: certificate SHA-256 digest: " + sign_android.CERTIFICATE
+        info = "package: name='io.n2k.sync' versionCode='10' versionName='0.6.3'\nminSdkVersion:'30'"
+        with patch.object(sign_android, "tool", side_effect=[good, info]):
+            self.assertEqual(sign_android.inspect("a.apk"), (10, "0.6.3"))
+        for cert, metadata in [(good + "a", info), (good, info.replace("io.n2k", "other")),
+                               (good, info.replace("30", "31"))]:
+            with patch.object(sign_android, "tool", side_effect=[cert, metadata]), self.assertRaises(ValueError):
+                sign_android.inspect("a.apk")
+
     def test_allowlist(self):
         states = {k: "development" for k in d.TARGETS}
         states.update({"windows-x64": "public", "android": "public", "deb-x64": "testing"})

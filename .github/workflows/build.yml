@@ -1,6 +1,10 @@
 name: Package N2K
 on:
   workflow_call:
+    outputs:
+      checksums:
+        description: SHA-256 emitted once per package before draft upload
+        value: ${{ toJSON(jobs.package.outputs) }}
     inputs:
       mode:
         required: true
@@ -32,6 +36,16 @@ jobs:
           echo "matrix=$(python3 scripts/distribution.py matrix)" >> "$GITHUB_OUTPUT"
   package:
     needs: select
+    outputs:
+      windows-x64: ${{ steps.stage.outputs.windows-x64 }}
+      windows-arm64: ${{ steps.stage.outputs.windows-arm64 }}
+      deb-x64: ${{ steps.stage.outputs.deb-x64 }}
+      deb-arm64: ${{ steps.stage.outputs.deb-arm64 }}
+      rpm-x64: ${{ steps.stage.outputs.rpm-x64 }}
+      rpm-arm64: ${{ steps.stage.outputs.rpm-arm64 }}
+      macos: ${{ steps.stage.outputs.macos }}
+      android: ${{ steps.stage.outputs.android }}
+      ios: ${{ steps.stage.outputs.ios }}
     name: ${{ matrix.target }}
     strategy:
       fail-fast: false
@@ -88,7 +102,11 @@ jobs:
           docker run --rm -e RUST_VERSION -e CARGO_INCREMENTAL -v "$PWD:/src" "$image" bash /src/scripts/linux.sh "${TARGET%%-*}"
       - name: macOS native tests
         if: startsWith(matrix.target, 'macos')
-        run: cargo test --locked --workspace
+        run: |
+          # /var is a symlink on macOS. Exercise SQLite NOFOLLOW and
+          # FSEvents with a physical root, as in Application Support.
+          export TMPDIR="$(cd "$TMPDIR" && pwd -P)"
+          cargo test --locked --workspace --no-fail-fast
       - name: Universal DMG
         if: matrix.target == 'macos'
         run: bash scripts/macos.sh
@@ -100,10 +118,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
         if: matrix.target == 'android'
         with:
-          packages: 'platform-tools platforms;android-37 build-tools;37.0.0 ndk;28.2.13676358'
+          packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0 ndk;28.2.13676358'
           log-accepted-android-sdk-licenses: false
       - name: Android
         if: matrix.target == 'android'
@@ -121,6 +139,7 @@ jobs:
         shell: bash
         run: python3 scripts/distribution.py stage "$TARGET"
       - name: Stage only in the private draft
+        id: stage
         if: inputs.mode != 'ci' && matrix.target != 'macos-intel-test'
         shell: bash
         env:

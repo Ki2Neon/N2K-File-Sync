@@ -124,6 +124,20 @@ impl Engine {
             cache,
             cutoff: t.free_space.then(|| (SystemTime::now(), days)),
         };
+        #[cfg(target_os = "ios")]
+        let photos = if t.profile.tree_uri.as_deref() == Some(platform::PHOTOS) {
+            t.validate(&self.live_platform()?)?;
+            Some(platform::photo_batch(
+                Some(
+                    self.platform
+                        .state
+                        .join(format!("photos-{}.cursor", b.grant)),
+                ),
+                &ctl.stop,
+            )?)
+        } else {
+            None
+        };
         let id = if !t.scope.directory
             && t.free_space
             && b.last.is_some()
@@ -133,6 +147,17 @@ impl Engine {
             // Keep the binding strictly scoped and never enumerate siblings.
             *blake3::hash(t.scope.resolved.as_os_str().as_encoded_bytes()).as_bytes()
         } else {
+            #[cfg(target_os = "ios")]
+            let root = if let Some(snapshot) = &photos {
+                Archive::open(
+                    &index::inventory_options(t, &self.platform),
+                    Some(snapshot.clone()),
+                    None,
+                )?
+            } else {
+                self.backup_root(t)?
+            };
+            #[cfg(not(target_os = "ios"))]
             let root = self.backup_root(t)?;
             let id = root.id();
             batch.collect(root, "", ctl, |_, _| true, mode)?;
@@ -148,6 +173,10 @@ impl Engine {
         // clock. An active cleanup job itself is not proof of connectivity.
         let confirmed = Instant::now();
         let verified = self.index.backup_receipts(t, b, peer_root, &batch, ctl)?;
+        #[cfg(target_os = "ios")]
+        if let Some(snapshot) = photos {
+            snapshot.finish()?;
+        }
         if !t.free_space {
             return Ok((totals, peer_root));
         }

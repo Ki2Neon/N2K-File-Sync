@@ -70,17 +70,51 @@ pub(crate) fn use_clip(serial: u64, share: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn read_clip() -> Result<()> {
+pub(crate) fn read_clip(target: &str) -> Result<()> {
     let engine = service::engine()?;
-    ensure!(engine.clip_mask() != 0, "クリップボードの送信先が未接続");
-    capture(engine, true)
+    ensure!(
+        engine.target_clip_mask(target) != 0,
+        "クリップボードの送信先が未接続"
+    );
+    capture(engine, Some(target))
 }
 
-fn capture(engine: &Arc<service::Engine>, manual: bool) -> Result<()> {
+pub(crate) async fn send_items(target: String, folder: bool) -> Result<()> {
+    let engine = service::engine()?;
+    let Some(selection) = pick(!folder, false).await? else {
+        return Ok(());
+    };
+    let mut profile = Profile::new(&engine.platform);
+    profile.root = selection.path;
+    profile.bookmark = selection.bookmark;
+    profile.validate_path(&engine.platform)?;
+    ensure!(
+        profile.root.is_dir() == folder,
+        "選択した項目の種類が一致しない"
+    );
+    let name = profile
+        .root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("項目名が不正")?;
+    ensure!(
+        service::clipboard::included(engine.target_clip_mask(&target), name, folder),
+        "接続先またはデータの種類を確認"
+    );
+    engine.capture_for(
+        SystemTime::now(),
+        Data::Paths(vec![profile.root], None),
+        Some(&target),
+    );
+    Ok(())
+}
+
+fn capture(engine: &Arc<service::Engine>, target: Option<&str>) -> Result<()> {
+    let manual = target.is_some();
     if !ACTIVE.load(Ordering::Acquire) {
         return Ok(());
     }
-    let mask = engine.clip_mask();
+    let mask = target.map_or_else(|| engine.clip_mask(), |id| engine.target_clip_mask(id));
     let change = call(json!({"op":"change","manual":manual,"mask":mask}))?;
     if change["changed"] != true || mask == 0 {
         return Ok(());
@@ -93,8 +127,10 @@ fn capture(engine: &Arc<service::Engine>, manual: bool) -> Result<()> {
     if !ACTIVE.load(Ordering::Acquire) {
         return Ok(());
     }
-    if let Some(text) = value["text"].as_str() {
-        engine.capture(now, Data::Text(text.to_owned().into()));
+    if value["sensitive"] == true {
+        engine.capture_for(now, Data::Sensitive, target);
+    } else if let Some(text) = value["text"].as_str() {
+        engine.capture_for(now, Data::Text(text.to_owned().into()), target);
     } else if value["files"] == true {
         let paths = std::fs::read_dir(cache.path())?
             .map(|e| e.map(|v| v.path()))
@@ -105,7 +141,7 @@ fn capture(engine: &Arc<service::Engine>, manual: bool) -> Result<()> {
                 .is_ok_and(|md| md.is_file() || md.is_dir())),
             "リンクは送信できない"
         );
-        engine.capture(now, Data::Paths(paths, Some(cache)));
+        engine.capture_for(now, Data::Paths(paths, Some(cache)), target);
     } else if manual {
         bail!("送信できるコピーがない。ペースト許可とデータの種類を確認");
     }
@@ -115,7 +151,7 @@ fn capture(engine: &Arc<service::Engine>, manual: bool) -> Result<()> {
 pub(crate) fn monitor_clipboard(weak: Weak<service::Engine>) {
     std::thread::spawn(move || {
         while let Some(engine) = weak.upgrade() {
-            if ACTIVE.load(Ordering::Acquire) && capture(&engine, false).is_err() {
+            if ACTIVE.load(Ordering::Acquire) && capture(&engine, None).is_err() {
                 engine.clip_notice("コピーの読み取り権限と形式を確認");
             }
             let serial = RECEIPT.lock().unwrap().as_ref().map(|(n, _)| *n);

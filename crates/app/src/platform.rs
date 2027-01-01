@@ -1,6 +1,8 @@
+use std::path::PathBuf;
+#[cfg(not(target_os = "ios"))]
 use std::{
     collections::BTreeSet,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
 };
 
 use anyhow::{Context, Result};
@@ -19,6 +21,7 @@ pub enum WatchScope {
 
 // Paths are hints relative to an approved root. A rules-only watch may
 // point at a repository ancestor whose paths are outside that root.
+#[cfg(not(target_os = "ios"))]
 impl WatchScope {
     fn hint(&self, path: &Path) -> Option<String> {
         match self {
@@ -49,6 +52,7 @@ impl WatchScope {
 
 // Coalesce repeated writes without retaining an unbounded OS event queue.
 // Once detail is lost, later paths cannot narrow the required full scan.
+#[cfg(not(target_os = "ios"))]
 #[derive(Default)]
 struct PendingPaths {
     full: bool,
@@ -56,6 +60,7 @@ struct PendingPaths {
     paths: BTreeSet<String>,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl PendingPaths {
     fn record(&mut self, path: Option<String>) {
         if self.full {
@@ -83,7 +88,7 @@ impl PendingPaths {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "ios")))]
 impl FolderMonitor {
     fn changes(&mut self) -> Result<Vec<(String, Option<String>)>> {
         self.poll_changes(false)
@@ -104,6 +109,14 @@ impl FolderMonitor {
 mod android;
 #[cfg(target_os = "android")]
 pub use android::*;
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[path = "platform/ios/budget.rs"]
+mod ios_budget;
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[path = "platform/ios/watch.rs"]
+mod ios_watch;
 
 #[cfg(target_os = "ios")]
 mod ios;

@@ -61,6 +61,30 @@ fn file_urls(paths: &[PathBuf]) -> Result<Vec<String>> {
         .collect()
 }
 
+// Offer a single PNG to image editors as well as file managers. Larger
+// transfers stay file-backed so a paste never allocates the whole batch.
+fn paste_png(data: &Data) -> Option<Zeroizing<Vec<u8>>> {
+    use std::io::Read;
+    const MAX_PASTE: u64 = 16 * 1024 * 1024;
+    let Data::Paths(paths, _) = data else {
+        return None;
+    };
+    let [path] = paths.as_slice() else {
+        return None;
+    };
+    let md = path.symlink_metadata().ok()?;
+    if !md.is_file() || md.len() > MAX_PASTE || !path.extension()?.eq_ignore_ascii_case("png") {
+        return None;
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_PASTE + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_PASTE && bytes.starts_with(b"\x89PNG\r\n\x1a\n")).then_some(bytes)
+}
+
 // Never open arbitrary file URLs advertised by another application's
 // clipboard. File grants come from the user's file picker instead.
 fn materialize(engine: &Engine, raw: Raw) -> Result<Data> {
@@ -96,12 +120,20 @@ fn capture(engine: &'static Arc<Engine>, at: SystemTime, raw: Raw, target: Optio
         return;
     }
     // Image conversion and the local privacy classifier must not block input.
-    tokio::task::spawn_blocking(move || match materialize(engine, raw) {
-        Ok(event) => match target {
-            Some(id) => engine.capture_for(at, event, Some(&id)),
-            None => engine.capture(at, event),
-        },
-        Err(_) => engine.clip_notice("コピーを読み取れなかった"),
+    static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let Ok(slot) = JOBS.try_acquire() else {
+        engine.clip_notice("コピーの処理中。少し待って送信し直す");
+        return;
+    };
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        match materialize(engine, raw) {
+            Ok(event) => match target {
+                Some(id) => engine.capture_for(at, event, Some(&id)),
+                None => engine.capture(at, event),
+            },
+            Err(_) => engine.clip_notice("コピーを読み取れなかった"),
+        }
     });
 }
 

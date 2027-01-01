@@ -1,6 +1,6 @@
 //! iOS uses the same authenticated scheduler as Android. UIKit only handles
 //! gestures, scoped URLs, PhotoKit resources, and process lifecycle events.
-use super::{Platform, WatchScope};
+use super::Platform;
 use crate::{
     data::{NoticeKind, Profile, Settings},
     service,
@@ -18,10 +18,11 @@ use std::{
     time::Duration,
 };
 
+mod budget;
 mod clipboard;
 pub(crate) use clipboard::*;
 mod photos;
-pub(crate) use photos::{PHOTOS, open_tree, tree_label};
+pub(crate) use photos::{PHOTOS, open_tree, photo_batch, photo_state, tree_label};
 mod watch;
 pub use watch::FolderMonitor;
 
@@ -171,6 +172,14 @@ pub(crate) fn restore(settings: &mut Settings, p: &Platform) -> Result<()> {
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn suspended() -> bool {
+    SUSPENDED.load(Ordering::Acquire)
+}
+pub(crate) fn foreground() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+}
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn n2k_ios_event(raw: *const c_char) {
@@ -200,6 +209,7 @@ unsafe extern "C" fn n2k_ios_event(raw: *const c_char) {
         Some("active") => {
             ACTIVE.store(event["value"] == true, Ordering::Release);
             if ACTIVE.load(Ordering::Acquire) {
+                SUSPENDED.store(false, Ordering::Release);
                 std::thread::spawn(|| {
                     if let Ok(e) = service::engine() {
                         e.wake()
@@ -207,7 +217,18 @@ unsafe extern "C" fn n2k_ios_event(raw: *const c_char) {
                 });
             }
         }
+        Some("expired") => {
+            if !foreground() {
+                SUSPENDED.store(true, Ordering::Release);
+                std::thread::spawn(|| {
+                    if let Ok(engine) = service::engine() {
+                        engine.suspend_ios();
+                    }
+                });
+            }
+        }
         Some("background") => {
+            SUSPENDED.store(false, Ordering::Release);
             std::thread::spawn(move || {
                 if let Ok(engine) = service::engine()
                     && engine.settings().resident
@@ -215,7 +236,8 @@ unsafe extern "C" fn n2k_ios_event(raw: *const c_char) {
                     engine.wake();
                     for n in 0..100 {
                         std::thread::sleep(Duration::from_secs(1));
-                        if !engine.settings().resident
+                        if suspended()
+                            || !engine.settings().resident
                             || ACTIVE.load(Ordering::Acquire)
                             || (n >= 10 && engine.snapshot().1.active.is_none())
                         {

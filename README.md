@@ -14,12 +14,14 @@ Windows と Android の端末間でファイルやクリップボードを同期
 >
 > **ブラウザーで試す**　[クリップボードの貼り付け例](https://ki2neon.github.io/N2K-File-Sync/#clipboard) ・ [バックアップの削除候補を試算](https://ki2neon.github.io/N2K-File-Sync/#backup)
 
-| ダウンロード | 動作条件 |
+<!-- downloads:start -->
+| インストーラー | 動作条件 |
 | --- | --- |
-| **[Windows 0.6.2 インストーラー](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-x64-Setup.exe)** ・ [単体版 EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/n2k.exe) | x64、[WebView2 Runtime](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/) と [Visual C++ ランタイム x64](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist) |
-| **[Android 0.6.2 APK](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-Android.apk)** | Android 11 以降、arm64-v8a または x86_64 |
+| **[Windows 0.6.2 · EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-x64-Setup.exe)** | x64 · Windows 10 22H2 / 11 |
+| **[Android 0.6.2 · APK](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-Android.apk)** | 11+ · arm64-v8a / x86_64 |
 
-[Windows・Android の SHA-256](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/SHA256SUMS.txt) ・ [検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)
+[SHA-256](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/SHA256SUMS.txt) ・ [インストール手順と OS ごとの制限](docs/distribution.md) ・ [検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)
+<!-- downloads:end -->
 
 Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開発用の local 版からは上書きできない。** 0.4.x 以前の Android 版は、移行後の端末鍵を読み取れない。更新前に[更新時の注意](#以前の版からの更新)を確認する。
 
@@ -247,6 +249,8 @@ LAN の待受は TLS 接続とその後の認証・接続先の判定に各 10 �
 
 ## ソースからビルド
 
+[5 OS のビルド・検証・リリース手順](docs/distribution.md)を参照。以下のローカルビルドは開発用。新規の正式配布には単体 EXE を含めない。
+
 Windows PowerShell または PowerShell 7 でリポジトリ直下から実行する。Rust 1.94.1 の MSVC ツールチェーン、Visual Studio の C++ ビルドツール、Windows SDK、CMake、Ninja、WebView2 Runtime を用いた。
 
 Windows x64 の本体・インストーラーと Android の APK をまとめて生成する。初回は下記の Windows と Android のビルド環境を両方用意する。追加の Cargo プラグインは不要。
@@ -258,7 +262,7 @@ cargo dist
 | 出力 | 内容 |
 | --- | --- |
 | `dist\n2k.exe` | Windows x64 の実行ファイル |
-| `dist\N2K-<バージョン>-x64-Setup.exe` | [NSIS インストーラー](scripts/N2K.nsi) |
+| `dist\N2K-<バージョン>-Windows-x64-Setup.exe` | [NSIS インストーラー](scripts/N2K.nsi) |
 | `dist\n2k-<バージョン>-local.apk` | arm64-v8a と x86_64 を含む最適化済みの APK。開発用の鍵で署名 |
 
 `cargo dist` は [Windows](scripts/windows.ps1) → [Android](scripts/android.ps1) の順で実行し、失敗した時点で停止する。失敗した場合、`dist` に前回の出力が残ることがある。
@@ -281,7 +285,7 @@ rustup target add aarch64-linux-android x86_64-linux-android
 
 - Android 版だけを作るには `.\scripts\android.ps1 -Abi all -Variant local` を実行する。ファイル名のバージョンには Gradle の `versionName` を使う。
 - `-Abi arm64-v8a` または `-Abi x86_64` を指定した場合は、`n2k-0.6.2-arm64-v8a-local.apk` のように対象の CPU もファイル名に入る。
-- `-Variant debug` は開発用。`-Variant release` は未署名 APK。GitHub Releases の APK は両 CPU を含む release ビルドをローカルで配布用の鍵で署名したもの。
+- `-Variant debug` は開発用。`-Variant release` は未署名 APK。両 CPU を含む release ビルドを GitHub Actions の承認付き環境で署名する。0.6.2 までの配布版と同じ鍵を使う。
 - [Dioxus 画面・接続制御](crates/app/src) と [Android の権限・USB 連携](android/app/src/main/kotlin/io/n2k/sync/MainActivity.kt) を含む。Android のビルドスクリプトが Wry の Kotlin コードと Rust の共有ライブラリを生成してから Gradle を実行する。
 
 Android 版の常駐時に Activity を開き直せるよう、[レンダラーのビルド処理](scripts/android-renderer.ps1)は Cargo.lock で固定した Tao、Wry、Dioxus Desktop のソースを target/android-renderer へ複製し、対象のハッシュを確認してライフサイクル処理を修正する。変更箇所は既存のイベントループの再利用、再作成時の Activity の引き継ぎ、JNI ローカル参照の解放、閉じたウィンドウのソケットと待機スレッドの終了。Android ビルド時だけコピーを参照する。Cargo のキャッシュは書き換えない。

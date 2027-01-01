@@ -1,0 +1,45 @@
+# N2K のインストールと配布
+
+[公開済みのファイル](https://github.com/Ki2Neon/N2K-File-Sync/releases/latest)と同じバージョンの `SHA256SUMS.txt` でファイルを照合する。公開前の対応目標も下表に含む。リリースに該当ファイルがなければ、その版は未配布。
+
+| 対象 | 形式 | 手順・制限 |
+| --- | --- | --- |
+| Windows 10 22H2 x64・11 x64/ARM64 | Setup.exe | CPU に合う版を実行。ユーザーごとに導入。未署名。[WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) と [Visual C++ ランタイム](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist) が必要 |
+| Ubuntu 22.04 以降・Debian 12 以降 | amd64 / arm64 DEB | ファイル管理ソフトで開くか、ダウンロード先で `sudo apt install ./ファイル名.deb` |
+| 保守中の Fedora | x86_64 / aarch64 RPM | ダウンロード先で `sudo dnf install ./ファイル名.rpm` |
+| macOS 13 以降 | Universal DMG | Intel と Apple Silicon 共通。DMG を開いて N2K を「アプリケーション」にコピーし、取り出してから起動 |
+| Android 11 以降 | APK | arm64-v8a と x86_64 共通。提供元と署名を確認してインストール。既存の配布版に上書き可能。開発用の署名とは異なる |
+| iOS 16 以降 | ARM64 IPA | 実機用の未署名 IPA。自分の Apple Account で再署名してインストール。特定のツールやアプリストアへの登録は不要 |
+
+コマンドの `ファイル名` はダウンロードしたファイル名に置換。チェックサムは Windows では `Get-FileHash -Algorithm SHA256 -LiteralPath .\ファイル名`、Linux では `sha256sum ファイル名`、macOS では `shasum -a 256 ファイル名` で確認できる。
+
+## OS ごとの注意
+
+- Windows は更新前にトレイから終了する。旧単体版からの移行時は古い自動起動をオフにし、同じ Windows ユーザーでインストールする。端末鍵・設定・履歴・同期先はアンインストーラーで消さない。
+- Linux は GTK 3 と WebKitGTK 4.1（2.40 以上）が必要。初回は Secret Service を使い、利用できない場合はパスワードで鍵を保護する。パスワードを忘れると既存の登録を復元できない。トレイは StatusNotifier 対応環境で使用する。Wayland で常時監視できない場合は手動でコピーする。Android 接続用の udev ルールは AOA 切替後の機器が対象。切替前の MTP にアクセスできない場合は LAN を使う。
+- Mac 版はアドホック署名で配布し、Developer ID 署名と公証を前提にしていない。初回起動で警告が出た場合は入手元とハッシュを確認し、[Apple の案内](https://support.apple.com/ja-jp/102445)を参照する。更新時にログインキーチェーンの許可を求められる場合がある。
+- Linux と Mac のファイル・フォルダーのクリップボード送信は選択画面で明示的に指定する。Android の USB 接続にはアクセサリーモード対応の実機とケーブルが必要。[USB 接続条件](../crates/usb/README.md)を参照。
+- iOS は [Sideloadly](https://sideloadly.io/) などで再署名できる。無料アカウントの[プロビジョニング期限は7日](https://developer.apple.com/help/account/basics/about-your-developer-account)。期限前に同じアカウント・アプリ ID で更新する。署名元や ID が変わると以前の鍵にアクセスできなくなる場合がある。既存アプリを消す前にファイルを退避する。
+- iOS はローカルネットワークとカメラを許可し、PC の QR から LAN で登録する。USB-AOA は Android 専用。「ファイル」で選択した場所の権限が失効したら再選択する。写真のバックアップは許可された端末内の原本が対象。複数の原本を含む写真や確認不足のファイルは削除しない。写真削除には OS の承認が必要。クリップボードの操作は前面で行う。常時待受は保証されない。
+
+## リリース担当者向け
+
+公開対象は [distribution.json](../scripts/distribution.json) で管理する。状態は `development`（CI のみ）、`testing`（実機確認の候補にも含める）、`public`（正式配布）。既存の Windows x64 と Android は常に公開対象。過去の単体 EXE は過去のリリースだけに残す。
+
+1. 通常の push と Pull Request で `ci.yml` がテストと全ターゲットのビルドを行う。Android は開発署名。CI で生成したファイルは公開しない。ローカルの `cargo dist` も引き続き Windows と Android の開発確認専用。
+2. 新規 OS・CPU は下記の実機検証を行う。機能と検証が揃ったものだけ `public` に変更する。Cargo.toml、Cargo.lock、Gradle の版を揃え、Android の versionCode を増やす。ビルド・検証に使うコミットを main に統合する。
+3. 新しい公開対象がある場合、タグを付ける前に main で「Verify release candidates on devices」を手動実行する。Release 一覧の `Device QA` 下書きから検証用のファイルを取得する。実機で下記の検証を終えたら `device-qa` で承認する。記録は Actions の実行とコミットに紐づく。検証後にコミットが変わったら再実行する。QA の下書きは公開しない。
+4. 検証済みのコミットに `vX.Y.Z` 形式のタグを付けて push する。例の X、Y、Z はアプリの版と同じ数値にする。タグから `release.yml` が公開対象を再ビルドし、下書きに集約する。
+5. `android-release` の承認画面で対象リポジトリ・タグ・コミット・署名ジョブを照合する。承認後に既存鍵で署名し、証明書・アプリ ID・バージョン・ABI・16 KiB 整列を確認する。GitHub の Environment Secrets には `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` を登録する。署名ジョブ以外に秘密情報を渡さない。
+6. 一覧・ハッシュ照合後に正式公開し、公開ファイルを再取得する。成功後に README と Pages のリンクを更新する。公開前の失敗時は下書きのまま原因を確認し、同じ実行の失敗ジョブだけ再試行する。競合するファイルや別の下書きがあれば自動上書きしない。公開後のリンク更新失敗時は downloads ジョブだけを再実行する。配布物に不具合があれば既存タグを移動せず修正版を発行する。
+
+### 実機検証項目
+
+検証記録にコミット・対象 OS と CPU・ファイルのハッシュ・機器・実施結果を残す。エミュレーターの結果は実機と分ける。
+
+- [ ] インストール、再起動、自動起動、更新後の端末 ID と登録の維持、アンインストール後のファイル保持。
+- [ ] 各 PC 間と PC・スマホ間で登録、相互承認、通知、拒否、再接続、旧版 v0.6.2 との互換性。
+- [ ] 双方向・片方向・差分・範囲指定・削除・復元・競合・大量ファイル・容量不足・中断・権限失効。
+- [ ] テキスト・画像・ファイル・フォルダー・機密フィルター・転送承認・コピーのループ防止。
+- [ ] Android USB の切替前後、LAN への復帰、スマホ経由の中継と紹介後の PC 間直接同期。
+- [ ] Mac のダウンロード後初回起動、Linux の X11・Wayland と鍵保管、iOS の再署名・写真・前面クリップボード・自動同期の中断と再開。

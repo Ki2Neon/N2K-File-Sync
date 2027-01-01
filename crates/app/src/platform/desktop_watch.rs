@@ -169,6 +169,35 @@ impl Directory {
     }
 }
 
+fn route_event(
+    groups: &[(PathBuf, Directory)],
+    event: &notify::Result<Event>,
+    repair: &AtomicBool,
+) {
+    let key = match event {
+        Ok(e) => e.user_data(),
+        Err(e) => e.user_data(),
+    };
+    let Some((root, dir)) = key.and_then(|k| groups.get(k as usize)) else {
+        // A backend-wide overflow may lack a watch identifier.
+        for (_, dir) in groups {
+            dir.record(event, repair);
+        }
+        return;
+    };
+    dir.record(event, repair);
+    // inotify and FSEvents can report only the innermost watch key.
+    // Its subtree is also covered by each recursive ancestor. Preserve
+    // their own scope filters and compute hints relative to their roots.
+    for parent in root.ancestors().skip(1) {
+        if let Ok(i) = groups.binary_search_by(|(path, _)| path.as_path().cmp(parent))
+            && groups[i].1.mode() == RecursiveMode::Recursive
+        {
+            groups[i].1.record(event, repair);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct FolderMonitor {
     watcher: Option<RecommendedWatcher>,
@@ -228,20 +257,7 @@ impl FolderMonitor {
         let notify = {
             let groups = groups.clone();
             let repair = repair.clone();
-            move |event: notify::Result<Event>| {
-                let key = match &event {
-                    Ok(e) => e.user_data(),
-                    Err(e) => e.user_data(),
-                };
-                if let Some((_, dir)) = key.and_then(|k| groups.get(k as usize)) {
-                    dir.record(&event, &repair);
-                } else {
-                    // A backend-wide overflow may lack a watch identifier.
-                    for (_, dir) in groups.iter() {
-                        dir.record(&event, &repair);
-                    }
-                }
-            }
+            move |event: notify::Result<Event>| route_event(&groups, &event, &repair)
         };
         let mut watcher = RecommendedWatcher::new(
             notify,
@@ -504,6 +520,59 @@ mod tests {
         expect(&mut monitor, &["all", "child"]);
         fs::write(root.join("readme.md"), b"direct").unwrap();
         expect(&mut monitor, &["all", "file"]);
+    }
+
+    #[test]
+    fn innermost_watch_key_reaches_recursive_ancestors_with_their_own_hints() {
+        let root = PathBuf::from("top");
+        let middle = root.join("nested");
+        let leaf = middle.join("child");
+        let mut groups = BTreeMap::<PathBuf, Directory>::new();
+        for (id, folder, scope) in [
+            ("all", &root, WatchScope::Tree),
+            ("direct", &root, WatchScope::File("readme.md".into())),
+            ("nested", &middle, WatchScope::Tree),
+            ("rules", &middle, WatchScope::Rules),
+            ("selected", &leaf, WatchScope::File("readme.md".into())),
+        ] {
+            groups
+                .entry(folder.clone())
+                .or_default()
+                .targets
+                .push(Arc::new(Target {
+                    id: id.into(),
+                    folder: folder.clone(),
+                    scope,
+                    pending: Mutex::default(),
+                    lost: AtomicBool::new(false),
+                }));
+        }
+        let groups: Vec<_> = groups.into_iter().collect();
+        let repair = AtomicBool::new(false);
+        for file in ["readme.md", ".gitignore"] {
+            let event = Event::new(EventKind::Any)
+                .add_path(leaf.join(file))
+                .set_user_data(2);
+            route_event(&groups, &Ok(event), &repair);
+        }
+        let mut changes = Vec::new();
+        for (_, dir) in groups {
+            for t in dir.targets {
+                std::mem::take(&mut *t.pending.lock().unwrap()).emit(&t.id, &mut changes);
+            }
+        }
+        assert_eq!(
+            changes,
+            [
+                ("all".into(), Some("nested/child/.gitignore".into())),
+                ("all".into(), Some("nested/child/readme.md".into())),
+                ("nested".into(), Some("child/.gitignore".into())),
+                ("nested".into(), Some("child/readme.md".into())),
+                ("rules".into(), None),
+                ("selected".into(), Some("readme.md".into())),
+            ]
+        );
+        assert!(!repair.load(Ordering::Acquire));
     }
 
     #[test]

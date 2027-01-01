@@ -26,7 +26,7 @@ const WANTED: &[u8; 8] = b"N2K/2 H!";
 const PACKET_LEN: usize = 56;
 type Packet = [u8; PACKET_LEN];
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Interface {
     pub ip: Ipv4Addr,
@@ -93,7 +93,7 @@ pub fn on_link(ip: Ipv4Addr) -> bool {
             && local_interfaces().any(|(_, addr)| (ip & addr.netmask) == (addr.ip & addr.netmask)))
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn interfaces() -> Vec<Interface> {
     let mut list: Vec<_> = local_interfaces()
         .map(|(name, addr)| Interface { name, ip: addr.ip })

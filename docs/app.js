@@ -1,6 +1,47 @@
 "use strict";
 
 const $ = selector => document.querySelector(selector);
+
+// The static list remains usable when client hints or JS are disabled.
+// Never choose a package manager from a generic Linux user agent.
+async function suggestPackage() {
+  const packages = Array.from(document.querySelectorAll("[data-package]"));
+  const ua = navigator.userAgent;
+  const hints = navigator.userAgentData;
+  const platform = hints?.platform || navigator.platform || "";
+  let cpu = "";
+  if (hints?.getHighEntropyValues) {
+    try {
+      const info = await hints.getHighEntropyValues(["architecture", "bitness"]);
+      if (info.bitness === "64") cpu = {arm:"arm64", x86:"x64"}[info.architecture] || "";
+    } catch { /* Local privacy settings may restrict client hints. */ }
+  }
+  if (!cpu && /aarch64|arm64/i.test(ua)) cpu = "arm64";
+  if (!cpu && /x86_64|amd64/i.test(ua)) cpu = "x64";
+  let targets = [];
+  if (/Android/i.test(platform + ua)) targets = ["android"];
+  else if (/iPhone|iPod/i.test(ua)) targets = ["ios"];
+  else if (/Mac/i.test(platform) && navigator.maxTouchPoints < 2) targets = ["macos"];
+  else if (/Win/i.test(platform) && cpu) targets = ["windows-" + cpu];
+  else if (/Linux/i.test(platform) && cpu) targets = ["deb-" + cpu, "rpm-" + cpu];
+  const matches = packages.filter(a => targets.includes(a.dataset.package));
+  for (const link of matches) {
+    link.classList.add("recommended");
+    const badge = document.createElement("em");
+    badge.textContent = targets.length > 1 ? "CPU 一致" : "おすすめ";
+    link.querySelector("strong").append(badge);
+  }
+  const main = $("#recommended");
+  if (matches.length === 1 && targets.length === 1) {
+    const link = matches[0];
+    main.href = link.href;
+    main.querySelector("span").textContent = {
+      "windows-x64":"Windows x64 版", "windows-arm64":"Windows ARM64 版",
+      android:"Android 版", macos:"Mac 版", ios:"iOS 版 IPA",
+    }[link.dataset.package];
+  }
+}
+suggestPackage();
 const menu = $(".menu");
 const nav = $("#nav");
 function toggleMenu(open) {

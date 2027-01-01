@@ -7,5 +7,5 @@
   "rpm-arm64": "testing",
   "macos": "testing",
   "android": "public",
-  "ios": "development"
+  "ios": "testing"
 }

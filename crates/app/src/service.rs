@@ -371,7 +371,7 @@ struct Ticket {
     link: Link,
     both: bool,
     display: Secret,
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     usb_id: Option<String>,
     usb_key: Option<String>,
     tries: u8,
@@ -463,6 +463,7 @@ struct Schedule {
 struct UsbHost {
     // The attachment ID is valid for one explicit attempt only.
     selected: Option<(Key, String)>,
+    #[cfg(not(target_os = "ios"))]
     previous: Option<String>,
     deadline: Option<Instant>,
 }
@@ -769,6 +770,22 @@ impl Engine {
         }
         if let Some(ctl) = &state.usb {
             ctl.cancel();
+        }
+        self.publish();
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn suspend_ios(&self) {
+        let mut data = self.inner();
+        if !platform::suspended() {
+            return;
+        }
+        data.schedule.backup_proofs.clear();
+        if let Some((_, control)) = &data.schedule.dialing {
+            control.cancel();
+        }
+        if let Some((_, control)) = &data.task {
+            control.cancel();
         }
         self.publish();
     }

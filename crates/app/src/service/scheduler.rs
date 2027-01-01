@@ -385,6 +385,10 @@ impl Engine {
     }
 
     fn next_action(&self) -> Option<Action> {
+        #[cfg(target_os = "ios")]
+        if platform::suspended() {
+            return None;
+        }
         let mut data = self.inner();
         if data.task.is_some() || data.pair.is_some() {
             return None;
@@ -393,6 +397,10 @@ impl Engine {
         let mut due = Vec::new();
         let mut probe = None;
         for target in data.prefs.targets.iter().filter(|t| t.enabled) {
+            #[cfg(target_os = "ios")]
+            if target.sharing.is_clipboard() && !platform::foreground() {
+                continue;
+            }
             for b in target.devices.iter().filter(|b| b.available() && !b.host) {
                 // An Android change query can reuse its USB session for a
                 // due transfer. Do not claim the same route or fd twice.

@@ -83,7 +83,7 @@ pub(super) fn Pick(backup: bool) -> Element {
                     ui.ios_pick(FolderAction::Sync(Kind::Folder,true),true);
                 },
                     span {class:"tile",{icon("media")}}
-                    span {class:"grow",strong {"写真とビデオ"} span {class:"sub","写真アプリで許可した全項目。iCloud の原本も取得する"}}
+                    span {class:"grow",strong {"写真とビデオ"} span {class:"sub","写真アプリで許可した端末内の原本。iCloud のみの項目は保留"}}
                     {icon("right")}
                 }
             }
@@ -621,9 +621,14 @@ pub(super) fn Received(#[props(default)] target: String) -> Element {
         };
         let serial = item.serial;
         let files = item.files > 0;
+        let label = if item.has_folders {
+            "フォルダーを受信"
+        } else {
+            "クリップボードを受信"
+        };
         rsx! {
             div {class:"notice received",
-                strong {"クリップボードを受信"}
+                strong {"{label}"}
                 button {class:"plain text-link",onclick:move |_|if let Err(e)=platform::use_clip(serial,false){ui.error(e);},{icon("clipboard")} "コピー"}
                 if files {
                     button {class:"plain text-link",onclick:move |_|if let Err(e)=platform::use_clip(serial,true){ui.error(e);},{icon("open")} "保存・共有"}
@@ -716,6 +721,43 @@ fn desktop_controls(ui: Ui, target: &Target, busy: bool) -> Element {
     }
 }
 
+#[cfg(target_os = "ios")]
+fn ios_controls(ui: Ui, target: &Target, busy: bool) -> Element {
+    let Sharing::Clipboard(c) = target.sharing else {
+        return rsx! {};
+    };
+    let Some(allowed) = target.devices.first().and_then(|b| c.last_agreement(b)) else {
+        return rsx! {};
+    };
+    let blocked = busy || ui.engine.target_clip_mask(&target.id) == 0;
+    let copy_id = target.id.clone();
+    let file_id = target.id.clone();
+    let folder_id = target.id.clone();
+    rsx! {
+        if allowed.send {
+            div { class:"line wrap",
+                if allowed.kinds & (TEXT|MEDIA|FILES) != 0 {
+                    button {class:"outline", disabled:blocked, onclick:move |_|{
+                        if let Err(e)=platform::read_clip(&copy_id){ui.error(e);}
+                    }, {icon("clipboard")} "コピーした内容を送信"}
+                }
+                if allowed.kinds & (FILES|MEDIA) != 0 {
+                    button {class:"outline", disabled:blocked, onclick:move |_|{
+                        let id = file_id.clone();
+                        async move {if let Err(e)=platform::send_items(id,false).await{ui.error(e);}}
+                    }, {icon("file")} "ファイルを送信"}
+                }
+                if allowed.kinds & FOLDERS != 0 {
+                    button {class:"outline", disabled:blocked, onclick:move |_|{
+                        let id = folder_id.clone();
+                        async move {if let Err(e)=platform::send_items(id,true).await{ui.error(e);}}
+                    }, {icon("folder")} "フォルダーを送信"}
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub(super) fn SettingsCard(target: Target, busy: bool) -> Element {
     let mut ui = use_context::<Ui>();
@@ -725,11 +767,25 @@ pub(super) fn SettingsCard(target: Target, busy: bool) -> Element {
     let desc = summary(&target);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let desktop = desktop_controls(ui, &target, busy);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "ios")]
+    let desktop = {
+        let _status = ui.status.read();
+        ios_controls(ui, &target, busy)
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
     let desktop = rsx! {};
     let folder = matches!(target.sharing, Sharing::Clipboard(c)
         if target.devices.first().and_then(|b| c.last_agreement(b))
             .is_some_and(|agreed| agreed.send && agreed.kinds & FOLDERS != 0));
+    #[cfg(target_os = "ios")]
+    let photo_state = target
+        .profile
+        .tree_uri
+        .as_deref()
+        .filter(|uri| *uri == platform::PHOTOS)
+        .map(|_| platform::photo_state());
+    #[cfg(not(target_os = "ios"))]
+    let photo_state = None::<String>;
     let subtitle = match target.sharing {
         Sharing::Clipboard(c) => {
             let mut hints = Vec::new();
@@ -763,6 +819,9 @@ pub(super) fn SettingsCard(target: Target, busy: bool) -> Element {
     rsx! {
         section {
             h2 {if clip {"クリップボード設定"}else{"バックアップ設定"}}
+            if let Some(state) = photo_state {
+                p { class:"hint", "{state}" }
+            }
             div {class:"list",
                 button {class:"row",disabled:busy,onclick:move |_|{
                     let t=Box::new(target.clone());
@@ -778,12 +837,6 @@ pub(super) fn SettingsCard(target: Target, busy: bool) -> Element {
             if clip {
                 {desktop}
                 if !ui.prefs.read().resident {p {class:"notice warn","クリップボードの自動転送には自動同期をオンにする。"}}
-                if cfg!(target_os="ios") {
-                    button { class:"outline",disabled:busy,onclick:move |_|{
-                        #[cfg(target_os="ios")]
-                        if let Err(e)=platform::read_clip(){ui.error(e);}
-                    }, "コピーした内容を送信" }
-                }
                 if cfg!(target_os="android") && folder {
                     button {class:"outline share-folder",disabled:busy,onclick:move |_|{
                         #[cfg(target_os="android")]

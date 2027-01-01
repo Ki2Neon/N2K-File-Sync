@@ -62,8 +62,8 @@
       <h1>PCとスマホを、<br><strong>直接同期。</strong></h1>
       <p>WindowsとAndroidをLANやUSBでつなぐ。<br><a href="#clipboard">クリップボードの共有</a>も、<a href="#backup">写真のバックアップ</a>も。</p>
       <div class="actions">
-        <a class="btn primary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-x64-Setup.exe"><svg><use href="#win"/></svg>Windows 版</a>
-        <a class="btn secondary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-Android.apk"><svg><use href="#android"/></svg>Android 版</a>
+        <a class="btn primary" id="recommended" href="#download"><svg><use href="#download-icon"/></svg><span>ダウンロード</span></a>
+        <a class="btn secondary" href="#download">OS 別に選ぶ</a>
       </div>
       <a class="release" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.6.2">v0.6.2 <span>リリースノート</span><svg><use href="#external"/></svg></a>
     </div>
@@ -251,14 +251,16 @@
     <div class="section-title">
       <img src="assets/n2k.png" alt="" width="64" height="64">
       <h2>N2K をダウンロード</h2>
-      <p>Windows v0.6.2　·　Android v0.6.2</p>
     </div>
-    <div class="actions">
-      <a class="btn primary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-x64-Setup.exe"><svg><use href="#win"/></svg>Windows x64 <small>EXE</small></a>
-      <a class="btn secondary" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-Android.apk"><svg><use href="#android"/></svg>Android 11+ <small>APK</small></a>
+<!-- downloads:start -->
+    <p class="current-build">v0.6.2　·　インストールする機器に合わせて選択</p>
+    <div class="packages" aria-label="OS 別ダウンロード">
+      <a class="package" data-package="windows-x64" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-x64-Setup.exe"><svg><use href="#win"/></svg><span><strong>Windows</strong><span>x64 · Windows 10 22H2 / 11</span></span><b>EXE<svg><use href="#download-icon"/></svg></b></a>
+      <a class="package" data-package="android" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-Android.apk"><svg><use href="#android"/></svg><span><strong>Android</strong><span>11+ · arm64-v8a / x86_64</span></span><b>APK<svg><use href="#download-icon"/></svg></b></a>
     </div>
-    <div class="links"><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/n2k.exe">Windows 単体版</a><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/SHA256SUMS.txt">SHA-256</a><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases">すべてのリリース <svg><use href="#external"/></svg></a></div>
-    <p class="fine">Windows版は未署名。WebView2 と Visual C++ ランタイム x64 が必要。<br>Android版は arm64-v8a / x86_64 に対応。開発用署名のAPKからは上書き更新できない。<br>新規登録や新機能の利用前に両端を更新。Androidは0.6.1配布版から上書き更新できる。<br><a href="https://github.com/Ki2Neon/N2K-File-Sync#以前の版からの更新">旧版を使っている場合の注意点</a></p>
+    <div class="links"><a href="https://github.com/Ki2Neon/N2K-File-Sync/blob/main/docs/distribution.md">導入手順と制限</a><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/SHA256SUMS.txt">SHA-256</a><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases">すべてのリリース <svg><use href="#external"/></svg></a></div>
+    <p class="fine">Windows 版は未署名。WebView2 と Visual C++ ランタイムが必要。<br>Android 版は配布用署名済み。開発版からの上書きはできない。<br><a href="https://github.com/Ki2Neon/N2K-File-Sync#以前の版からの更新">更新時の注意</a></p>
+<!-- downloads:end -->
   </div>
 </section>
 <footer class="wrap"><a class="brand" href="#top"><img src="assets/n2k.png" alt="" width="30" height="30">N2K</a><a href="https://github.com/Ki2Neon/N2K-File-Sync">GitHub <svg><use href="#external"/></svg></a><a href="https://github.com/Ki2Neon/N2K-File-Sync/blob/main/docs/verification.md">検証記録 <svg><use href="#external"/></svg></a></footer>

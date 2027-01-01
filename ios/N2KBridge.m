@@ -12,6 +12,12 @@ extern NSDictionary *N2KPhotos(NSDictionary *request);
 static NSString *const TaskID = @"io.n2k.sync.refresh";
 static BGTask *backgroundTask;
 static NSString *taskToken;
+static UIBackgroundTaskIdentifier grace = UIBackgroundTaskInvalid;
+static void EndGrace(void) {
+    if (grace == UIBackgroundTaskInvalid) return;
+    [UIApplication.sharedApplication endBackgroundTask:grace];
+    grace = UIBackgroundTaskInvalid;
+}
 static BOOL resident;
 static NSInteger seen = -1;
 static _Atomic(bool) charging;
@@ -227,11 +233,20 @@ static N2KCoordinator *coordinator;
     UNUserNotificationCenter.currentNotificationCenter.delegate = self;
 }
 - (void)activated:(NSNotification *)notification {
+    EndGrace();
     if (seen == -1) seen = UIPasteboard.generalPasteboard.changeCount;
     Event(@{@"op":@"active",@"value":@YES});
 }
 - (void)inactive:(NSNotification *)notification { Event(@{@"op":@"active",@"value":@NO}); }
-- (void)background:(NSNotification *)notification { Schedule(); }
+- (void)background:(NSNotification *)notification {
+    Schedule();
+    if (backgroundTask || grace != UIBackgroundTaskInvalid) return;
+    grace = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"N2K transfer" expirationHandler:^{
+        if (!backgroundTask) Event(@{@"op":@"expired"});
+        EndGrace();
+    }];
+    if (grace == UIBackgroundTaskInvalid) Event(@{@"op":@"expired"});
+}
 - (void)battery:(NSNotification *)notification { [self power]; }
 @end
 
@@ -246,6 +261,7 @@ static void Install(void) {
     [nc addObserver:coordinator selector:@selector(battery:) name:UIDeviceBatteryStateDidChangeNotification object:nil];
     [BGTaskScheduler.sharedScheduler registerForTaskWithIdentifier:TaskID usingQueue:dispatch_get_main_queue()
         launchHandler:^(__kindof BGTask *job) {
+            EndGrace();
             backgroundTask = job;
             taskToken = NSUUID.UUID.UUIDString;
             Schedule();
@@ -253,6 +269,7 @@ static void Install(void) {
             job.expirationHandler = ^{
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (![taskToken isEqualToString:token]) return;
+                    Event(@{@"op":@"expired"});
                     [backgroundTask setTaskCompletedWithSuccess:NO];
                     backgroundTask = nil;
                     taskToken = nil;
@@ -277,6 +294,8 @@ static NSDictionary *Clipboard(NSDictionary *r) {
         if (paste.changeCount != [r[@"sequence"] integerValue]) return @{};
         NSUInteger mask = [r[@"mask"] unsignedIntegerValue];
         NSString *dir = r[@"path"];
+        if ([paste containsPasteboardTypes:@[@"org.nspasteboard.ConcealedType", @"org.nspasteboard.TransientType"]])
+            return @{@"sensitive":@YES};
         if (mask & 14) {
             // Only copy representations supplied by the OS. Never dereference
             // a file URL placed in the clipboard by another application.
@@ -382,6 +401,7 @@ static NSDictionary *MainCommand(NSDictionary *r) {
         Schedule();
     } else if ([op isEqualToString:@"finished"]) {
         if ([taskToken isEqualToString:r[@"task"]]) {
+            Event(@{@"op":@"expired"});
             [backgroundTask setTaskCompletedWithSuccess:YES];
             backgroundTask=nil;
             taskToken=nil;
@@ -402,7 +422,7 @@ static NSDictionary *Command(NSDictionary *r) {
         [state setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
         NSString *docs=Documents();
         return @{@"state":state.path.stringByResolvingSymlinksInPath,@"shared":docs,@"inbox":[docs stringByAppendingPathComponent:@"Sync"],
-                 @"device":@"iPhone / iPad",@"all_files":@NO,@"lan":@YES,@"usb":@NO,@"resident":@YES};
+                 @"device":@"iOS",@"all_files":@NO,@"lan":@YES,@"usb":@NO,@"resident":@YES};
     }
     if ([op isEqualToString:@"power"]) return @{@"charging":@(atomic_load(&charging))};
     if ([op isEqualToString:@"access"]) return Access(r);
@@ -446,5 +466,9 @@ char *n2k_ios_call(const char *request) {
     }
 }
 void n2k_ios_free(char *reply) {
-    if (reply) { memset_s(reply,strlen(reply),0,strlen(reply)); free(reply); }
+    if (reply) {
+        volatile char *p = reply;
+        while (*p) *p++ = 0;
+        free(reply);
+    }
 }

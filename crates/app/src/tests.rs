@@ -689,7 +689,14 @@ fn legacy_selections_and_folder_grants_have_distinct_scopes() {
         "trusted":[{"id":"old","name":"guest","root":d.platform.inbox,"direction":"Both","scope":profile.scope().unwrap()}],
         "history":[]
     });
-    fs::write(path, old.to_string()).unwrap();
+    // Create the legacy payload with the same permissions as the settings
+    // writer. On Unix, fs::write can otherwise create a world-readable file.
+    let mut file = n2k_secure::storage::StateDir::open(&d.platform.state)
+        .unwrap()
+        .temporary()
+        .unwrap();
+    serde_json::to_writer(file.as_file_mut(), &old).unwrap();
+    file.persist(path).unwrap();
     let settings = Settings::load(&d.platform).unwrap();
     assert!(settings.migrated && settings.resident);
     assert_eq!(settings.theme, crate::data::Theme::Auto);

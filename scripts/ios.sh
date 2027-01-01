@@ -25,7 +25,7 @@ for spec in 120:60@2x 180:60@3x 152:76@2x 167:83.5@2x; do
     size="${spec%:*}"
     sips -z "$size" "$size" docs/assets/n2k.png --out "$app/Icon${spec#*:}.png" >/dev/null
 done
-xcrun lipo -verify_arch arm64 "$app/N2K"
+xcrun lipo "$app/N2K" -verify_arch arm64
 xcrun vtool -show-build "$app/N2K" | grep -Eq 'platform[[:space:]]+IOS([[:space:]]|$)'
 # ld may add a development-only ad hoc signature. Leave re-signing to the recipient.
 if codesign -d "$app/N2K" 2>/dev/null; then codesign --remove-signature "$app/N2K"; fi

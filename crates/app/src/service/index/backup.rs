@@ -34,6 +34,28 @@ impl Index {
                 VALUES(?,?,?,?,?,?,?,?,?,?)")?;
             for (_, file, verify) in batch.files() {
                 control.check()?;
+                let version = file.version;
+                #[cfg(target_os = "ios")]
+                let version = if t.profile.tree_uri.as_deref() == Some(platform::PHOTOS) {
+                    // Exports get a fresh inode on every invocation. Match the
+                    // stable asset identifier, resource index and edit time
+                    // across peers. The query also requires equal digests and
+                    // sizes. Removal still rechecks the actual export inode.
+                    version.and_then(|_| file.modified).and_then(|stamp| {
+                        let mut hash = blake3::Hasher::new();
+                        hash.update(file.path.as_bytes());
+                        hash.update(
+                            &stamp
+                                .duration_since(UNIX_EPOCH)
+                                .ok()?
+                                .as_nanos()
+                                .to_le_bytes(),
+                        );
+                        Some(*hash.finalize().as_bytes())
+                    })
+                } else {
+                    version
+                };
                 insert.execute(params![
                     t.id,
                     device.grant,
@@ -41,7 +63,7 @@ impl Index {
                     device.remote,
                     root,
                     file.path,
-                    file.version,
+                    version,
                     file.digest,
                     file.size,
                     if verify { stamp } else { 0 }

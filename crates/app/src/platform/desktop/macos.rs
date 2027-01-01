@@ -107,6 +107,7 @@ pub(super) fn read(mask: u8) -> Result<Raw> {
 pub(super) fn write(data: Data) -> Result<()> {
     let clipboard = NSPasteboard::generalPasteboard();
     let mut items = Vec::new();
+    let png = paste_png(&data);
     let mut append = |value: &str, ty: &str| -> Result<()> {
         let entry = NSPasteboardItem::new();
         ensure!(
@@ -114,6 +115,12 @@ pub(super) fn write(data: Data) -> Result<()> {
                 && entry.setString_forType(&NSString::from_str("1"), &NSString::from_str(MARKER)),
             "クリップボードの内容を準備できない"
         );
+        if let Some(bytes) = &png {
+            entry.setData_forType(
+                &objc2_foundation::NSData::with_bytes(bytes),
+                &NSString::from_str("public.png"),
+            );
+        }
         items.push(ProtocolObject::<dyn NSPasteboardWriting>::from_retained(
             entry,
         ));

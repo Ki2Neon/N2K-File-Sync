@@ -382,7 +382,7 @@ impl Engine {
         platform::monitor_clipboard(Arc::downgrade(self));
     }
 
-    #[cfg(any(test, target_os = "android", target_os = "ios"))]
+    #[cfg(any(test, target_os = "android"))]
     pub(crate) fn clip_since(&self) -> u64 {
         self.inner()
             .clip_peers()
@@ -470,7 +470,7 @@ impl Engine {
             .fold(0, |mask, (_, c, _)| mask | c.kinds)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
     pub(crate) fn target_clip_mask(&self, target: &str) -> u8 {
         self.inner()
             .clip_peers()
@@ -524,6 +524,7 @@ impl Engine {
         }
     }
 
+    #[cfg(not(target_os = "ios"))]
     pub(crate) fn capture(&self, at: SystemTime, event: Data) {
         self.capture_for(at, event, None);
     }
@@ -628,7 +629,7 @@ impl Engine {
         self.answer(token, accept, false);
     }
 
-    #[cfg(any(test, target_os = "android", target_os = "ios"))]
+    #[cfg(any(test, target_os = "android"))]
     pub(crate) fn decide_from_notification(&self, token: &str, accept: bool) {
         self.answer(token, accept, true);
     }

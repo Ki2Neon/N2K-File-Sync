@@ -1,5 +1,10 @@
-use super::*;
-use std::{collections::BTreeMap, time::Instant};
+use crate::platform::WatchScope;
+use anyhow::{Result, ensure};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 type Location = (String, PathBuf, Option<String>, WatchScope);
 
@@ -19,8 +24,9 @@ fn fingerprint(
     scope: &WatchScope,
     hash: &mut blake3::Hasher,
     remaining: &mut usize,
+    depth: usize,
 ) -> Result<bool> {
-    if *remaining == 0 {
+    if depth >= 96 || *remaining == 0 {
         return Ok(false);
     }
     ensure!(dir.symlink_metadata()?.is_dir(), "選択フォルダーが変わった");
@@ -59,7 +65,7 @@ fn fingerprint(
         );
         if md.is_dir()
             && !matches!(scope, WatchScope::File(_))
-            && !fingerprint(&path, scope, hash, remaining)?
+            && !fingerprint(&path, scope, hash, remaining, depth + 1)?
         {
             return Ok(false);
         }
@@ -92,7 +98,7 @@ impl FolderMonitor {
         let mut overflow = false;
         for (index, (id, path, _, scope)) in self.folders.iter().enumerate() {
             let mut hash = blake3::Hasher::new();
-            if !fingerprint(path, scope, &mut hash, &mut remaining)? {
+            if !fingerprint(path, scope, &mut hash, &mut remaining, 0)? {
                 if flush || self.large.is_none_or(|at| now >= at) {
                     events.push((id.clone(), None));
                     overflow = true;
@@ -112,5 +118,78 @@ impl FolderMonitor {
             self.large = Some(now + Duration::from_secs(60))
         }
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn ios_file_watch_does_not_follow_siblings() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut monitor = FolderMonitor::new()?;
+        let selected = tmp.path().join("selected");
+        fs::write(&selected, b"s")?;
+        monitor.configure(&[(
+            "file".into(),
+            tmp.path().into(),
+            None,
+            WatchScope::File("selected".into()),
+        )])?;
+        assert!(monitor.poll_changes(true)?.is_empty());
+        fs::write(tmp.path().join("sibling"), b"not shared")?;
+        assert!(monitor.poll_changes(true)?.is_empty());
+        fs::write(&selected, b"new data")?;
+        assert_eq!(monitor.poll_changes(true)?, vec![("file".into(), None)]);
+        fs::remove_file(selected)?;
+        assert_eq!(monitor.poll_changes(true)?, vec![("file".into(), None)]);
+        Ok(())
+    }
+
+    #[test]
+    fn ios_tree_monitor_detects_nested_updates_and_missing_root() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let child = tmp.path().join("child");
+        fs::create_dir(&child)?;
+        let entry = child.join("entry");
+        fs::write(&entry, b"1")?;
+        let mut monitor = FolderMonitor::new()?;
+        monitor.configure(&[("folder".into(), tmp.path().into(), None, WatchScope::Tree)])?;
+        assert_eq!(monitor.poll_interval(), Some(Duration::from_secs(4)));
+        assert!(monitor.poll_changes(true)?.is_empty());
+        fs::write(&entry, b"2 bytes")?;
+        assert_eq!(
+            monitor.poll_changes(true)?,
+            vec![("folder".to_string(), None)]
+        );
+        tmp.close()?;
+        assert!(monitor.poll_changes(true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ios_watch_budget_falls_back_to_inventory() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fs::write(tmp.path().join("a"), b"a")?;
+        fs::write(tmp.path().join("b"), b"b")?;
+        let mut budget = 1;
+        let mut hash = blake3::Hasher::new();
+        assert!(!fingerprint(
+            tmp.path(),
+            &WatchScope::Tree,
+            &mut hash,
+            &mut budget,
+            0
+        )?);
+        assert!(!fingerprint(
+            tmp.path(),
+            &WatchScope::Tree,
+            &mut hash,
+            &mut budget,
+            96
+        )?);
+        Ok(())
     }
 }

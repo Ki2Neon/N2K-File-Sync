@@ -24,7 +24,7 @@ curl --fail --silent --show-error --proto '=https' --tlsv1.2 https://sh.rustup.r
 version=$(python3 scripts/distribution.py version)
 export CARGO_PROFILE_TEST_DEBUG=0
 cargo build --locked --release -p n2k --bin n2k
-dbus-run-session -- xvfb-run -a cargo test --locked --workspace
+RUST_TEST_THREADS=1 dbus-run-session -- xvfb-run -a cargo test --locked --workspace --no-fail-fast
 mkdir -p dist
 root=$(mktemp -d)
 install -Dm755 target/release/n2k "$root/usr/bin/n2k"

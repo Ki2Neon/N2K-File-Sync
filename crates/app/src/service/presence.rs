@@ -1,5 +1,12 @@
 //! A listening socket and a discovery response are not proof of a peer.
 use super::*;
+use std::net::Ipv4Addr;
+
+#[derive(Clone, Copy)]
+enum Confirmation<'a> {
+    Usb(&'a str),
+    Lan(Ipv4Addr),
+}
 
 pub(super) const TTL: Duration = Duration::from_secs(30);
 
@@ -135,7 +142,7 @@ impl Inner {
         true
     }
 
-    fn confirm_grant(&mut self, grant: &str, usb: Option<&str>) -> bool {
+    fn confirm_grant(&mut self, grant: &str, source: Confirmation<'_>) -> bool {
         if !self.prefs.resident {
             return false;
         }
@@ -150,9 +157,11 @@ impl Inner {
                     .find(|b| {
                         b.available()
                             && b.grant == grant
-                            && match usb {
-                                Some(peer) => b.peer == peer && self.prefs.usb(b),
-                                None => self.prefs.route(b).lan(),
+                            // Policy may have changed after polling the socket
+                            // and before acquiring the engine lock.
+                            && match source {
+                                Confirmation::Usb(peer) => b.peer == peer && self.prefs.usb(b),
+                                Confirmation::Lan(ip) => self.prefs.route(b).permits(ip),
                             }
                     })
                     .map(|b| (t, b))
@@ -178,7 +187,13 @@ impl Inner {
         {
             *seen = Instant::now();
         }
-        self.seen(&key, if usb.is_some() { Link::Usb } else { Link::Lan })
+        self.seen(
+            &key,
+            match source {
+                Confirmation::Usb(_) => Link::Usb,
+                Confirmation::Lan(_) => Link::Lan,
+            },
+        )
     }
 }
 
@@ -192,7 +207,7 @@ impl Engine {
         if let Some(active) = active {
             for &i in active.iter().take(grants.len()) {
                 if let Some(grant) = grants.get(usize::from(i)) {
-                    changed |= data.confirm_grant(grant, Some(peer));
+                    changed |= data.confirm_grant(grant, Confirmation::Usb(peer));
                 }
             }
         } else {
@@ -219,14 +234,14 @@ impl Engine {
         }
     }
 
-    pub(super) fn confirmed(&self, grants: &mut Vec<String>) {
+    pub(super) fn confirmed(&self, grants: &mut Vec<(String, Ipv4Addr)>) {
         if grants.is_empty() {
             return;
         }
         let mut data = self.inner();
         let mut changed = false;
-        for grant in grants.drain(..) {
-            changed |= data.confirm_grant(&grant, None);
+        for (grant, ip) in grants.drain(..) {
+            changed |= data.confirm_grant(&grant, Confirmation::Lan(ip));
         }
         if changed {
             self.publish();
@@ -252,6 +267,10 @@ impl Engine {
 
     pub fn set_route(&self, peer: Option<&str>, policy: RoutePolicy) -> Result<()> {
         policy.validate()?;
+        ensure!(
+            policy != RoutePolicy::Usb || crate::data::Capabilities::LOCAL.usb,
+            "この端末では USB 接続を使えない"
+        );
         let mut data = self.inner();
         ensure!(data.pair.is_none(), "機器の登録完了後に経路を変更する");
         let mut prefs = data.prefs.clone();
@@ -267,8 +286,11 @@ impl Engine {
                         .targets
                         .iter()
                         .filter_map(|t| t.binding(id))
-                        .any(|b| b.mobile),
-                "PC 間は LAN 接続のみ"
+                        .any(|b| b.mobile
+                            && b.remote_features
+                                .and_then(|f| f.capabilities)
+                                .is_none_or(|c| c.usb)),
+                "この機器とは LAN 接続のみ"
             );
             prefs.routes.insert(id.into(), policy);
         } else {

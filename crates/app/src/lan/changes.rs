@@ -68,7 +68,7 @@ struct Subscriber {
 pub struct Subscriptions {
     pub policies: HashMap<String, RoutePolicy>,
     pub invite: Option<RoutePolicy>,
-    pub confirmed: Vec<String>,
+    pub confirmed: Vec<(String, Ipv4Addr)>,
     challenges: HashMap<String, Challenge>,
     active: HashMap<String, Subscriber>,
 }
@@ -151,7 +151,7 @@ impl Subscriptions {
         }
         self.challenges.remove(grant);
         let _ = socket.send_to(&message(packet, grant, QUEUED, &[]), from);
-        self.confirmed.push(grant.clone());
+        self.confirmed.push((grant.clone(), *from.ip()));
         self.active.insert(
             grant.clone(),
             Subscriber {
@@ -198,7 +198,7 @@ struct Pending {
 
 #[derive(Default)]
 pub struct ChangeClient {
-    pub confirmed: Vec<String>,
+    pub confirmed: Vec<(String, Ipv4Addr)>,
     socket: Option<UdpSocket>,
     wifi_only: bool,
     pending: HashMap<String, Pending>,
@@ -256,13 +256,13 @@ impl ChangeClient {
                     continue;
                 }
                 if received.starts_with(CHANGED) {
-                    self.confirmed.push(grant.clone());
+                    self.confirmed.push((grant.clone(), *addr.ip()));
                     changed.push(grant.clone());
                     // Retire this nonce immediately, including for duplicate packets.
                     self.pending.remove(grant);
                 } else if p.query.starts_with(PROVE) && received.starts_with(QUEUED) {
                     // Only the first ACK may extend the retry deadline.
-                    self.confirmed.push(grant.clone());
+                    self.confirmed.push((grant.clone(), *addr.ip()));
                     p.query = *received;
                     p.next = now + KEEPALIVE;
                 }
@@ -419,7 +419,11 @@ mod tests {
                 .poll_with_changes(&"c".repeat(64), None, false, &grants, &mut subscriptions)
                 .unwrap();
             let changed = client.poll(&routes, false).unwrap();
-            if let Some(p) = client.pending.get(&active) {
+            // The QUEUED acknowledgment and CHANGED datagram can arrive
+            // in separate polls. Retain the original proof for the replay.
+            if let Some(p) = client.pending.get(&active)
+                && p.query.starts_with(PROVE)
+            {
                 old = p.query;
             }
             if !changed.is_empty() {

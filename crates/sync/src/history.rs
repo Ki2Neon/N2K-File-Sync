@@ -63,7 +63,7 @@ pub struct History {
     observed: Observed,
     validated_count: Option<usize>,
     // Drop database connections before releasing the cross-process lock.
-    _lock: File,
+    _lock: SessionLock,
 }
 
 pub struct Staged(Store);
@@ -77,7 +77,20 @@ fn baseline(dir: &Path, local: &Digest, remote: &Digest, peer: &str) -> PathBuf 
     dir.join(format!("{}.bin", key.finalize().to_hex()))
 }
 
-fn lock_session(dir: &Path) -> Result<File> {
+struct SessionLock {
+    _file: File,
+}
+
+#[cfg(unix)]
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        // A concurrent fork may still hold a duplicate until exec. Closing
+        // our file alone would leave the previous session locked meanwhile.
+        let _ = rustix::fs::flock(&self._file, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+fn lock_session(dir: &Path) -> Result<SessionLock> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -90,7 +103,7 @@ fn lock_session(dir: &Path) -> Result<File> {
     #[cfg(unix)]
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .context("同期履歴をロックできない。他の同期を終了して再試行")?;
-    Ok(lock)
+    Ok(SessionLock { _file: lock })
 }
 
 impl History {

@@ -38,11 +38,12 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
 
 impl Target {
     fn root_event(&self, _event: &Event, repair: &AtomicBool) {
-        // FSEvents may deliver the directory's original creation after
-        // subscription. It is not a replacement if the same object is still
-        // there. Always honour an explicit RootChanged or a removal.
+        // FSEvents can coalesce a prior rename, removal and creation at
+        // this path and deliver them after the replacement was subscribed.
+        // Only ignore such hints if the watched object is still there.
+        // Explicit RootChanged and mount events always invalidate the stream.
         #[cfg(target_os = "macos")]
-        if matches!(_event.kind, EventKind::Create(_))
+        if !matches!(_event.info(), Some("root changed" | "mount"))
             && let Some(initial) = *self.identity.lock().unwrap()
             && identity(&self.folder) == Some(initial)
         {
@@ -453,11 +454,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let nested = root.join("one/two");
-        fs::create_dir_all(&nested).unwrap();
         let mut monitor = FolderMonitor::new().unwrap();
         monitor
             .configure(&[("rules".into(), root.into(), None, WatchScope::Rules)])
             .unwrap();
+        // A new subtree can contain rules. Observe its creation separately
+        // so delayed FSEvents cannot be mistaken for the ordinary file write.
+        fs::create_dir_all(&nested).unwrap();
+        expect(&mut monitor, &["rules"]);
         fs::write(nested.join("report.txt"), b"ordinary").unwrap();
         expect(&mut monitor, &[]);
         let rule = nested.join(".gitignore");
@@ -489,7 +493,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn delayed_directory_create_only_invalidates_a_replaced_root() {
+    fn delayed_directory_events_only_invalidate_a_replaced_root() {
         let temp = tempfile::tempdir().unwrap();
         let folder = temp.path().join("folder");
         fs::create_dir(&folder).unwrap();
@@ -510,15 +514,34 @@ mod tests {
             ..Directory::default()
         };
         let repair = AtomicBool::new(false);
-        let create = Ok(Event::new(EventKind::Create(CreateKind::Folder)).add_path(folder.clone()));
-        parent.record(&create, &repair);
-        watched.record(&create, &repair);
-        assert!(!repair.load(Ordering::Acquire));
+        let stale = [
+            EventKind::Create(CreateKind::Folder),
+            EventKind::Remove(RemoveKind::File),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+        ];
+        for kind in stale {
+            let event = Ok(Event::new(kind).add_path(folder.clone()));
+            parent.record(&event, &repair);
+            watched.record(&event, &repair);
+            assert!(!repair.load(Ordering::Acquire));
+            assert!(!target.lost.load(Ordering::Acquire));
+        }
+        for info in ["root changed", "mount"] {
+            let event = Event::new(EventKind::Remove(RemoveKind::Any))
+                .set_info(info)
+                .add_path(folder.clone());
+            watched.record(&Ok(event), &repair);
+            assert!(repair.swap(false, Ordering::AcqRel));
+            assert!(target.lost.swap(false, Ordering::AcqRel));
+        }
         fs::rename(&folder, temp.path().join("old")).unwrap();
         fs::create_dir(&folder).unwrap();
-        parent.record(&create, &repair);
-        assert!(repair.load(Ordering::Acquire));
-        assert!(target.lost.load(Ordering::Acquire));
+        for kind in stale {
+            let event = Ok(Event::new(kind).add_path(folder.clone()));
+            parent.record(&event, &repair);
+            assert!(repair.swap(false, Ordering::AcqRel));
+            assert!(target.lost.swap(false, Ordering::AcqRel));
+        }
     }
 
     #[test]

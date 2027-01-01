@@ -23,6 +23,21 @@ fn legacy_data() -> Vec<u8> {
     bytes
 }
 
+#[cfg(unix)]
+#[test]
+fn session_unlocks_even_if_a_child_still_holds_a_duplicate() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let lock = lock_session(dir.path())?;
+    let inherited = lock._file.try_clone()?;
+    assert!(lock_session(dir.path()).is_err());
+    drop(lock);
+    let next = lock_session(dir.path())?;
+    drop(inherited);
+    assert!(lock_session(dir.path()).is_err());
+    drop(next);
+    Ok(())
+}
+
 #[test]
 fn migration_round_trips_all_metadata_and_requires_exclusive_access() -> Result<()> {
     let (state, path) = sample()?;

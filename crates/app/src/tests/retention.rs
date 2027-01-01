@@ -19,11 +19,16 @@ fn manual(host: &Engine, h: &str, guest: &Engine, g: &str) -> Result<()> {
                 .iter()
                 .all(|d| d.inner().task.is_none() && d.snapshot().1.manual.is_empty())
     });
-    for d in [host, guest] {
-        if let Some(err) = &d.settings().history[0].error {
-            bail!("{err}");
-        }
-    }
+    let failures: Vec<_> = [host, guest]
+        .into_iter()
+        .filter_map(|d| {
+            d.settings().history[0]
+                .error
+                .as_ref()
+                .map(|err| format!("{} {err}", d.platform.device))
+        })
+        .collect();
+    ensure!(failures.is_empty(), "{}", failures.join(" / "));
     Ok(())
 }
 

@@ -18,6 +18,7 @@ env:
   RUST_VERSION: 1.94.1
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
+  N2K_TEST_WAIT_SECONDS: '60'
 jobs:
   select:
     runs-on: ubuntu-24.04
@@ -75,7 +76,7 @@ jobs:
           Initialize-N2kBuildTools
           cargo fmt --all -- --check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked --workspace
+          cargo test --locked --workspace -- --test-threads=2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo clippy --workspace --locked --all-targets -- -D warnings
       - name: Windows NSIS
@@ -101,14 +102,16 @@ jobs:
             rpm-*) image=fedora:44 ;;
             *) exit 1 ;;
           esac
-          docker run --rm -e RUST_VERSION -e CARGO_INCREMENTAL -v "$PWD:/src" "$image" bash /src/scripts/linux.sh "${TARGET%%-*}"
+          docker run --rm -e RUST_VERSION -e CARGO_INCREMENTAL -e N2K_TEST_WAIT_SECONDS -v "$PWD:/src" "$image" bash /src/scripts/linux.sh "${TARGET%%-*}"
       - name: macOS native tests
         if: startsWith(matrix.target, 'macos')
         run: |
           # /var is a symlink on macOS. Exercise SQLite NOFOLLOW and
           # FSEvents with a physical root, as in Application Support.
           export TMPDIR="$(cd "$TMPDIR" && pwd -P)"
-          cargo test --locked --workspace --no-fail-fast
+          # Each integration test starts multiple real TLS endpoints and
+          # native watchers. Keep independent test networks isolated.
+          RUST_TEST_THREADS=1 cargo test --locked --workspace --no-fail-fast
       - name: Universal DMG
         if: matrix.target == 'macos'
         run: bash scripts/macos.sh

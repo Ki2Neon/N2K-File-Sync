@@ -55,9 +55,19 @@ fn add(e: &Engine) -> String {
     item(e, &e.platform.inbox)
 }
 fn wait(hint: &str, check: impl Fn() -> bool) {
+    // Hosted Windows runners can take longer to flush a three-peer transfer.
+    // This changes only the test deadline. Production timeouts stay unchanged.
+    let limit = std::env::var("N2K_TEST_WAIT_SECONDS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(18)
+        .clamp(1, 120);
     let start = Instant::now();
     while !check() {
-        assert!(start.elapsed() < Duration::from_secs(18), "timeout: {hint}");
+        assert!(
+            start.elapsed() < Duration::from_secs(limit),
+            "timeout: {hint}"
+        );
         thread::sleep(Duration::from_millis(35));
     }
 }

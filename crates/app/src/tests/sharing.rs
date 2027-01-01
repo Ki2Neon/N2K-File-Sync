@@ -758,13 +758,27 @@ fn adding_item_uses_surviving_grant_after_one_sided_revocation() -> Result<()> {
 #[test]
 fn route_policy_blocks_unlisted_resumes_until_both_peers_allow_lan() -> Result<()> {
     let tmp = tempdir()?;
-    let (a, b, _, target) = registered(tmp.path());
+    let (a, b, local, target) = registered(tmp.path());
     assert_eq!(a.settings().routes.get(&b.id), Some(&RoutePolicy::Auto));
     assert!(
         a.set_route(Some(&b.id), RoutePolicy::Usb).is_err(),
         "PC to PC has no USB role"
     );
     a.set_route(Some(&b.id), RoutePolicy::listed("10.20.1.0/24")?)?;
+    // Canceling a previous transfer requests shutdown from its worker.
+    wait("old LAN transfer stopped", || {
+        a.snapshot().1.active.is_none()
+    });
+    // A previously permitted ACK can be queued when the route changes.
+    let grant = a
+        .settings()
+        .target(&local)?
+        .binding(&b.id)
+        .unwrap()
+        .grant
+        .clone();
+    a.confirmed(&mut vec![(grant, Ipv4Addr::LOCALHOST)]);
+    assert!(a.snapshot().1.item_online(&local, &b.id).is_none());
     let file = "route-sample";
     fs::write(b.platform.inbox.join(file), b"restricted")?;
     b.request(&target)?;

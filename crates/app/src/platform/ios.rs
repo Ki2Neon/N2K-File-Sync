@@ -56,11 +56,14 @@ pub fn configure(resident: bool) {
 }
 
 pub fn info() -> Result<Platform> {
-    let info: Platform = serde_json::from_value(call(json!({"op":"info"}))?)?;
+    let mut info: Platform = serde_json::from_value(call(json!({"op":"info"}))?)?;
     ensure!(
         info.state.is_absolute() && info.inbox.is_absolute(),
         "iOS の保存先が不正"
     );
+    // Foundation may return /var instead of /private/var. SQLite opens the
+    // history database with NOFOLLOW, including its parent directories.
+    info.state = info.state.canonicalize()?;
     std::fs::create_dir_all(&info.inbox)?;
     ensure!(
         info.inbox.symlink_metadata()?.is_dir(),

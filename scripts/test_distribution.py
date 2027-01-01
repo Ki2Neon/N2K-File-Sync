@@ -36,6 +36,22 @@ class DistributionTest(unittest.TestCase):
                 for name in full:
                     self.assertIn("/v2.0.1/" + name, text)
             self.assertEqual(page.read_text(encoding="utf-8").count("data-package="), 9)
+            self.assertNotIn(d.DEVICE_NOTICE["0.7.0"], page.read_text(encoding="utf-8"))
+            downloads.update("0.7.0", [d.filename(t, "0.7.0") for t in d.TARGETS], root)
+            self.assertIn(d.DEVICE_NOTICE["0.7.0"], page.read_text(encoding="utf-8"))
+
+    def test_device_qa_deferral_only_for_the_seven_launch_packages(self):
+        last = {"tag_name": "v0.6.3", "assets": [{"name": d.filename(t, "0.6.3")}
+                                                 for t in ("windows-x64", "android")]}
+        with patch.object(d, "version", return_value="0.7.0"), patch.object(d, "select", return_value=list(d.TARGETS)):
+            with patch.object(d, "api", return_value=last) as api:
+                d.check_release("abc")
+                api.assert_called_once_with("releases/latest")
+        for ver, targets in [("0.7.1", list(d.TARGETS)), ("0.7.0", ["windows-x64", "android", "ios"])]:
+            with patch.object(d, "version", return_value=ver), patch.object(d, "select", return_value=targets), \
+                    patch.object(d, "api", side_effect=[last, {"workflow_runs": []}]):
+                with self.assertRaisesRegex(ValueError, "Complete device QA"):
+                    d.check_release("abc")
 
     def test_build_digest_is_independent_of_github_download(self):
         with tempfile.TemporaryDirectory() as tmp:

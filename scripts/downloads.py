@@ -1,7 +1,7 @@
 """Generate static, JS-optional download links, including for old browsers."""
 import re
 from pathlib import Path
-from distribution import REPO, TARGETS, filename, require, VERSION_PATTERN
+from distribution import DEVICE_NOTICE, REPO, TARGETS, filename, require, VERSION_PATTERN
 
 PORTAL = "https://github.com/" + REPO
 DETAIL = {
@@ -52,6 +52,8 @@ def update(ver, files, base=Path(".")):
                  f'<a href="{PORTAL}/releases">すべてのリリース <svg><use href="#external"/></svg></a></div>'])
     warnings = ["Windows 版は未署名。WebView2 と Visual C++ ランタイムが必要。",
                 "Android 版は配布用署名済み。開発版からの上書きはできない。"]
+    if ver in DEVICE_NOTICE:
+        warnings.insert(0, DEVICE_NOTICE[ver])
     if targets["macos"] in files:
         warnings.append("Mac 版は未公証。DMG から「アプリケーション」にコピー。")
     if targets["ios"] in files:

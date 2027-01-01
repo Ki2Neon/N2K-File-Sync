@@ -20,7 +20,7 @@ async function suggestPackage() {
   if (!cpu && /x86_64|amd64/i.test(ua)) cpu = "x64";
   let targets = [];
   if (/Android/i.test(platform + ua)) targets = ["android"];
-  else if (/iPhone|iPod/i.test(ua)) targets = ["ios"];
+  else if (/iPhone|iPod|iPad/i.test(ua) || (/Mac/i.test(platform) && navigator.maxTouchPoints > 1)) targets = ["ios"];
   else if (/Mac/i.test(platform) && navigator.maxTouchPoints < 2) targets = ["macos"];
   else if (/Win/i.test(platform) && cpu) targets = ["windows-" + cpu];
   else if (/Linux/i.test(platform) && cpu) targets = ["deb-" + cpu, "rpm-" + cpu];

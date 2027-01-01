@@ -1,11 +1,11 @@
 {
   "windows-x64": "public",
-  "windows-arm64": "testing",
-  "deb-x64": "testing",
-  "deb-arm64": "testing",
-  "rpm-x64": "testing",
-  "rpm-arm64": "testing",
-  "macos": "testing",
+  "windows-arm64": "public",
+  "deb-x64": "public",
+  "deb-arm64": "public",
+  "rpm-x64": "public",
+  "rpm-arm64": "public",
+  "macos": "public",
   "android": "public",
-  "ios": "testing"
+  "ios": "public"
 }

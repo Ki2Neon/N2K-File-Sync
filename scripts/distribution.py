@@ -24,6 +24,11 @@ TARGETS = {
 }
 VERSION_PATTERN = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 CHECKSUM = "SHA256SUMS.txt"
+# One release ships these targets before hands-on testing. This is not a QA approval.
+DEVICE_QA_DEFERRED = {
+    ("0.6.3", "0.7.0"): {"windows-arm64", "deb-x64", "deb-arm64", "rpm-x64", "rpm-arm64", "macos", "ios"},
+}
+DEVICE_NOTICE = {"0.7.0": "Windows ARM64、Linux 全 4 種、macOS、iOS は実機未検証。"}
 
 
 def require(value, error):
@@ -162,6 +167,9 @@ def check_release(sha):
             tuple(map(int, prev.split("."))) < tuple(map(int, version().split("."))), "Version must increase")
     old = {a["name"] for a in last["assets"]}
     new = [t for t in select("release") if t not in ("windows-x64", "android") and filename(t, prev) not in old]
+    if new and set(new) == DEVICE_QA_DEFERRED.get((prev, version())):
+        print("::notice::" + DEVICE_NOTICE[version()])
+        return
     if new:
         runs = api(f"actions/workflows/verify.yml/runs?head_sha={sha}&branch=main&event=workflow_dispatch&status=success")
         require(any(r["head_sha"] == sha and r["conclusion"] == "success" for r in runs["workflow_runs"]),
@@ -233,6 +241,8 @@ def report_candidates():
 def publish():
     r, files, _ = verify_draft("release")
     notes = api("releases/generate-notes", "-X", "POST", "-f", "tag_name=" + r["tag_name"])["body"]
+    if version() in DEVICE_NOTICE:
+        notes = "**" + DEVICE_NOTICE[version()] + "**\n\n" + notes
     notes += "\n\n" + "\n".join("- " + TARGETS[t][2] for t in files.values())
     notes += "\n\n[導入手順と署名の注意](https://github.com/" + REPO + "/blob/" + r["tag_name"] + "/docs/distribution.md)"
     result = api(f"releases/{r['id']}", "-X", "PATCH", "-F", "draft=false", "-f", "make_latest=true", "-f", "body=" + notes)

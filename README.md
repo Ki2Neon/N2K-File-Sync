@@ -2,7 +2,7 @@
 
 <div align="center">
 
-**[操作画面を見る](https://ki2neon.github.io/N2K-File-Sync/)　・　[同期デモを試す](https://ki2neon.github.io/N2K-File-Sync/#demo)　・　[使い方](#同期を始める)　・　[リリースノート](https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.6.2)**
+**[操作画面を見る](https://ki2neon.github.io/N2K-File-Sync/)　・　[同期デモを試す](https://ki2neon.github.io/N2K-File-Sync/#demo)　・　[使い方](#同期を始める)　・　[リリースノート](https://github.com/Ki2Neon/N2K-File-Sync/releases/tag/v0.6.3)**
 
 </div>
 
@@ -17,10 +17,10 @@ PC とスマホ、または PC 同士でファイルやクリップボードを�
 <!-- downloads:start -->
 | インストーラー | 動作条件 |
 | --- | --- |
-| **[Windows 0.6.2 · EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-x64-Setup.exe)** | x64 · Windows 10 22H2 / 11 |
-| **[Android 0.6.2 · APK](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/N2K-0.6.2-Android.apk)** | 11+ · arm64-v8a / x86_64 |
+| **[Windows 0.6.3 · EXE](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.3/N2K-0.6.3-Windows-x64-Setup.exe)** | x64 · Windows 10 22H2 / 11 |
+| **[Android 0.6.3 · APK](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.3/N2K-0.6.3-Android.apk)** | 11+ · arm64-v8a / x86_64 |
 
-[SHA-256](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.2/SHA256SUMS.txt) ・ [インストール手順と OS ごとの制限](docs/distribution.md) ・ [検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)
+[SHA-256](https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.6.3/SHA256SUMS.txt) ・ [インストール手順と OS ごとの制限](docs/distribution.md) ・ [検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)
 <!-- downloads:end -->
 
 Windows 版は未署名。Android 版は配布用の鍵で署名済み。**開発用の local 版からは上書きできない。** 0.4.x 以前の Android 版は、移行後の端末鍵を読み取れない。更新前に[更新時の注意](#以前の版からの更新)を確認する。

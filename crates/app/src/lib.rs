@@ -1,10 +1,15 @@
 mod data;
 mod lan;
 mod platform;
+#[cfg(target_os = "linux")]
+mod password;
 mod service;
 #[cfg(windows)]
 mod startup;
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "platform/login.rs"]
+mod startup;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod tray;
 mod ui;
 
@@ -85,16 +90,24 @@ mod mobile {
 
 #[cfg(target_os = "android")]
 pub use mobile::main as launch;
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "ios")]
 pub fn launch() {
+    platform::install();
+    dioxus_desktop::launch::launch_virtual_dom(dioxus::prelude::VirtualDom::new(ui::app), options());
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn launch() {
+    #[cfg(target_os = "linux")]
+    n2k_secure::install_password_prompt(password::prompt);
     // Acquire the instance lock before creating another WebView profile.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if service::already_running() {
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let to_tray = std::env::args_os().skip(1).any(|x| x == "--tray") && service::engine().is_ok();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if to_tray && service::engine().is_ok_and(|e| !e.settings().resident) {
         return;
     }
@@ -113,6 +126,8 @@ pub fn launch() {
         let window = window
             .with_visible(!to_tray)
             .with_taskbar_icon(Some(icon.clone()));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let window = window.with_visible(!to_tray);
         let config = config.with_window(window).with_icon(icon);
         if let Ok(info) = platform::info() {
             config.with_data_directory(info.state.join("WebView"))

@@ -1,0 +1,3 @@
+# Only the AOA data interfaces after switching. Pre-switch MTP permission
+# remains controlled by the desktop / distribution's device policy.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="18d1", ATTR{idProduct}=="2d00|2d01|2d04|2d05", TAG+="uaccess"

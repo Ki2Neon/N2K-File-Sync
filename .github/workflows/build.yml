@@ -1,0 +1,126 @@
+name: Package N2K
+on:
+  workflow_call:
+    inputs:
+      mode:
+        required: true
+        type: string
+      draft:
+        type: string
+        default: ''
+# Permissions are inherited from the caller. CI grants read-only access.
+env:
+  BUILD_MODE: ${{ inputs.mode }}
+  RUST_VERSION: 1.94.1
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: select
+        run: |
+          python3 scripts/distribution.py version
+          python3 -m unittest discover -s scripts -p 'test_distribution*.py'
+          echo "matrix=$(python3 scripts/distribution.py matrix)" >> "$GITHUB_OUTPUT"
+  package:
+    needs: select
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        run: sudo xcode-select --switch /Applications/Xcode_26.3.app
+      - name: Rust toolchain
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup override set "$RUST_VERSION"
+      - name: Test Windows
+        if: matrix.target == 'windows-x64'
+        shell: pwsh
+        run: |
+          . ./scripts/toolchain.ps1
+          Initialize-N2kBuildTools
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --workspace
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Windows NSIS
+        if: startsWith(matrix.target, 'windows-')
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $arch = $env:TARGET.Split('-')[1]
+          $triple = if ($arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+          rustup target add $triple
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/windows.ps1 -Installer -Arch $arch
+      - name: Linux package and tests
+        if: runner.os == 'Linux'
+        run: |
+          case "$TARGET" in
+            deb-*) image=ubuntu:22.04 ;;
+            rpm-*) image=fedora:44 ;;
+            *) exit 1 ;;
+          esac
+          docker run --rm -e RUST_VERSION -e CARGO_INCREMENTAL -v "$PWD:/src" "$image" bash /src/scripts/linux.sh "${TARGET%%-*}"
+      - name: macOS native tests
+        if: startsWith(matrix.target, 'macos')
+        run: cargo test --locked --workspace
+      - name: Universal DMG
+        if: matrix.target == 'macos'
+        run: bash scripts/macos.sh
+      - name: Device IPA
+        if: matrix.target == 'ios'
+        run: bash scripts/ios.sh
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        if: matrix.target == 'android'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Android
+        if: matrix.target == 'android'
+        shell: pwsh
+        run: |
+          rustup target add aarch64-linux-android x86_64-linux-android
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          sdkmanager.bat "platforms;android-37" "build-tools;37.0.0" "ndk;28.2.13676358"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\28.2.13676358"
+          $variant = if ($env:BUILD_MODE -eq 'release') { 'release' } else { 'local' }
+          ./scripts/android.ps1 -Abi all -Variant $variant
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./android/gradlew.bat -p android :app:lintRelease --console=plain
+      - name: Check package
+        if: inputs.mode == 'ci' && matrix.target != 'macos-intel-test'
+        shell: bash
+        run: python scripts/distribution.py stage "$TARGET"
+      - name: Stage only in the private draft
+        if: inputs.mode != 'ci' && matrix.target != 'macos-intel-test'
+        shell: bash
+        env:
+          DRAFT_ID: ${{ inputs.draft }}
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/distribution.py stage "$TARGET"

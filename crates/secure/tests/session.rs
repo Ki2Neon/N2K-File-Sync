@@ -13,8 +13,18 @@ use std::{
 };
 
 use n2k_secure::{Peer, PendingSession, Session, establish, local_id};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "linux", target_vendor = "apple")))]
 use tempfile::tempdir;
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[path = "support/keyring.rs"]
+mod test_keyring;
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn tempdir() -> io::Result<tempfile::TempDir> {
+    n2k_secure::install_identity_store(test_keyring::keyring);
+    tempfile::tempdir()
+}
 
 #[cfg(target_os = "android")]
 #[path = "support/keystore.rs"]

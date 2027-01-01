@@ -77,6 +77,16 @@ pub(super) fn Pick(backup: bool) -> Element {
     rsx! {
         h2 { id:"dialog-title", if backup {"バックアップ元を選ぶ"} else {"同期する項目を選ぶ"} }
         div {class:"list choose-kind",
+            if cfg!(target_os="ios") && backup {
+                button {class:"row",onclick:move |_|{
+                    #[cfg(target_os="ios")]
+                    ui.ios_pick(FolderAction::Sync(Kind::Folder,true),true);
+                },
+                    span {class:"tile",{icon("media")}}
+                    span {class:"grow",strong {"写真とビデオ"} span {class:"sub","写真アプリで許可した全項目。iCloud の原本も取得する"}}
+                    {icon("right")}
+                }
+            }
             for (kind,name,glyph) in [(Kind::Folder,"フォルダー","folder"),(Kind::File,"ファイル","file")]{
                 button {class:"row",onclick:move |_|ui.pick_as(FolderAction::Sync(kind,backup)),
                     span {class:"tile",{icon(glyph)}}
@@ -94,6 +104,9 @@ pub(super) fn devices(prefs: &Settings, source: Option<&Target>) -> Vec<Binding>
         if b.via.as_ref().is_some_and(|v| v.restricted)
             || source.is_some_and(|t| {
                 t.binding(&b.peer).is_some()
+                    || b.remote_features
+                        .and_then(|f| f.capabilities)
+                        .is_some_and(|c| !c.supports(t.sharing))
                     || t.sharing.is_clipboard()
                         && prefs
                             .targets
@@ -314,7 +327,8 @@ fn ClipControls(mut config: Signal<Clipboard>, limit: Option<Clipboard>) -> Elem
             }
         }
         if let Err(e)=c.validate(){ p {class:"hint warn",role:"alert","{e}"} }
-        if MOBILE && c.send {p {class:"hint","コピー後に N2K を開くか、共有メニューから送信。"}}
+        if cfg!(target_os="android") && c.send {p {class:"hint","コピー後に N2K を開くか、共有メニューから送信。"}}
+        if cfg!(target_os="ios") {p {class:"hint","N2K を開いている間だけコピーを反映。送信時にペーストの許可が必要な場合がある。"}}
     }
 }
 
@@ -417,6 +431,9 @@ pub(super) fn BackupSetup(dest: service::PairTarget, edit: bool) -> Element {
                         span {"日経過"}
                     }
                     p {class:"hint","全保存先で内容を確認したファイルのみ削除。フォルダーは残す。"}
+                    if cfg!(target_os="ios") && selected.profile.tree_uri.is_some() {
+                        p {class:"hint","写真アプリの削除には iOS の確認が必要。複数の原本や編集情報を持つ項目は残す。"}
+                    }
                     if let Some(p)=preview.read().as_ref() {
                         div {class:"cleanup-preview",
                             strong {"現在の削除候補　{p.count} 件 · {bytes(p.bytes)}"}
@@ -472,7 +489,13 @@ pub(super) fn Network(peer: Option<String>) -> Element {
     let device = peer
         .as_deref()
         .and_then(|id| prefs.targets.iter().find_map(|t| t.binding(id)));
-    let can_usb = MOBILE || device.is_none_or(|d| d.mobile);
+    let can_usb = crate::data::Capabilities::LOCAL.usb
+        && device.is_none_or(|d| {
+            (MOBILE || d.mobile)
+                && d.remote_features
+                    .and_then(|f| f.capabilities)
+                    .is_none_or(|c| c.usb)
+        });
     let policy = device.map_or(&prefs.default_route, |b| prefs.route(b));
     let mut choice = use_signal(|| match policy {
         RoutePolicy::Auto => 0,
@@ -500,7 +523,7 @@ pub(super) fn Network(peer: Option<String>) -> Element {
             if let Some(b)=device {p {class:"hint","{b.name} · すべての同期項目"}}
             else {p {class:"hint","新規登録と、その後の同期に使用。登録済み機器は「機器」で変更。"}}
             div {class:"list choose-kind",
-                for (i,name,glyph,description) in [(0,"自動","auto",if can_usb {"USB を優先、未接続なら LAN"}else{"PC 間は LAN"}),
+                for (i,name,glyph,description) in [(0,"自動","auto",if can_usb {"USB を優先、未接続なら LAN"}else{"LAN を使用"}),
                     (1,"LAN のみ","wifi","ローカルネットワーク"),(2,"指定 LAN のみ","shield","許可した相手の IPv4・CIDR"),(3,"USB のみ","usb","Android と PC の有線接続")] {
                     if i!=3 || can_usb {
                         button {class:if choice()==i {"row picked"}else{"row"},aria_pressed:choice()==i,onclick:move |_|choice.set(i),
@@ -585,7 +608,26 @@ pub(super) fn Received(#[props(default)] target: String) -> Element {
             }
         }
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    {
+        let ui = use_context::<Ui>();
+        let status = ui.status.read();
+        let Some(item) = status.receipt.as_ref().filter(|r| target.is_empty() || r.target == target) else {
+            return rsx! {};
+        };
+        let serial = item.serial;
+        let files = item.files > 0;
+        rsx! {
+            div {class:"notice received",
+                strong {"クリップボードを受信"}
+                button {class:"plain text-link",onclick:move |_|if let Err(e)=platform::use_clip(serial,false){ui.error(e);},{icon("clipboard")} "コピー"}
+                if files {
+                    button {class:"plain text-link",onclick:move |_|if let Err(e)=platform::use_clip(serial,true){ui.error(e);},{icon("open")} "保存・共有"}
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let _ = target;
         rsx! {}
@@ -649,7 +691,13 @@ pub(super) fn SettingsCard(target: Target, busy: bool) -> Element {
             }
             if clip {
                 if !ui.prefs.read().resident {p {class:"notice warn","クリップボードの自動転送には自動同期をオンにする。"}}
-                if MOBILE && folder {
+                if cfg!(target_os="ios") {
+                    button { class:"outline",disabled:busy,onclick:move |_|{
+                        #[cfg(target_os="ios")]
+                        if let Err(e)=platform::read_clip(){ui.error(e);}
+                    }, "コピーした内容を送信" }
+                }
+                if cfg!(target_os="android") && folder {
                     button {class:"outline share-folder",disabled:busy,onclick:move |_|{
                         #[cfg(target_os="android")]
                         if let Err(e)=platform::send_clip_folder(){ui.error(e);}

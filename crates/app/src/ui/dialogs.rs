@@ -23,10 +23,10 @@ pub(super) fn Overlay() -> Element {
                         h2 { id:"dialog-title", "同期対象を追加" }
                         home::Choices {}
                     },
-                    #[cfg(not(target_os="android"))]
+                    #[cfg(not(any(target_os="android",target_os="ios")))]
                     Modal::Receive(method) => rsx!{ Receive { method } },
                     Modal::Connect(target) => rsx!{ Connect { key:"{target.item.id}", dest:*target } },
-                    #[cfg(not(target_os="android"))]
+                    #[cfg(not(any(target_os="android",target_os="ios")))]
                     Modal::Usb(id,peer) => rsx!{ UsbReconnect { id, peer } },
                     Modal::Pair => rsx!{ Pair {} },
                     Modal::Name => rsx!{ Name {} },
@@ -106,7 +106,7 @@ fn grouped_code(code: &str) -> String {
     display
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[component]
 fn ConnectionFields(
     pc: bool,
@@ -152,7 +152,7 @@ fn ConnectionFields(
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[component]
 fn Receive(method: Method) -> Element {
     let ui = use_context::<Ui>();
@@ -343,7 +343,7 @@ fn Details(item: Entry) -> Element {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[component]
 fn UsbPicker(mut selected: Signal<String>) -> Element {
     let mut usb = use_resource(move || async move {
@@ -370,7 +370,7 @@ fn UsbPicker(mut selected: Signal<String>) -> Element {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[component]
 fn UsbReconnect(id: String, peer: String) -> Element {
     let ui = use_context::<Ui>();
@@ -492,7 +492,7 @@ fn Register(target: service::PairTarget) -> Element {
         .to_owned(),
         _ => sharing::summary(&target.item),
     };
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let connection = {
         let mut method = use_signal(|| {
             if target.source || !prefs.default_route.lan() {
@@ -536,7 +536,7 @@ fn Register(target: service::PairTarget) -> Element {
             },if joining {"接続"}else if pc {"コードを表示"}else{{icon("qr")} "QR コードを表示"}}
         }
     };
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     let connection = {
         let item = target.clone();
         rsx! {
@@ -592,8 +592,14 @@ fn SaveLocation(expires: Instant, keep_expired: bool) -> Element {
             onclick:move |_| ui.receive_inbox(expires, keep()), "標準の保存先を使う" }
         p { class:"hint", "初回は Documents または Documents/N2K の利用を許可する。" }
     };
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let inbox = rsx! {};
+    #[cfg(target_os = "ios")]
+    let inbox = rsx! {
+        p { class:"path", "この iPhone 内 / N2K / Sync / {label}" }
+        button { class:"primary full", disabled:*ui.busy.read(),
+            onclick:move |_| ui.engine.choose_destination(expires,service::SaveTo::Inbox {}, keep()), "標準の保存先を使う" }
+    };
     rsx! {
         div { class:"setup",
             h2 { id:"dialog-title", if fixed.is_some() { "受信設定を確認" } else { "保存先を選ぶ" } }
@@ -670,12 +676,12 @@ fn Pair() -> Element {
             PairView::Destination { expires, keep_expired, .. } => rsx! {
                 SaveLocation { expires:*expires, keep_expired:*keep_expired }
             },
-            #[cfg(any(target_os="android",test))]
+            #[cfg(any(target_os="android",target_os="ios",test))]
             PairView::ExistingFolder { name, peer, expires } => {
                 let deadline = *expires;
                 rsx! {
                     h2 { id:"dialog-title", "同名のフォルダーがある" }
-                    p { class:"path", "内部ストレージ/Documents/N2K/{name}" }
+                    p { class:"path", if cfg!(target_os="ios") { "N2K / Sync / {name}" } else { "内部ストレージ/Documents/N2K/{name}" } }
                     p { class:"hint", "このフォルダーを使うと、双方向の場合は中のファイルも「{peer}」に送る。新しく作成すると、元のフォルダーはそのまま残る。" }
                     button { class:"primary full", onclick:move |_| ui.engine.choose_existing(deadline, false), "新しいフォルダーを作成" }
                     button { class:"outline full", onclick:move |_| ui.engine.choose_existing(deadline, true), "既存のフォルダーを使う" }

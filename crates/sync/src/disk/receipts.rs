@@ -91,7 +91,7 @@ fn remove_native_directory(
         dispose(&child.into_std_file())?;
         Ok(Some(true))
     }
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
     {
         use rustix::{
             fs::{RenameFlags, renameat_with},
@@ -100,10 +100,15 @@ fn remove_native_directory(
         // rmdir takes a name. Isolate it first, then verify the object again
         // in case the original name was replaced after we opened it.
         let held = format!("n2k-recovery-{:032x}.bak", fastrand::u128(..));
+        // On Darwin rustix maps NOREPLACE to renameatx_np(RENAME_EXCL).
+        // Use the same exclusion on rollback to preserve a concurrent replacement.
         let rename =
             |from: &str, to: &str| renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE);
         match rename(name, &held) {
             Ok(()) => {}
+            #[cfg(target_vendor = "apple")]
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => return Ok(None),
+            #[cfg(not(target_vendor = "apple"))]
             Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
                 // Android shared storage can reject RENAME_NOREPLACE. Never
                 // use an overwriting rename or a recursive provider delete.
@@ -137,7 +142,12 @@ fn remove_native_directory(
         }
         result
     }
-    #[cfg(not(any(windows, target_os = "android", target_os = "linux")))]
+    #[cfg(not(any(
+        windows,
+        target_os = "android",
+        target_os = "linux",
+        target_vendor = "apple"
+    )))]
     Ok(None)
 }
 
@@ -314,7 +324,7 @@ impl ReceiverFiles {
             Folder::Documents(folder) => folder.remove_verified(name)?,
             #[cfg(windows)]
             Folder::Native(_) => dispose(&file.into_std())?,
-            #[cfg(any(target_os = "android", target_os = "linux"))]
+            #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
             Folder::Native(folder) => {
                 use rustix::fs::{RenameFlags, renameat_with};
                 let dir = &folder.dir;
@@ -336,6 +346,7 @@ impl ReceiverFiles {
                 let held = format!("n2k-recovery-{:032x}.bak", fastrand::u128(..));
                 rename(name, &held)?;
                 let remove = || -> Result<()> {
+                    check(cancel)?;
                     ensure!(
                         &identity(&dir.symlink_metadata(&held)?)? == version,
                         "削除前にファイルが変更された"
@@ -349,7 +360,12 @@ impl ReceiverFiles {
                     return Err(e);
                 }
             }
-            #[cfg(not(any(windows, target_os = "android", target_os = "linux")))]
+            #[cfg(not(any(
+                windows,
+                target_os = "android",
+                target_os = "linux",
+                target_vendor = "apple"
+            )))]
             Folder::Native(_) => anyhow::bail!("この保存先では安全な削除ができない"),
         }
         Ok(true)
@@ -403,7 +419,7 @@ mod tests {
             })?;
             assert!(attempted && outcome.is_none() && folder.exists());
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         {
             assert_eq!(
                 files.remove_empty_directory("album", &id, &cancel)?,
@@ -411,6 +427,46 @@ mod tests {
             );
             assert!(!folder.exists());
         }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn isolated_removal_restores_on_cancellation_and_never_deletes_a_replacement() -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::tempdir()?;
+        let files = receiver(tmp.path())?;
+        let name = "photo";
+        let path = tmp.path().join(name);
+        fs::write(&path, b"received")?;
+        let digest = blake3::hash(b"received").into();
+        let version = identity(&files.0.base.read_file(name)?.metadata()?)?;
+        let cancel = AtomicBool::new(false);
+        assert!(
+            files
+                .remove_checked(name, &version, &digest, &cancel, || {
+                    cancel.store(true, Ordering::Relaxed);
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(fs::read(&path)?, b"received");
+        cancel.store(false, Ordering::Relaxed);
+        let previous = tmp.path().join("previous");
+        assert!(
+            files
+                .remove_checked(name, &version, &digest, &cancel, || {
+                    fs::rename(&path, &previous)?;
+                    fs::write(&path, b"replacement")?;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(fs::read(&path)?, b"replacement");
+        assert_eq!(fs::read(&previous)?, b"received");
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 2);
+        assert!(files.remove_if_unchanged("previous", &version, &digest, &cancel)?);
+        assert!(!previous.exists());
         Ok(())
     }
 

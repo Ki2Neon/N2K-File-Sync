@@ -324,6 +324,9 @@ impl Exchange {
                 return Ok(exchange);
             }
             if b.mobile
+                && remote
+                    .and_then(|f| f.capabilities)
+                    .is_none_or(|c| c.introduction)
                 && !b.rules.active()
                 && !remote.and_then(|f| f.one_way).is_some_and(|s| s.active())
             {
@@ -378,7 +381,7 @@ impl Exchange {
                 (Request::Introduce { recent }, None) if recent.len() <= MAX_PEERS => recent,
                 _ => bail!("機器の登録方法が一致しない"),
             };
-            // Only the Android QR guest may disclose a roster, never a PC
+            // Only a mobile QR guest may disclose a roster, never a PC
             // paired by code or one of the introduced LAN routes itself.
             ensure!(
                 (platform::MOBILE || cfg!(test))

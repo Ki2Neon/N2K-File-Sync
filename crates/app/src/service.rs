@@ -17,6 +17,9 @@ mod scheduler;
 #[cfg(all(test, target_os = "android"))]
 #[path = "../../secure/tests/support/keystore.rs"]
 mod test_store;
+#[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
+#[path = "../../secure/tests/support/keyring.rs"]
+mod test_keyring;
 #[cfg(all(test, not(target_os = "android")))]
 #[path = "tests.rs"]
 mod tests;
@@ -98,7 +101,7 @@ pub enum PairView {
         fixed: Option<String>,
         expires: Instant,
     },
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     ExistingFolder {
         name: String,
         peer: String,
@@ -381,7 +384,7 @@ pub enum SaveTo {
         #[cfg(target_os = "android")]
         hold: Option<Arc<FolderGrant>>,
     },
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     Inbox {
         #[cfg(target_os = "android")]
         hold: Option<Arc<FolderGrant>>,
@@ -397,9 +400,9 @@ struct Pairing {
     busy: bool,
     staging: Option<String>,
     destination: Option<std::sync::mpsc::SyncSender<(SaveTo, bool)>>,
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     folder_choice: Option<std::sync::mpsc::SyncSender<bool>>,
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     scans: Option<std::sync::mpsc::SyncSender<zeroize::Zeroizing<String>>>,
 }
 
@@ -528,6 +531,8 @@ pub fn engine() -> Result<&'static Arc<Engine>> {
                 let prefs = engine.settings();
                 platform::configure_notifications(prefs.notifications, prefs.auto_copy);
             }
+            #[cfg(target_os = "ios")]
+            platform::configure(engine.settings().resident);
             engine.start_progress();
             engine.start_clipboard();
             engine.start();
@@ -538,7 +543,7 @@ pub fn engine() -> Result<&'static Arc<Engine>> {
     result.as_ref().map_err(|text| anyhow::anyhow!("{text}"))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn already_running() -> bool {
     engine().is_err_and(|e| e.to_string().contains("既に起動中"))
         && platform::info().is_ok_and(|info| crate::tray::restore_existing(&info.state))
@@ -548,6 +553,8 @@ impl Engine {
     fn new(platform: Platform, port: u16) -> Result<Arc<Self>> {
         #[cfg(all(test, target_os = "android"))]
         n2k_secure::install_android_keystore(test_store::transform);
+        #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
+        n2k_secure::install_identity_store(test_keyring::keyring);
         let lock = n2k_secure::storage::StateDir::open(&platform.state)?.instance_lock()?;
         #[cfg(not(target_os = "android"))]
         lock.try_lock()
@@ -676,6 +683,10 @@ impl Engine {
         next.save(&self.platform.state)?;
         let previous = std::mem::replace(&mut state.prefs, next);
         state.prune_registrations();
+        #[cfg(target_os = "ios")]
+        if previous.resident != state.prefs.resident {
+            platform::configure(state.prefs.resident);
+        }
         if previous.resident != state.prefs.resident {
             for t in &state.prefs.targets {
                 self.index.invalidate(&t.id);
@@ -762,7 +773,7 @@ impl Engine {
         self.publish();
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn wake(&self) {
         let mut state = self.inner();
         self.invalidate_watches();

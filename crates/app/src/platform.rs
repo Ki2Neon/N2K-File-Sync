@@ -105,6 +105,11 @@ mod android;
 #[cfg(target_os = "android")]
 pub use android::*;
 
+#[cfg(target_os = "ios")]
+mod ios;
+#[cfg(target_os = "ios")]
+pub use ios::*;
+
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
@@ -113,7 +118,11 @@ pub(crate) use clipboard::{apply_clip, clip_cache, clip_serial, monitor_clipboar
 mod toast;
 #[cfg(windows)]
 pub(crate) use toast::{notice, show_transfer};
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod desktop;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use desktop::*;
+#[cfg(not(any(windows, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos")))]
 mod no_clipboard {
     use super::*;
     pub fn apply_clip(
@@ -132,15 +141,15 @@ mod no_clipboard {
     }
     pub fn notice(_: crate::data::NoticeKind, _: &str) {}
 }
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(not(any(windows, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos")))]
 pub(crate) use no_clipboard::*;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod desktop_watch;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use desktop_watch::FolderMonitor;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn open_folder(path: &std::path::Path, tree_uri: Option<&str>) -> Result<()> {
     anyhow::ensure!(
         tree_uri.is_none() && path.is_absolute() && path.is_dir(),
@@ -192,9 +201,9 @@ pub fn open_folder(path: &std::path::Path, tree_uri: Option<&str>) -> Result<()>
     Ok(())
 }
 
-pub const MOBILE: bool = cfg!(target_os = "android");
+pub const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn charging() -> bool {
     true
 }
@@ -218,7 +227,7 @@ pub struct Platform {
     pub resident_error: String,
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn info() -> Result<Platform> {
     let state = dirs::data_local_dir()
         .context("アプリ用の保存場所を取得できない")?
@@ -244,7 +253,7 @@ pub fn info() -> Result<Platform> {
     })
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn tree_label(_: &str) -> Result<String> {
     anyhow::bail!("Android のフォルダーは PC で開けない")
 }

@@ -49,10 +49,10 @@ enum Modal {
     Backup(Box<Target>),
     Route(Option<String>),
     Forget(String),
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Receive(Method),
     Connect(Box<service::PairTarget>),
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Usb(String, String),
     Remove(String, Option<String>),
     Name,
@@ -189,12 +189,12 @@ impl Ui {
         }
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn receive(mut self, method: Method) {
         self.modal.set(Modal::Receive(method));
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     fn receive(self, method: Method) {
         debug_assert_eq!(method, Method::Qr);
         self.pairing(self.engine.scan_target(None));
@@ -345,11 +345,39 @@ impl Ui {
         }
     }
 
+    #[cfg(target_os = "ios")]
+    fn ios_pick(mut self, action: FolderAction, photos: bool) {
+        let file = matches!(action, FolderAction::Sync(Kind::File, _));
+        self.busy.set(true);
+        spawn_forever(async move {
+            let selected = platform::pick(file, photos).await;
+            self.busy.set(false);
+            match selected {
+                Ok(Some(selection)) => {
+                    if let FolderAction::Receive(expires, _) = &action
+                        && !matches!(self.engine.snapshot().1.pair, PairView::Destination { expires: end, .. } if *expires == end)
+                    {
+                        return;
+                    }
+                    let mut profile = Profile::new(&self.platform.peek());
+                    profile.root = selection.path;
+                    profile.bookmark = selection.bookmark;
+                    if photos { profile.tree_uri = Some(platform::PHOTOS.into()); }
+                    self.process_selection(profile, action);
+                }
+                Ok(None) => {}
+                Err(e) => self.picker_error(e),
+            }
+        });
+    }
+
     fn pick_as(mut self, action: FolderAction) {
         if *self.busy.peek() {
             return;
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "ios")]
+        self.ios_pick(action, false);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             if !matches!(*self.modal.peek(), Modal::Connect(_) | Modal::Pair) {
                 self.modal.set(Modal::None);
@@ -419,7 +447,7 @@ impl Ui {
         }
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     fn picker_error(self, e: impl std::fmt::Display) {
         if *self.modal.peek() == Modal::Pair {
             self.engine.cancel_pair();
@@ -509,7 +537,7 @@ impl Ui {
                 self.notify(format!("{name} を登録した"));
             }
             PairView::Failed(_) | PairView::Destination { .. } => self.modal.set(Modal::Pair),
-            #[cfg(any(target_os = "android", test))]
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
             PairView::ExistingFolder { .. } => self.modal.set(Modal::Pair),
             #[cfg(target_os = "android")]
             PairView::Joining(_) if *self.modal.peek() == Modal::None => {
@@ -608,7 +636,9 @@ fn Shell() -> Element {
         }
     });
     let prefs = ui.prefs.read();
-    #[cfg(windows)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    platform::use_desktop(engine);
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         let status = ui.status.read();
         use crate::data::NoticeKind;
@@ -640,7 +670,7 @@ fn Shell() -> Element {
         }
         crate::tray::use_tray(prefs.resident, &tip);
     }
-    let theme = if MOBILE && prefs.theme == Theme::Auto {
+    let theme = if cfg!(target_os = "android") && prefs.theme == Theme::Auto {
         if ui.platform.read().dark {
             "dark"
         } else {

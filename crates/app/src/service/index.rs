@@ -93,7 +93,9 @@ pub(super) fn tree(profile: &Profile) -> Result<Option<Arc<dyn n2k_sync::Documen
         None => Ok(None),
         #[cfg(target_os = "android")]
         Some(uri) => Ok(Some(platform::open_tree(uri)?)),
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "ios")]
+        Some(uri) => platform::open_tree(uri).map(Some),
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Some(_) => bail!("Android の保存先は PC では開けない"),
     }
 }

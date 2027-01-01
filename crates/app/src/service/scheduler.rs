@@ -172,6 +172,7 @@ impl Engine {
                     break;
                 }
                 engine.workers[1].get_or_init(thread::current);
+                #[cfg(not(target_os = "ios"))]
                 engine.usb_check();
                 let nap = match engine.next_action() {
                     Some(Action::Connect(key, b, control)) => {
@@ -632,7 +633,7 @@ impl Engine {
         }
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn select_usb(&self, id: &str, peer: &str, attachment: String) -> Result<()> {
         let mut data = self.inner();
         let key = (id.to_owned(), peer.to_owned());
@@ -660,7 +661,7 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn usb_check(self: &Arc<Self>) {
         let mut data = self.inner();
         if let Some(usb) = &data.usb {
@@ -828,7 +829,7 @@ impl Engine {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn usb_routes(data: &Inner) -> impl Iterator<Item = &Binding> {
     let known = data
         .pair
@@ -857,7 +858,7 @@ fn usb_routes(data: &Inner) -> impl Iterator<Item = &Binding> {
     )
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn usb_binding(prefs: &Settings, key: &Key) -> bool {
     prefs.target(&key.0).is_ok_and(|target| {
         target.enabled
@@ -869,7 +870,7 @@ fn usb_binding(prefs: &Settings, key: &Key) -> bool {
 
 // A serial-less device is eligible only if it is already the sole AOA
 // accessory. Never use an attachment ID in place of a stored serial.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn usb_choice<'a>(
     devices: &'a [n2k_usb::DeviceInfo],
     keys: &[Option<String>],
@@ -902,7 +903,7 @@ fn usb_choice<'a>(
         })
 }
 
-#[cfg(all(test, not(target_os = "android")))]
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;

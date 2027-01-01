@@ -202,7 +202,17 @@ impl Engine {
             match archive.remove_verified_source(
                 file,
                 &ctl.stop,
-                ready,
+                || {
+                    let guard = ready()?;
+                    // The system confirmation sheet must not block the UI on
+                    // the engine mutex. PhotoKit will validate the asset again.
+                    #[cfg(target_os = "ios")]
+                    if t.profile.tree_uri.is_some() {
+                        drop(guard);
+                        return Ok(None);
+                    }
+                    Ok(Some(guard))
+                },
                 #[cfg(windows)]
                 index::dispose,
             ) {

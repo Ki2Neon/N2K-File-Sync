@@ -6,8 +6,9 @@ use std::net::Ipv4Addr;
 /// Entries describe the remote end. An address is never an identity.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoutePolicy {
-    #[default]
+    #[cfg_attr(not(target_os = "ios"), default)]
     Auto,
+    #[cfg_attr(target_os = "ios", default)]
     Lan,
     Listed(Vec<Network>),
     Usb,
@@ -111,7 +112,7 @@ impl RoutePolicy {
         !matches!(self, Self::Usb)
     }
     pub fn usb(&self) -> bool {
-        matches!(self, Self::Usb | Self::Auto)
+        super::Capabilities::LOCAL.usb && matches!(self, Self::Usb | Self::Auto)
     }
 
     pub fn permits(&self, ip: Ipv4Addr) -> bool {
@@ -144,6 +145,9 @@ impl Settings {
 
     pub fn usb(&self, b: &Binding) -> bool {
         b.via.is_none()
+            && b.remote_features
+                .and_then(|f| f.capabilities)
+                .is_none_or(|c| c.usb)
             && (b.mobile || b.link == Link::Usb || (cfg!(target_os = "android") && !b.host))
             && self.route(b).usb()
     }
@@ -263,6 +267,35 @@ impl Sharing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capabilities_do_not_change_legacy_negotiation() {
+        use crate::data::{Capabilities, Features};
+        let old: Features = serde_json::from_str(r#"{"gitignore":false,"instant":false}"#).unwrap();
+        let backup = Sharing::Backup(30);
+        assert!(Features::check_support(Some(old), backup, Link::Lan).is_ok());
+        assert!(
+            serde_json::to_value(old)
+                .unwrap()
+                .get("capabilities")
+                .is_none()
+        );
+        let restricted = Some(Features {
+            capabilities: Some(Capabilities::default()),
+            ..old
+        });
+        assert!(Features::check_support(restricted, Sharing::Files, Link::Lan).is_ok());
+        assert!(Features::check_support(restricted, Sharing::Files, Link::Usb).is_err());
+        assert!(Features::check_support(restricted, backup, Link::Lan).is_err());
+        assert!(
+            Features::check_support(
+                restricted,
+                Sharing::Clipboard(Clipboard::default()),
+                Link::Lan
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn restrict_lan_by_address_and_prefix() {
         let p = RoutePolicy::listed("192.168.10.12, 10.9.7.11/24\n192.168.10.12").unwrap();

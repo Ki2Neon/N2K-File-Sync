@@ -20,6 +20,10 @@ mod tls;
 
 #[cfg(target_os = "android")]
 pub use identity::android::install_android_keystore;
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub use identity::vault::install_identity_store;
+#[cfg(target_os = "linux")]
+pub use identity::vault::install_password_prompt;
 
 pub use pairing::check_name;
 pub use registration::{CODE_LENGTH, confirm_qr, verify_code};

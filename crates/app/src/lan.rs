@@ -409,7 +409,7 @@ fn targets() -> BTreeSet<Ipv4Addr> {
     // Directed broadcasts also cover multiple private adapters when a VPN
     // changes the default route. Never broadcast to a public subnet.
     let mut ips = BTreeSet::from([Ipv4Addr::LOCALHOST]);
-    if isolated() {
+    if isolated() || cfg!(target_os = "ios") {
         return ips;
     }
     for (_, addr) in local_interfaces() {
@@ -461,6 +461,7 @@ fn search_allowed(
     );
     let query = request(host_id)?;
     let socket = socket(Type::DGRAM, Protocol::UDP, wifi_only)?;
+    #[cfg(not(target_os = "ios"))]
     socket.set_broadcast(!isolated() && unicast.is_none())?;
     socket.bind(&SocketAddrV4::new(udp_bind_addr(), 0).into())?;
     let socket = UdpSocket::from(socket);
@@ -474,7 +475,7 @@ fn search_allowed(
                 .filter_map(|n| n.single())
                 .filter(|ip| reachable(*ip)),
         );
-        if !isolated() {
+        if !isolated() && !cfg!(target_os = "ios") {
             destinations.extend(entries.iter().filter_map(|n| n.broadcast()));
         }
     }

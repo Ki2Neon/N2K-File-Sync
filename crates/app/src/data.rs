@@ -69,6 +69,9 @@ pub struct Profile {
     pub root: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_uri: Option<String>,
+    #[cfg(target_os = "ios")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bookmark: Option<String>,
     /// A single filename inside a chosen destination directory. Retain this
     /// limit when a phone forwards a file to a second PC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,6 +87,8 @@ impl Profile {
         Self {
             root: platform.inbox.clone(),
             tree_uri: None,
+            #[cfg(target_os = "ios")]
+            bookmark: None,
             selected: None,
             direction: Direction::Both,
             link: if platform.usb { Link::Usb } else { Link::Lan },
@@ -142,6 +147,8 @@ impl Profile {
             self.root.to_str().is_some(),
             "文字列として扱えるパスを選択する"
         );
+        #[cfg(target_os = "ios")]
+        crate::platform::check_access(self, platform)?;
         let metadata = fs::symlink_metadata(&self.root)
             .context("同期対象を開けない。保存場所とアクセス権を確認")?;
         ensure!(
@@ -298,10 +305,48 @@ pub struct SharedRange {
     keep_expired: bool,
 }
 
+/// Endpoint capabilities never grant access. A peer from before this field
+/// was added still negotiates each operation through the original protocol.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Capabilities {
+    pub usb: bool,
+    pub clipboard: bool,
+    pub backup: bool,
+    pub introduction: bool,
+    pub background: bool,
+}
+
+impl Capabilities {
+    pub const LOCAL: Self = Self {
+        usb: !cfg!(target_os = "ios"),
+        clipboard: cfg!(any(
+            windows,
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android",
+            target_os = "ios"
+        )),
+        backup: true,
+        introduction: crate::platform::MOBILE || cfg!(test),
+        background: !cfg!(target_os = "ios"),
+    };
+
+    pub fn supports(self, sharing: Sharing) -> bool {
+        match sharing {
+            Sharing::Files => true,
+            Sharing::Clipboard(_) => self.clipboard,
+            Sharing::Backup(_) => self.backup,
+        }
+    }
+}
+
 /// Last preferences received over the authenticated channel. None on 0.2 peers.
 /// Hints used by the scheduler and UI, never a substitute for negotiation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Features {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
     #[serde(default)]
     pub extensions: bool,
     #[serde(default)]
@@ -325,6 +370,26 @@ pub struct Features {
 }
 
 impl Features {
+    pub fn check_support(remote: Option<Self>, sharing: Sharing, link: Link) -> Result<()> {
+        for endpoint in [
+            Some(Capabilities::LOCAL),
+            remote.and_then(|f| f.capabilities),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ensure!(
+                endpoint.supports(sharing),
+                "この端末または相手が選んだ共有方法に対応していない"
+            );
+            ensure!(
+                link != Link::Usb || endpoint.usb,
+                "この端末または相手が USB に対応していない"
+            );
+        }
+        Ok(())
+    }
+
     pub fn with_rules(mut self, rules: SendRules) -> Self {
         self.one_way = Some(rules);
         self
@@ -585,6 +650,13 @@ impl Target {
             );
             return Ok(());
         }
+        #[cfg(target_os = "ios")]
+        if self.profile.tree_uri.is_some() {
+            ensure!(
+                self.sharing.is_backup() && self.devices.iter().all(Binding::sends),
+                "写真ライブラリはバックアップ元にのみ指定できる"
+            );
+        }
         self.profile.validate_path(platform)?;
         ensure!(
             self.profile.scope()? == self.scope,
@@ -605,6 +677,7 @@ impl Target {
 
     pub fn features(&self, instant: bool) -> Features {
         Features {
+            capabilities: Some(Capabilities::LOCAL),
             extensions: true,
             sharing: match self.sharing {
                 // Privacy filters are local. Only exchange transfer preferences.
@@ -716,7 +789,7 @@ impl Target {
     /// Compare the actual selected entry. Different single files may share
     /// one native parent or persisted tree without sharing an authorization.
     fn comparison_path(path: &Path) -> PathBuf {
-        if cfg!(any(target_os = "android", windows)) {
+        if cfg!(any(target_os = "android", target_os = "ios", windows)) {
             PathBuf::from(path.to_string_lossy().to_lowercase())
         } else {
             path.to_owned()
@@ -731,7 +804,7 @@ impl Target {
         Ok(Self::comparison_path(&path))
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     pub fn contains_folder(&self, path: &Path) -> Result<bool> {
         // Clipboard registrations have no filesystem root. The empty
         // placeholder would otherwise be a prefix of every inbox path.
@@ -957,7 +1030,7 @@ impl Settings {
             Some(file) => file,
             None => {
                 return Ok(Self {
-                    default_route: RoutePolicy::Auto,
+                    default_route: RoutePolicy::default(),
                     routes: Default::default(),
                     name: platform.device.chars().take(32).collect(),
                     wifi_only: false,
@@ -1036,6 +1109,8 @@ impl Settings {
                 }
             }
         }
+        #[cfg(target_os = "ios")]
+        crate::platform::restore(&mut settings, platform)?;
         settings.interval = settings.interval.clamp(10, 3600);
         settings.validate()?;
         Ok(settings)

@@ -7,6 +7,12 @@ ManifestSupportedOS all
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "WordFunc.nsh"
+!include "WinVer.nsh"
+!ifndef ARCH
+  !define ARCH "x64"
+!endif
+!define WV "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+!define VC "Software\Microsoft\VisualStudio\14.0\VC\Runtimes\${ARCH}"
 
 ; Package only the selected binary and its Start menu icon.
 !cd "..\dist"
@@ -21,7 +27,7 @@ ManifestSupportedOS all
 !define RUN "Software\Microsoft\Windows\CurrentVersion\Run"
 
 Name "N2K ${VERSION}"
-OutFile "N2K-${VERSION}-x64-Setup.exe"
+OutFile "N2K-${VERSION}-Windows-${ARCH}-Setup.exe"
 InstallDir "${APPDIR}"
 VIProductVersion "${VERSION}.${V_4}"
 VIAddVersionKey "ProductName" "N2K"
@@ -43,10 +49,39 @@ VIAddVersionKey "LegalCopyright" "N2K"
 !insertmacro MUI_LANGUAGE "Japanese"
 
 Function .onInit
-  ${Unless} ${RunningX64}
-    MessageBox MB_OK|MB_ICONSTOP "N2K には Windows x64 が必要です。" /SD IDOK
+!if "${ARCH}" == "arm64"
+  ${Unless} ${IsNativeARM64}
+  ${OrUnless} ${AtLeastBuild} 22000
+    MessageBox MB_OK|MB_ICONSTOP "この版には Windows 11 ARM64 が必要です。" /SD IDOK
     Abort
   ${EndUnless}
+!else
+  ${Unless} ${IsNativeAMD64}
+  ${OrUnless} ${AtLeastBuild} 19045
+    MessageBox MB_OK|MB_ICONSTOP "Windows 10 22H2 以降の x64 版が必要です。ARM64 では ARM64 版を選んでください。" /SD IDOK
+    Abort
+  ${EndUnless}
+!endif
+  SetRegView 32
+  ReadRegStr $1 HKLM "${WV}" "pv"
+  ${If} $1 == ""
+  ${OrIf} $1 == "0.0.0.0"
+    ReadRegStr $1 HKCU "${WV}" "pv"
+  ${EndIf}
+  ReadRegDWORD $2 HKLM "${VC}" "Installed"
+  SetRegView 64
+  ${If} $2 != 1
+    ReadRegDWORD $2 HKLM "${VC}" "Installed"
+  ${EndIf}
+  ${If} $1 == ""
+  ${OrIf} $1 == "0.0.0.0"
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION "起動には WebView2 Runtime が必要です。Microsoft のダウンロードページを開きますか？" /SD IDNO IDNO +2
+    ExecShell "open" "https://developer.microsoft.com/microsoft-edge/webview2/"
+  ${EndIf}
+  ${If} $2 != 1
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION "Visual C++ ランタイム ${ARCH} を確認できません。Microsoft の導入案内を開きますか？" /SD IDNO IDNO +2
+    ExecShell "open" "https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist"
+  ${EndIf}
   StrCpy $INSTDIR "${APPDIR}"
   SetRegView 64
   ReadRegStr $0 HKCU "${ARP}" "DisplayVersion"

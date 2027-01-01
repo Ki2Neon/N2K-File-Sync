@@ -2,6 +2,9 @@
 //! Android. Only the OS driver boundary is replaced.
 
 use super::*;
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[path = "../../../secure/tests/support/keyring.rs"]
+mod test_keyring;
 use std::{
     collections::VecDeque,
     io::{Read, Write},
@@ -256,6 +259,8 @@ fn host_read_and_flush_stop_on_cancel() {
 
 #[test]
 fn secure_session_over_packet_io_with_blocking_host_writes() -> anyhow::Result<()> {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    n2k_secure::install_identity_store(test_keyring::keyring);
     let (host, phone) = pair(Arc::default());
     let phone = crate::accessory::stream(phone, Arc::default());
     let root = tempfile::tempdir()?;
@@ -302,6 +307,8 @@ fn secure_session_over_packet_io_with_blocking_host_writes() -> anyhow::Result<(
 
 #[test]
 fn encrypted_folder_sync_then_reconnect_on_same_cable_for_one_changed_block() -> Result<()> {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    n2k_secure::install_identity_store(test_keyring::keyring);
     use n2k_sync::{Mode, Options, Summary};
     use std::{fs, path::Path};
 

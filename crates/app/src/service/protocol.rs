@@ -643,6 +643,7 @@ impl Engine {
                     && current.binding(&key.1) == Some(&device),
                 "同期設定が変わった"
             );
+            Features::check_support(remote_features, target.sharing, link(addr))?;
             ensure!(
                 target
                     .sharing

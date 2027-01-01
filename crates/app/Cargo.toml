@@ -10,7 +10,6 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 n2k-secure = { path = "../secure" }
-n2k-usb = { path = "../usb" }
 n2k-sync = { path = "../sync" }
 anyhow = "1"
 dioxus = { version = "0.7.10", default-features = false, features = ["minimal", "document"] }
@@ -28,11 +27,17 @@ socket2 = "0.6"
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
 
-[target.'cfg(not(target_os = "android"))'.dependencies]
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+n2k-usb = { path = "../usb" }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 dioxus = { version = "0.7.10", default-features = false, features = ["desktop"] }
 dirs = "6"
 notify = "9.0"
 rfd = "0.17"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+dioxus = { version = "0.7.10", default-features = false, features = ["mobile"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 dioxus = { version = "0.7.10", default-features = false, features = ["mobile"] }
@@ -56,3 +61,21 @@ windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Secur
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.34"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+tokio = { version = "1", features = ["net"] }
+url = "2.5"
+image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+gdk = "0.18"
+gio = "0.18"
+libloading = "0.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSError", "NSString", "NSEnumerator"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+block2 = "0.6"

@@ -80,7 +80,7 @@ pub(super) fn Devices() -> Element {
                                 span { class:"grow",
                                     strong { "{b.name}" }
                                     span { class:"meta",
-                                        span { if b.mobile { "Android" } else { "PC" } }
+                                        span { if b.mobile { "スマホ" } else { "PC" } }
                                         span { "同期対象 {count} 件" }
                                     }
                                 }
@@ -216,9 +216,9 @@ pub(super) fn Preferences() -> Element {
     let resident = prefs.resident;
     #[cfg(target_os = "android")]
     let platform_controls = android_preferences(ui, &prefs);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let platform_controls = rsx! { LoginStartup { resident } };
-    #[cfg(not(any(target_os = "android", windows)))]
+    #[cfg(not(any(target_os = "android", windows, target_os = "linux", target_os = "macos")))]
     let platform_controls = rsx! {};
     rsx! {
         div { class:"heading", h1 { "設定" } }
@@ -261,7 +261,10 @@ pub(super) fn Preferences() -> Element {
                     {icon("radio")}
                     div { class:"grow",
                         strong { "バックグラウンドで自動同期" }
-                        if MOBILE { p { class:"sub", "通知を表示し、画面を閉じても待ち受ける" } }
+                        if cfg!(target_os = "ios") { p { class:"sub", "アプリ使用中と、iOS が許可した時間に同期" } }
+                        else if MOBILE { p { class:"sub", "通知を表示し、画面を閉じても待ち受ける" } }
+                        else if cfg!(target_os = "linux") { p { class:"sub", "トレイを使える環境ではウィンドウを閉じても待ち受ける" } }
+                        else if cfg!(target_os = "macos") { p { class:"sub", "ウィンドウを閉じるとメニューバーに常駐" } }
                         else { p { class:"sub", "ウィンドウを閉じるとタスクトレイに常駐" } }
                     }
                     button { class:"toggle", role:"switch", aria_label:"バックグラウンドで自動同期", aria_checked:"{resident}",
@@ -320,22 +323,25 @@ pub(super) fn Preferences() -> Element {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[component]
 fn LoginStartup(resident: bool) -> Element {
     let ui = use_context::<Ui>();
+    let label = if cfg!(windows) { "Windows へのサインイン時に起動" } else { "ログイン時に起動" };
     let mut status = use_signal(|| crate::startup::enabled().map_err(|e| format!("{e:#}")));
     let on = status.read().as_ref().copied().unwrap_or(false);
     rsx! {
         div { class:"row preference",
             {icon("computer")}
             div { class:"grow",
-                strong { "Windows へのサインイン時に起動" }
+                strong { "{label}" }
                 if let Err(reason)=&*status.read() { p { class:"sub warn", "{reason}" } }
+                else if resident && cfg!(target_os = "macos") { p { class:"sub", "次回ログイン時にメニューバーで起動する" } }
+                else if resident && cfg!(target_os = "linux") { p { class:"sub", "トレイを使えない場合はウィンドウを表示する" } }
                 else if resident { p { class:"sub", "このアプリをタスクトレイで起動する" } }
                 else { p { class:"sub", "バックグラウンドでの自動同期がオンのときに起動" } }
             }
-            button { class:"toggle", role:"switch", aria_label:"Windows へのサインイン時に起動",
+            button { class:"toggle", role:"switch", aria_label:label,
                 aria_checked:"{on}", disabled:(!resident && !on) || status.read().is_err(),
                 onclick:move |_| match crate::startup::set_enabled(!on) {
                     Ok(()) => status.set(crate::startup::enabled().map_err(|e|format!("{e:#}"))),

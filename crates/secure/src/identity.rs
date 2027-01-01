@@ -26,6 +26,8 @@ use crate::storage::StateDir;
 pub(crate) mod android;
 #[cfg(windows)]
 mod dpapi;
+#[cfg(any(target_os = "linux", target_vendor = "apple", test))]
+pub(crate) mod vault;
 
 pub(super) const KEY_FILE: &str = "n2k-identity-v1.key";
 const MAX_KEY_SIZE: u64 = 16 * 1024;
@@ -75,6 +77,8 @@ fn create(state_dir: &StateDir<'_>, path: &Path) -> Result<()> {
     let bytes = dpapi::protect(&bytes)?;
     #[cfg(target_os = "android")]
     let bytes = android::seal(&bytes, android::keystore()?)?;
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    let bytes = vault::seal(&bytes, vault::store())?;
 
     let mut file = state_dir.temporary()?;
     file.write_all(&bytes)?;
@@ -105,7 +109,12 @@ pub(super) fn load(state_dir: &Path) -> Result<Identity> {
         android::restore_or_migrate(&dir, &path, &bytes, android::keystore()?)
             .context("Android の端末鍵の読み込みまたは暗号化に失敗した")
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        vault::restore_or_migrate(&dir, &path, &bytes, vault::store())
+            .context("端末鍵を開けない。元の端末鍵と設定は変更していない")
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_vendor = "apple")))]
     parse(&bytes)
 }
 

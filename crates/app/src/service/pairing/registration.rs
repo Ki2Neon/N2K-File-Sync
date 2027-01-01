@@ -137,7 +137,10 @@ impl Engine {
         addr: Option<SocketAddrV4>,
         (proposal, seconds): (Proposal, u16),
     ) -> bool {
-        if !is_hex(&proposal.id, 32)
+        let local = crate::data::Capabilities::LOCAL;
+        if (proposal.kind == Item::Clipboard && !local.clipboard)
+            || (proposal.kind == Item::Backup && !local.backup)
+            || !is_hex(&proposal.id, 32)
             || seconds == 0
             || u64::from(seconds) > INVITE_LIFETIME.as_secs()
         {

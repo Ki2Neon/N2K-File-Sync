@@ -138,6 +138,11 @@ impl Engine {
             .filter_map(|t| t.binding(peer))
             .filter(|b| {
                 !b.via.as_ref().is_some_and(|v| v.restricted)
+                    && source.as_ref().is_none_or(|t| {
+                        b.remote_features
+                            .and_then(|f| f.capabilities)
+                            .is_none_or(|c| c.supports(t.item.sharing))
+                    })
                     && answer
                         .as_ref()
                         .is_none_or(|(_, grant)| b.grant == *grant && b.available())
@@ -384,7 +389,7 @@ impl Engine {
         control.timeout(180)?;
         let route = Route {
             host: b.host,
-            qr: b.mobile || cfg!(target_os = "android"),
+            qr: b.mobile || platform::MOBILE,
             addr,
             usb_key: b.usb_key.clone(),
         };

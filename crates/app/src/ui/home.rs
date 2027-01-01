@@ -499,7 +499,7 @@ fn BindingRow(
     let toggle_id = id.clone();
     let peer = device.peer.clone();
     let on = device.enabled;
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let usb_action = {
         let usb_id = id.clone();
         let usb_peer = device.peer.clone();
@@ -512,7 +512,7 @@ fn BindingRow(
             }
         }
     };
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     let usb_action = rsx! {};
     rsx! {
         div { class:"binding",

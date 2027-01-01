@@ -4,18 +4,18 @@ use super::*;
 mod known;
 mod registration;
 pub(super) use known::Known;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use n2k_secure::CODE_LENGTH;
 use n2k_secure::{Enrollment, Peer, Session};
 use protocol::{read, send};
 pub(super) use registration::Proposal;
 pub use registration::RegistrationRequest;
 use std::sync::mpsc;
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use zeroize::Zeroizing;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn make_code() -> Result<String> {
     // 7 * 36 fits in one byte. Reject the four excess values.
     let mut result = Zeroizing::new(String::with_capacity(CODE_LENGTH));
@@ -56,7 +56,7 @@ fn is_hex(value: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn qr1(id: &str, handle: &str, secret: &str, link: Link, port: u16, both: bool) -> String {
     let kind = if both {
         'A'
@@ -94,7 +94,7 @@ fn qr1(id: &str, handle: &str, secret: &str, link: Link, port: u16, both: bool) 
     code
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 pub(super) struct Invite {
     pub id: String,
     pub handle: String,
@@ -105,7 +105,7 @@ pub(super) struct Invite {
     pub endpoints: Vec<SocketAddrV4>,
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 impl Invite {
     pub fn parse(raw: &str) -> Result<Self> {
         ensure!(raw.len() <= 512 && raw.is_ascii(), "QR コードの形式が違う");
@@ -260,6 +260,7 @@ impl PairTarget {
         );
         self.item.sharing.validate()?;
         peer_features.sharing.validate()?;
+        Features::check_support(Some(peer_features), self.item.sharing, Link::Lan)?;
         ensure!(
             self.item.sharing.compatible(peer_features.sharing)
                 && (self.item.sharing.normal() || peer_features.extensions),
@@ -351,11 +352,11 @@ impl Engine {
             busy: false,
             staging: None,
             destination: None,
-            #[cfg(any(target_os = "android", test))]
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
             folder_choice: None,
             control: control.clone(),
             expires: Instant::now() + INVITE_LIFETIME,
-            #[cfg(any(target_os = "android", test))]
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
             scans: None,
         });
         data.status.pair = view;
@@ -363,7 +364,7 @@ impl Engine {
         Ok(control)
     }
 
-    #[cfg(all(test, not(target_os = "android")))]
+    #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
     pub fn offer(
         &self,
         id: &str,
@@ -377,7 +378,7 @@ impl Engine {
         self.offer_target(target, method, usb_id)
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn offer_target(
         &self,
         mut target: PairTarget,
@@ -389,12 +390,12 @@ impl Engine {
         self.invite(Some(target), method, usb_id)
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn receive_from_phone(&self, usb_id: Option<String>) -> Result<()> {
         self.invite(None, Method::Qr, usb_id)
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn invite(
         &self,
         target: Option<PairTarget>,
@@ -465,14 +466,14 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(all(test, not(target_os = "android")))]
+    #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
     pub fn join(self: &Arc<Self>, id: &str, code: String) -> Result<()> {
         let mut target = PairTarget::existing(self.settings().target(id)?.clone());
         target.source = false;
         self.join_target(Some(target), code)
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn join_target(
         self: &Arc<Self>,
         mut target: Option<PairTarget>,
@@ -503,7 +504,7 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn join_code(
         &self,
         target: Option<PairTarget>,
@@ -568,7 +569,7 @@ impl Engine {
         self.scan_target(target)
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     pub fn scan_target(self: &Arc<Self>, mut target: Option<PairTarget>) -> Result<()> {
         if let Some(pending) = &mut target {
             pending.finalize_selection()?;
@@ -590,7 +591,7 @@ impl Engine {
                 .context("登録が中止された")?;
             pair.scans = Some(tx);
         }
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         if let Err(e) = platform::scan_start() {
             self.cancel_pair();
             return Err(e);
@@ -606,7 +607,7 @@ impl Engine {
                 && control.check().is_ok()
             {
                 let msg = format!("{e:#}");
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", target_os = "ios"))]
                 let _ = platform::scan_state(5, &msg);
                 engine.fail_pair(&control, msg);
             }
@@ -614,7 +615,7 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     pub fn scanned(&self, text: String) {
         let text = Zeroizing::new(text);
         if text.is_empty() {
@@ -628,7 +629,7 @@ impl Engine {
         }
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     fn read_invite(
         &self,
         target: Option<PairTarget>,
@@ -649,7 +650,7 @@ impl Engine {
             t.item.validate(&self.live_platform()?)?;
         }
         let confirm = || {
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             platform::scan_state(2, "")?;
             Ok(std::mem::take(&mut *scan()?))
         };
@@ -657,7 +658,8 @@ impl Engine {
         let policy = prefs.routes.get(&invite.id).unwrap_or(&prefs.default_route);
         let platform = self.live_platform()?;
         let lan = (invite.link == Link::Lan || invite.both) && policy.lan();
-        let usb = (invite.link == Link::Usb || invite.both) && policy.usb();
+        let usb =
+            !cfg!(target_os = "ios") && (invite.link == Link::Usb || invite.both) && policy.usb();
         ensure!(lan || usb, "この通信経路は設定で無効");
         if usb && (platform.usb || !lan) {
             ensure!(platform.usb, "USB ケーブルを接続して使用を許可する");
@@ -713,7 +715,7 @@ impl Engine {
             {
                 usb.cancel();
             }
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             let _ = platform::scan_state(6, "");
         }
         state.status.pair = PairView::None;
@@ -763,7 +765,7 @@ impl Engine {
         drop(data);
         if let Some(control) = control {
             self.fail_pair(&control, "登録の有効期限が切れた。もう一度登録する".into());
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             let _ = platform::scan_state(5, "登録の有効期限が切れた");
         }
     }
@@ -1044,7 +1046,7 @@ impl Engine {
                 let source = target
                     .filter(|t| t.source)
                     .context("両方が受信待ち。スマホの「同期を始める」から対象を選ぶ")?;
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", target_os = "ios"))]
                 platform::scan_state(7, "")?;
                 self.send_offer(session, source, route, control)
             }
@@ -1070,6 +1072,15 @@ impl Engine {
             "同期元でファイルかフォルダーを指定する"
         );
         offer.features.sharing.validate()?;
+        Features::check_support(
+            Some(offer.features),
+            offer.features.sharing,
+            if route.addr.is_some() {
+                Link::Lan
+            } else {
+                Link::Usb
+            },
+        )?;
         ensure!(
             offer.features.sharing.normal()
                 || (offer.source
@@ -1255,7 +1266,7 @@ impl Engine {
             state.status.pair = view(pair.expires);
             self.publish();
         }
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         platform::scan_state(7, "")?;
         let result = rx.recv().context("保存先の選択を中止した")?;
         control.check()?;
@@ -1351,7 +1362,7 @@ impl Engine {
                 }
                 target
             }
-            #[cfg(any(target_os = "android", test))]
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
             SaveTo::Inbox {
                 #[cfg(target_os = "android")]
                 hold,
@@ -1409,7 +1420,7 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     pub fn choose_existing(&self, expires: Instant, reuse: bool) {
         let mut data = self.inner();
         if let Some(tx) = data
@@ -1424,7 +1435,7 @@ impl Engine {
         }
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     fn ask_reuse(&self, name: &str, peer: &str, control: &Control) -> Result<bool> {
         let (tx, rx) = mpsc::sync_channel(1);
         {
@@ -1443,14 +1454,14 @@ impl Engine {
             };
             self.publish();
         }
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         platform::scan_state(7, "")?;
         let reuse = rx.recv().context("保存先の確認を中止した")?;
         control.check()?;
         Ok(reuse)
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     fn inbox_target(
         &self,
         offer: &Offer,
@@ -1486,16 +1497,12 @@ impl Engine {
         }
         #[cfg(not(target_os = "android"))]
         {
-            // Desktop always supplies an explicit path. Loopback tests run
-            // the same Android QR sequence against an isolated native root.
-            ensure!(cfg!(test), "受信したデータの保存先を指定する");
-            let _ = (peer, control);
+            // An iOS default inbox is native and isolated from the private state directory.
+            profile.root = platform.inbox.clone();
             if let Some(name) = folder {
                 let first = platform.inbox.join(name);
-                #[cfg(test)]
                 let reuse = first.is_dir() && self.ask_reuse(name, peer, control)?;
-                #[cfg(not(test))]
-                let reuse = false;
+                control.check()?;
                 if reuse {
                     profile.root = first;
                 } else {
@@ -1547,6 +1554,7 @@ impl Engine {
             "この項目を同期中。完了後に機器を追加する"
         );
         state.pair.as_mut().unwrap().staging = Some(target.id.clone());
+        Features::check_support(binding.remote_features, target.sharing, binding.link)?;
         if let Some(k) = state.pair.as_ref().and_then(|p| p.known.as_ref()) {
             ensure!(
                 k.authorized(&state.prefs) && binding.peer == k.binding.peer,
@@ -1695,7 +1703,7 @@ impl Engine {
         data.status.pair = PairView::Done(id, peer.name.clone());
         self.publish();
         drop(data);
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let _ = platform::scan_state(4, &peer.name);
         Ok(())
     }

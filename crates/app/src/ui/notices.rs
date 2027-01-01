@@ -23,7 +23,8 @@ pub(super) fn NotificationSettings() -> Element {
                         span { class:"grow",
                             strong { "受信した内容を自動でコピー" }
                             span { class:"sub",
-                                if copy { "ロック中も反映。ほかのアプリでコピーした内容を上書きする場合がある" }
+                                if cfg!(target_os="ios") { "N2K が前面にある間のみ反映。受信後に同期画面からコピーも可能" }
+                                else if copy { "ロック中も反映。ほかのアプリでコピーした内容を上書きする場合がある" }
                                 else if enabled.enabled(NoticeKind::Receipt) { "受信通知または同期画面で「コピー」を選ぶ" }
                                 else { "受信通知はオフ。同期画面で「コピー」を選ぶ" }
                             }
@@ -58,7 +59,7 @@ pub(super) fn NotificationSettings() -> Element {
                     NotificationRow { key:"{kind:?}", kind, checked:enabled.enabled(kind) }
                 }
             }
-            if MOBILE && !counts && !transfer {
+            if cfg!(target_os="android") && !counts && !transfer {
                 p { class:"hint", "自動同期中は停止ボタン付きの常駐通知が残る。" }
             }
         }
@@ -73,7 +74,11 @@ fn system_settings(ui: Ui) -> Element {
         }
     }
 }
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "ios")]
+fn system_settings(_: Ui) -> Element {
+    rsx! { button { class:"plain text-link", onclick:move |_| platform::notifications(), "iOS の通知を許可" {icon("bell")} } }
+}
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn system_settings(_: Ui) -> Element {
     rsx! {}
 }
@@ -85,7 +90,7 @@ fn NotificationRow(kind: NoticeKind, checked: bool) -> Element {
         NoticeKind::Connections => ("radio", "転送中・接続中・中断中の台数"),
         NoticeKind::Transfer => (
             "transfer",
-            if MOBILE {
+            if cfg!(target_os = "android") {
                 "速度・残り時間・Live Updates"
             } else {
                 "速度・残り時間・進捗バー"
@@ -94,7 +99,7 @@ fn NotificationRow(kind: NoticeKind, checked: bool) -> Element {
         NoticeKind::Registration => ("devices", "登録済みの機器からの依頼。アプリ内には常に表示"),
         NoticeKind::Receipt => (
             "clipboard",
-            if MOBILE {
+            if cfg!(target_os = "android") {
                 "コピー・ZIPとしてコピー"
             } else {
                 "コピー完了のお知らせ"

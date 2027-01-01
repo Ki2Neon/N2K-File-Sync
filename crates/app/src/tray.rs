@@ -1,14 +1,13 @@
-//! Windows tray and single-instance activation. The instance lock, held by
+//! Desktop tray and single-instance activation. The instance lock, held by
 //! the application, determines which process owns the sync engine.
 
 use std::{
     cell::{Cell, RefCell},
-    fs::OpenOptions,
-    io,
-    os::windows::fs::OpenOptionsExt,
     path::Path,
     rc::Rc,
 };
+#[cfg(windows)]
+use std::{fs::OpenOptions, io, os::windows::fs::OpenOptionsExt};
 
 use dioxus::prelude::{use_future, use_hook};
 use dioxus_desktop::{
@@ -19,6 +18,7 @@ use dioxus_desktop::{
     },
     use_muda_event_handler, use_tray_icon_event_handler, use_tray_menu_event_handler, use_window,
 };
+#[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
 const SHOW: &str = "n2k.show";
@@ -26,6 +26,8 @@ const HIDE: &str = "n2k.hide";
 const EXIT: &str = "n2k.exit";
 
 fn create_icon() -> anyhow::Result<TrayIcon> {
+    #[cfg(target_os = "linux")]
+    crate::platform::check_tray()?;
     let menu = Menu::with_items(&[
         &MenuItem::with_id(SHOW, "ウィンドウを表示", true, None),
         &MenuItem::with_id(HIDE, "トレイに戻す", true, None),
@@ -35,7 +37,7 @@ fn create_icon() -> anyhow::Result<TrayIcon> {
     Ok(TrayIconBuilder::new()
         .with_tooltip("N2K")
         .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
+        .with_menu_on_left_click(cfg!(target_os = "macos"))
         .with_icon(icon_from_memory(include_bytes!("../assets/n2k.ico"))?)
         .build()?)
 }
@@ -52,6 +54,15 @@ fn show(window: &DesktopContext) {
 /// window closable if the tray couldn't be created.
 pub fn use_tray(resident: bool, tooltip: &str) {
     let window = use_window();
+    #[cfg(target_os = "macos")]
+    {
+        let dock_window = window.clone();
+        dioxus_desktop::use_wry_event_handler(move |event, _| {
+            if matches!(event, dioxus_desktop::tao::event::Event::Reopen { .. }) {
+                show(&dock_window);
+            }
+        });
+    }
     let icon = use_hook(|| Rc::new(RefCell::new(None::<TrayIcon>)));
     let requested = use_hook(|| Rc::new(Cell::new(false)));
     if requested.replace(resident) != resident {
@@ -119,12 +130,14 @@ pub fn use_tray(resident: bool, tooltip: &str) {
 
 // A connection is the entire request. Nothing can be read, executed or
 // configured by this pipe. Each local app data directory has its own name.
+#[cfg(windows)]
 fn pipe_name(state: &Path) -> io::Result<String> {
     let path = state.canonicalize()?;
     let key = blake3::hash(path.as_os_str().as_encoded_bytes());
     Ok(format!(r"\\.\pipe\N2K-show-{key}"))
 }
 
+#[cfg(windows)]
 fn server(state: &Path) -> io::Result<NamedPipeServer> {
     ServerOptions::new()
         .access_outbound(false)
@@ -134,6 +147,7 @@ fn server(state: &Path) -> io::Result<NamedPipeServer> {
         .create(pipe_name(state)?)
 }
 
+#[cfg(windows)]
 async fn listen(window: DesktopContext) -> anyhow::Result<()> {
     let pipe = server(&crate::platform::info()?.state)?;
     loop {
@@ -145,10 +159,12 @@ async fn listen(window: DesktopContext) -> anyhow::Result<()> {
 
 /// Notify the current owner after an instance lock conflict. Opening the
 /// local pipe requests only a window restore, with anonymous client QoS.
+#[cfg(windows)]
 pub fn restore_existing(state: &Path) -> bool {
     notify(state).is_ok()
 }
 
+#[cfg(windows)]
 fn notify(state: &Path) -> io::Result<()> {
     OpenOptions::new()
         .write(true)
@@ -157,7 +173,61 @@ fn notify(state: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+// Only the process holding the instance lock may replace a stale socket.
+// Never interpret a message as a path or a command.
+#[cfg(unix)]
+fn bind(state: &Path) -> std::io::Result<tokio::net::UnixDatagram> {
+    use std::{fs, os::unix::fs::FileTypeExt};
+    let path = state.join("show.sock");
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_socket()
+    {
+        fs::remove_file(&path)?;
+    }
+    tokio::net::UnixDatagram::bind(path)
+}
+
+#[cfg(unix)]
+async fn listen(window: DesktopContext) -> anyhow::Result<()> {
+    let socket = bind(&crate::platform::info()?.state)?;
+    let mut packet = [0; 2];
+    loop {
+        if socket.recv(&mut packet).await? == 1 && packet[0] == 1 {
+            show(&window);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn restore_existing(state: &Path) -> bool {
+    use std::os::unix::net::UnixDatagram;
+    let Ok(socket) = UnixDatagram::unbound() else { return false };
+    let _ = socket.set_nonblocking(true);
+    socket.send_to(&[1], state.join("show.sock")).is_ok()
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn activation_cannot_replace_a_file_and_is_scoped_to_the_state() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let dir = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let file = other.path().join("show.sock");
+        std::fs::write(&file, b"untouched")?;
+        assert!(bind(other.path()).is_err());
+        assert!(!restore_existing(other.path()));
+        assert_eq!(std::fs::read(&file)?, b"untouched");
+        drop(bind(dir.path())?);
+        let listener = bind(dir.path())?;
+        assert!(restore_existing(dir.path()));
+        let mut packet = [0; 2];
+        assert_eq!(listener.recv(&mut packet).await?, 1);
+        assert_eq!(packet, [1, 0]);
+        Ok(())
+    })
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::time::Duration;

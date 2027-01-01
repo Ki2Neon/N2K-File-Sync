@@ -100,13 +100,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        if: matrix.target == 'android'
+        with:
+          packages: 'platform-tools platforms;android-37 build-tools;37.0.0 ndk;28.2.13676358'
+          log-accepted-android-sdk-licenses: false
       - name: Android
         if: matrix.target == 'android'
         shell: pwsh
         run: |
           rustup target add aarch64-linux-android x86_64-linux-android
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          sdkmanager.bat "platforms;android-37" "build-tools;37.0.0" "ndk;28.2.13676358"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\28.2.13676358"
           $variant = if ($env:BUILD_MODE -eq 'release') { 'release' } else { 'local' }
@@ -116,11 +119,11 @@ jobs:
       - name: Check package
         if: inputs.mode == 'ci' && matrix.target != 'macos-intel-test'
         shell: bash
-        run: python scripts/distribution.py stage "$TARGET"
+        run: python3 scripts/distribution.py stage "$TARGET"
       - name: Stage only in the private draft
         if: inputs.mode != 'ci' && matrix.target != 'macos-intel-test'
         shell: bash
         env:
           DRAFT_ID: ${{ inputs.draft }}
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/distribution.py stage "$TARGET"
+        run: python3 scripts/distribution.py stage "$TARGET"

@@ -362,7 +362,9 @@ impl Ui {
                     let mut profile = Profile::new(&self.platform.peek());
                     profile.root = selection.path;
                     profile.bookmark = selection.bookmark;
-                    if photos { profile.tree_uri = Some(platform::PHOTOS.into()); }
+                    if photos {
+                        profile.tree_uri = Some(platform::PHOTOS.into());
+                    }
                     self.process_selection(profile, action);
                 }
                 Ok(None) => {}

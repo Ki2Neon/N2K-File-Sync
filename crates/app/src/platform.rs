@@ -122,7 +122,13 @@ pub(crate) use toast::{notice, show_transfer};
 mod desktop;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use desktop::*;
-#[cfg(not(any(windows, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(
+    windows,
+    target_os = "android",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "macos"
+)))]
 mod no_clipboard {
     use super::*;
     pub fn apply_clip(
@@ -141,7 +147,13 @@ mod no_clipboard {
     }
     pub fn notice(_: crate::data::NoticeKind, _: &str) {}
 }
-#[cfg(not(any(windows, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(
+    windows,
+    target_os = "android",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "macos"
+)))]
 pub(crate) use no_clipboard::*;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

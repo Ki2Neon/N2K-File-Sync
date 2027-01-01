@@ -25,21 +25,37 @@ const SHOW: &str = "n2k.show";
 const HIDE: &str = "n2k.hide";
 const EXIT: &str = "n2k.exit";
 
-fn create_icon() -> anyhow::Result<TrayIcon> {
+struct Tray {
+    icon: TrayIcon,
+    #[cfg(unix)]
+    status: MenuItem,
+}
+
+fn create_icon() -> anyhow::Result<Tray> {
     #[cfg(target_os = "linux")]
     crate::platform::check_tray()?;
-    let menu = Menu::with_items(&[
+    let menu = Menu::new();
+    #[cfg(unix)]
+    let status = MenuItem::new("N2K", false, None);
+    #[cfg(unix)]
+    menu.append(&status)?;
+    menu.append_items(&[
         &MenuItem::with_id(SHOW, "ウィンドウを表示", true, None),
         &MenuItem::with_id(HIDE, "トレイに戻す", true, None),
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id(EXIT, "N2K を終了", true, None),
     ])?;
-    Ok(TrayIconBuilder::new()
+    let icon = TrayIconBuilder::new()
         .with_tooltip("N2K")
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(cfg!(target_os = "macos"))
         .with_icon(icon_from_memory(include_bytes!("../assets/n2k.ico"))?)
-        .build()?)
+        .build()?;
+    Ok(Tray {
+        icon,
+        #[cfg(unix)]
+        status,
+    })
 }
 
 fn show(window: &DesktopContext) {
@@ -63,7 +79,7 @@ pub fn use_tray(resident: bool, tooltip: &str) {
             }
         });
     }
-    let icon = use_hook(|| Rc::new(RefCell::new(None::<TrayIcon>)));
+    let icon = use_hook(|| Rc::new(RefCell::new(None::<Tray>)));
     let requested = use_hook(|| Rc::new(Cell::new(false)));
     if requested.replace(resident) != resident {
         let tray = if resident {
@@ -89,7 +105,9 @@ pub fn use_tray(resident: bool, tooltip: &str) {
     }
 
     if let Some(current) = icon.borrow().as_ref() {
-        let _ = current.set_tooltip(Some(tooltip));
+        let _ = current.icon.set_tooltip(Some(tooltip));
+        #[cfg(unix)]
+        current.status.set_text(tooltip.replace('\n', " · "));
     }
     let menu_window = window.clone();
     let on_menu = move |event: &MenuEvent| match event.id().as_ref() {
@@ -201,7 +219,9 @@ async fn listen(window: DesktopContext) -> anyhow::Result<()> {
 #[cfg(unix)]
 pub fn restore_existing(state: &Path) -> bool {
     use std::os::unix::net::UnixDatagram;
-    let Ok(socket) = UnixDatagram::unbound() else { return false };
+    let Ok(socket) = UnixDatagram::unbound() else {
+        return false;
+    };
     let _ = socket.set_nonblocking(true);
     socket.send_to(&[1], state.join("show.sock")).is_ok()
 }
@@ -209,22 +229,25 @@ pub fn restore_existing(state: &Path) -> bool {
 #[cfg(all(test, unix))]
 #[test]
 fn activation_cannot_replace_a_file_and_is_scoped_to_the_state() -> anyhow::Result<()> {
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-        let dir = tempfile::tempdir()?;
-        let other = tempfile::tempdir()?;
-        let file = other.path().join("show.sock");
-        std::fs::write(&file, b"untouched")?;
-        assert!(bind(other.path()).is_err());
-        assert!(!restore_existing(other.path()));
-        assert_eq!(std::fs::read(&file)?, b"untouched");
-        drop(bind(dir.path())?);
-        let listener = bind(dir.path())?;
-        assert!(restore_existing(dir.path()));
-        let mut packet = [0; 2];
-        assert_eq!(listener.recv(&mut packet).await?, 1);
-        assert_eq!(packet, [1, 0]);
-        Ok(())
-    })
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let dir = tempfile::tempdir()?;
+            let other = tempfile::tempdir()?;
+            let file = other.path().join("show.sock");
+            std::fs::write(&file, b"untouched")?;
+            assert!(bind(other.path()).is_err());
+            assert!(!restore_existing(other.path()));
+            assert_eq!(std::fs::read(&file)?, b"untouched");
+            drop(bind(dir.path())?);
+            let listener = bind(dir.path())?;
+            assert!(restore_existing(dir.path()));
+            let mut packet = [0; 2];
+            assert_eq!(listener.recv(&mut packet).await?, 1);
+            assert_eq!(packet, [1, 0]);
+            Ok(())
+        })
 }
 
 #[cfg(all(test, windows))]

@@ -1,8 +1,8 @@
 mod data;
 mod lan;
-mod platform;
 #[cfg(target_os = "linux")]
 mod password;
+mod platform;
 mod service;
 #[cfg(windows)]
 mod startup;
@@ -93,7 +93,10 @@ pub use mobile::main as launch;
 #[cfg(target_os = "ios")]
 pub fn launch() {
     platform::install();
-    dioxus_desktop::launch::launch_virtual_dom(dioxus::prelude::VirtualDom::new(ui::app), options());
+    dioxus_desktop::launch::launch_virtual_dom(
+        dioxus::prelude::VirtualDom::new(ui::app),
+        options(),
+    );
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

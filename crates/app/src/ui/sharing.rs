@@ -612,7 +612,11 @@ pub(super) fn Received(#[props(default)] target: String) -> Element {
     {
         let ui = use_context::<Ui>();
         let status = ui.status.read();
-        let Some(item) = status.receipt.as_ref().filter(|r| target.is_empty() || r.target == target) else {
+        let Some(item) = status
+            .receipt
+            .as_ref()
+            .filter(|r| target.is_empty() || r.target == target)
+        else {
             return rsx! {};
         };
         let serial = item.serial;
@@ -627,10 +631,88 @@ pub(super) fn Received(#[props(default)] target: String) -> Element {
             }
         }
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let ui = use_context::<Ui>();
+        let status = ui.status.read();
+        let Some(item) = status
+            .receipt
+            .as_ref()
+            .filter(|r| target.is_empty() || r.target == target)
+        else {
+            return rsx! {};
+        };
+        let serial = item.serial;
+        let summary = match (item.files, item.has_folders) {
+            (0, _) => "テキストを受信".to_string(),
+            (count, true) => format!("フォルダーを含む {count} 項目を受信"),
+            (count, false) => format!("{count} 項目を受信"),
+        };
+        rsx! {
+            div {class:"notice received",
+                div {class:"line",
+                    {icon("clipboard")} strong {class:"grow", "{summary}"}
+                    button {class:"plain text-link",onclick:move |_|{
+                        match platform::copy_clipboard(ui.engine, serial, false) {
+                            Ok(()) => ui.notify("コピーした".into()),
+                            Err(e) => ui.error(e),
+                        }
+                    },{icon("clipboard")} "コピー"}
+                }
+            }
+        }
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos"
+    )))]
     {
         let _ = target;
         rsx! {}
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn desktop_controls(ui: Ui, target: &Target, busy: bool) -> Element {
+    let Sharing::Clipboard(c) = target.sharing else {
+        return rsx! {};
+    };
+    let Some(agreed) = target.devices.first().and_then(|b| c.last_agreement(b)) else {
+        return rsx! {};
+    };
+    let available = ui.engine.target_clip_mask(&target.id) != 0;
+    let send_id = target.id.clone();
+    let file_id = target.id.clone();
+    let folder_id = target.id.clone();
+    rsx! {
+        if !platform::automatic() {
+            p {class:"hint","この環境では自動監視を使わない。N2K を開いて送信・コピーする。"}
+        } else if agreed.send {
+            p {class:"hint","接続後にコピーしたテキスト・画像を自動送信。ファイルとフォルダーはここで選んで送信する。"}
+        }
+        if agreed.send {
+            div {class:"line wrap",
+                if agreed.kinds & (TEXT | MEDIA) != 0 {
+                    button {class:"outline", disabled:busy || !available, onclick:move |_|{
+                        if let Err(e) = platform::send_clip(ui.engine, &send_id) { ui.error(e); }
+                    }, {icon("clipboard")} "コピーした内容を送信"}
+                }
+                if agreed.kinds & (FILES | MEDIA) != 0 {
+                    button {class:"outline", disabled:busy || !available, onclick:move |_|{
+                        let id = file_id.clone();
+                        async move { if let Err(e) = platform::send_paths(ui.engine, id, false).await { ui.error(e); } }
+                    }, {icon("file")} "ファイルを送信"}
+                }
+                if agreed.kinds & FOLDERS != 0 {
+                    button {class:"outline", disabled:busy || !available, onclick:move |_|{
+                        let id = folder_id.clone();
+                        async move { if let Err(e) = platform::send_paths(ui.engine, id, true).await { ui.error(e); } }
+                    }, {icon("folder")} "フォルダーを送信"}
+                }
+            }
+        }
     }
 }
 
@@ -641,6 +723,10 @@ pub(super) fn SettingsCard(target: Target, busy: bool) -> Element {
     let clip = target.sharing.is_clipboard();
     let sends = target.devices.first().is_some_and(Binding::sends);
     let desc = summary(&target);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let desktop = desktop_controls(ui, &target, busy);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let desktop = rsx! {};
     let folder = matches!(target.sharing, Sharing::Clipboard(c)
         if target.devices.first().and_then(|b| c.last_agreement(b))
             .is_some_and(|agreed| agreed.send && agreed.kinds & FOLDERS != 0));
@@ -690,6 +776,7 @@ pub(super) fn SettingsCard(target: Target, busy: bool) -> Element {
                 }
             }
             if clip {
+                {desktop}
                 if !ui.prefs.read().resident {p {class:"notice warn","クリップボードの自動転送には自動同期をオンにする。"}}
                 if cfg!(target_os="ios") {
                     button { class:"outline",disabled:busy,onclick:move |_|{

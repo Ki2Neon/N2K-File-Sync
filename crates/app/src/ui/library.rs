@@ -218,7 +218,12 @@ pub(super) fn Preferences() -> Element {
     let platform_controls = android_preferences(ui, &prefs);
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let platform_controls = rsx! { LoginStartup { resident } };
-    #[cfg(not(any(target_os = "android", windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "android",
+        windows,
+        target_os = "linux",
+        target_os = "macos"
+    )))]
     let platform_controls = rsx! {};
     rsx! {
         div { class:"heading", h1 { "設定" } }
@@ -327,7 +332,11 @@ pub(super) fn Preferences() -> Element {
 #[component]
 fn LoginStartup(resident: bool) -> Element {
     let ui = use_context::<Ui>();
-    let label = if cfg!(windows) { "Windows へのサインイン時に起動" } else { "ログイン時に起動" };
+    let label = if cfg!(windows) {
+        "Windows へのサインイン時に起動"
+    } else {
+        "ログイン時に起動"
+    };
     let mut status = use_signal(|| crate::startup::enabled().map_err(|e| format!("{e:#}")));
     let on = status.read().as_ref().copied().unwrap_or(false);
     rsx! {

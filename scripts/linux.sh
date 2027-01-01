@@ -8,12 +8,12 @@ case "$1" in
     apt-get update -qq
     apt-get install -y --no-install-recommends build-essential ca-certificates curl cmake clang pkg-config \
       libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libssl-dev \
-      libdbus-1-dev libudev-dev libnotify-bin dbus-x11 xvfb xauth python3 file
+      libdbus-1-dev libudev-dev dbus-x11 xvfb xauth python3 file
     arch=$(dpkg --print-architecture)
     ;;
   rpm)
     dnf -y install gcc gcc-c++ make cmake clang clang-devel git-core pkgconf-pkg-config \
-      gtk3-devel webkit2gtk4.1-devel libappindicator-gtk3-devel libXdo-devel openssl-devel \
+      gtk3-devel webkit2gtk4.1-devel libappindicator-gtk3-devel libxdo-devel openssl-devel \
       dbus-devel systemd-devel libnotify dbus-x11 xorg-x11-server-Xvfb xorg-x11-xauth rpm-build python3 file
     arch=$(uname -m)
     ;;
@@ -43,7 +43,7 @@ Version: $version
 Architecture: $arch
 Maintainer: N2K <58184492+Ki2Neon@users.noreply.github.com>
 Description: N2K peer-to-peer file and clipboard synchronization
-Depends: libc6 (>= 2.35), libgtk-3-0, libwebkit2gtk-4.1-0 (>= 2.40), libayatana-appindicator3-1 | libappindicator3-1, libxdo3, libnotify-bin, xdg-utils, libstdc++6, libudev1, libdbus-1-3
+Depends: libc6 (>= 2.35), libgtk-3-0, libwebkit2gtk-4.1-0 (>= 2.40), libayatana-appindicator3-1 | libappindicator3-1, libxdo3, xdg-utils, libstdc++6, libudev1, libdbus-1-3
 Recommends: xdg-desktop-portal, gnome-keyring
 EOF
   dpkg-deb --root-owner-group --build "$root" "$out"

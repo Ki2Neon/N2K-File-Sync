@@ -7,23 +7,29 @@ pub(super) fn NotificationSettings() -> Element {
     let prefs = ui.prefs.read();
     let enabled = prefs.notifications;
     let copy = prefs.auto_copy;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let automatic = platform::automatic();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let automatic = true;
     let counts = enabled.enabled(NoticeKind::Connections);
     let transfer = enabled.enabled(NoticeKind::Transfer);
     let transferring = u8::from(transfer);
     rsx! {
-        if MOBILE {
+        if MOBILE || cfg!(any(target_os = "linux", target_os = "macos")) {
             section {
                 h2 { "クリップボード" }
                 div { class:"list",
                     button {
                         class:"row preference notice-option", role:"switch",
-                        aria_label:"受信した内容を自動でコピー", aria_checked:"{copy}",
+                        aria_label:"受信した内容を自動でコピー", aria_checked:"{copy && automatic}", disabled:!automatic,
                         onclick:move |_| {ui.change(|p| {p.auto_copy = !copy; Ok(())});},
                         {icon("clipboard")}
                         span { class:"grow",
                             strong { "受信した内容を自動でコピー" }
                             span { class:"sub",
                                 if cfg!(target_os="ios") { "N2K が前面にある間のみ反映。受信後に同期画面からコピーも可能" }
+                                else if !automatic { "この環境では同期画面から手動でコピーする" }
+                                else if !MOBILE && !copy { "同期画面で「コピー」を選ぶ" }
                                 else if copy { "ロック中も反映。ほかのアプリでコピーした内容を上書きする場合がある" }
                                 else if enabled.enabled(NoticeKind::Receipt) { "受信通知または同期画面で「コピー」を選ぶ" }
                                 else { "受信通知はオフ。同期画面で「コピー」を選ぶ" }
@@ -92,6 +98,8 @@ fn NotificationRow(kind: NoticeKind, checked: bool) -> Element {
             "transfer",
             if cfg!(target_os = "android") {
                 "速度・残り時間・Live Updates"
+            } else if cfg!(any(target_os = "linux", target_os = "macos")) {
+                "トレイのメニューに速度・残り時間を表示"
             } else {
                 "速度・残り時間・進捗バー"
             },
@@ -101,6 +109,8 @@ fn NotificationRow(kind: NoticeKind, checked: bool) -> Element {
             "clipboard",
             if cfg!(target_os = "android") {
                 "コピー・ZIPとしてコピー"
+            } else if cfg!(any(target_os = "linux", target_os = "macos")) {
+                "受信・コピー完了のお知らせ"
             } else {
                 "コピー完了のお知らせ"
             },

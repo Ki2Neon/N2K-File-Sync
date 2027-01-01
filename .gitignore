@@ -13,3 +13,7 @@
 *.p12
 *.keystore
 *.log
+__pycache__/
+/ios/build/
+*.mobileprovision
+*.xcuserstate

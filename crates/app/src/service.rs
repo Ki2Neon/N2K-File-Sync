@@ -14,12 +14,12 @@ mod privacy;
 mod progress;
 mod protocol;
 mod scheduler;
-#[cfg(all(test, target_os = "android"))]
-#[path = "../../secure/tests/support/keystore.rs"]
-mod test_store;
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 #[path = "../../secure/tests/support/keyring.rs"]
 mod test_keyring;
+#[cfg(all(test, target_os = "android"))]
+#[path = "../../secure/tests/support/keystore.rs"]
+mod test_store;
 #[cfg(all(test, not(target_os = "android")))]
 #[path = "tests.rs"]
 mod tests;

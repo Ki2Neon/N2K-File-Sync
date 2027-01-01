@@ -142,7 +142,7 @@ pub(super) struct Clips {
     version: u64,
     last: Option<SystemTime>,
     // Only the current connected grant can perform a delayed automatic write.
-    #[cfg(any(test, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, unix))]
     delivery: Option<(Key, u64, Instant)>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     desktop: Option<(u64, Data)>,
@@ -154,10 +154,12 @@ pub(super) struct Clips {
 impl Clips {
     pub(super) fn clear(&mut self) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        { self.desktop = None; }
+        {
+            self.desktop = None;
+        }
         self.pending.clear();
         self.connected.clear();
-        #[cfg(any(test, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(test, unix))]
         {
             self.delivery = None;
         }
@@ -178,7 +180,7 @@ impl Clips {
     }
 
     pub(super) fn discard(&mut self, id: &str, peer: Option<&str>) {
-        #[cfg(any(test, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(test, unix))]
         if self
             .delivery
             .as_ref()
@@ -206,7 +208,7 @@ impl Clips {
                 .is_some_and(|a| a.target == *id && a.peer == *p)
                 || status.item_online(id, p).is_some() && at.elapsed() < presence::TTL
         });
-        #[cfg(any(test, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(test, unix))]
         if self.delivery.as_ref().is_some_and(|(key, _, at)| {
             !self.connected.contains_key(key) || at.elapsed() > SECOND * 120
         }) {
@@ -218,11 +220,11 @@ impl Clips {
             if r.files > 0 {
                 self.retained.is_empty()
             } else {
-                #[cfg(any(test, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos"))]
+                #[cfg(any(test, unix))]
                 {
                     self.delivery.is_none()
                 }
-                #[cfg(not(any(test, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos")))]
+                #[cfg(not(any(test, unix)))]
                 {
                     true
                 }
@@ -365,18 +367,19 @@ impl Inner {
 
 impl Engine {
     pub(super) fn start_clipboard(self: &Arc<Self>) {
-        if !cfg!(test) {
-            if let Ok(cache) = platform::clip_cache(&self.platform) {
-                let prior = prior_cache(&cache);
-                let mut data = self.inner();
-                data.clips.retained = prior;
-                let excess = data.clips.evict(Instant::now());
-                drop(data);
-                drop(excess);
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            platform::monitor_clipboard(Arc::downgrade(self));
+        if cfg!(test) {
+            return;
         }
+        if let Ok(cache) = platform::clip_cache(&self.platform) {
+            let prior = prior_cache(&cache);
+            let mut data = self.inner();
+            data.clips.retained = prior;
+            let excess = data.clips.evict(Instant::now());
+            drop(data);
+            drop(excess);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        platform::monitor_clipboard(Arc::downgrade(self));
     }
 
     #[cfg(any(test, target_os = "android", target_os = "ios"))]
@@ -388,7 +391,7 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    #[cfg(any(test, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, unix))]
     pub(crate) fn current_clip(&self, serial: u64) -> bool {
         let data = self.inner();
         data.prefs.resident
@@ -411,7 +414,7 @@ impl Engine {
 
     /// Explicit user actions can still use a retained receipt after the
     /// transfer has disconnected, but not after a stop, revocation or replacement.
-    #[cfg(any(test, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(test, unix))]
     pub(crate) fn retained_clip(&self, serial: u64) -> bool {
         let data = self.inner();
         data.prefs.resident
@@ -433,11 +436,26 @@ impl Engine {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn desktop_clip(&self, serial: u64, automatic: bool) -> Option<Data> {
-        let valid = if automatic { self.current_clip(serial) } else { self.retained_clip(serial) };
-        if !valid { return None; }
+        let valid = if automatic {
+            self.current_clip(serial)
+        } else {
+            self.retained_clip(serial)
+        };
+        if !valid {
+            return None;
+        }
         let inner = self.inner();
-        inner.status.receipt.as_ref().filter(|r| r.serial == serial)?;
-        inner.clips.desktop.as_ref().filter(|(id, _)| *id == serial).map(|(_, data)| data.clone())
+        inner
+            .status
+            .receipt
+            .as_ref()
+            .filter(|r| r.serial == serial)?;
+        inner
+            .clips
+            .desktop
+            .as_ref()
+            .filter(|(id, _)| *id == serial)
+            .map(|(_, data)| data.clone())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -454,7 +472,8 @@ impl Engine {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn target_clip_mask(&self, target: &str) -> u8 {
-        self.inner().clip_peers()
+        self.inner()
+            .clip_peers()
             .find(|((id, _), _, _)| id == target)
             .map_or(0, |(_, c, _)| c.kinds)
     }
@@ -489,7 +508,7 @@ impl Engine {
         }
         data.clips.version = data.clips.version.wrapping_add(1);
         data.clips.last = Some(at);
-        #[cfg(any(test, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(test, unix))]
         {
             data.clips.delivery = None;
         }
@@ -916,7 +935,7 @@ impl Engine {
                 if data.clips.version != version || data.clips.pending.contains_key(key) {
                     return Ok(totals);
                 }
-                #[cfg(any(test, target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos"))]
+                #[cfg(any(test, unix))]
                 {
                     data.clips.delivery = Some((key.clone(), sequence, Instant::now()));
                 }
@@ -936,7 +955,9 @@ impl Engine {
                 {
                     // CacheDir owns the directory and enforces its lifetime.
                     let mut cached = event.clone();
-                    if let Data::Paths(_, owner) = &mut cached { *owner = None; }
+                    if let Data::Paths(_, owner) = &mut cached {
+                        *owner = None;
+                    }
                     data.clips.desktop = Some((sequence, cached));
                 }
                 data.status.receipt = Some(receipt);

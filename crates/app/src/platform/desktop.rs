@@ -7,7 +7,11 @@ use crate::{
 };
 use anyhow::{bail, ensure};
 use std::{
-    sync::{Arc, LazyLock, atomic::{AtomicU64, Ordering}, mpsc},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, SystemTime},
 };
 use zeroize::Zeroizing;
@@ -18,9 +22,9 @@ mod native;
 #[cfg(target_os = "macos")]
 #[path = "desktop/macos.rs"]
 mod native;
+pub(crate) use native::automatic;
 #[cfg(target_os = "linux")]
 pub(crate) use native::check_tray;
-pub(crate) use native::automatic;
 
 const MARKER: &str = "io.n2k.sync.received.v1";
 const MAX_BITMAP: usize = 128 * 1024 * 1024;
@@ -47,10 +51,14 @@ pub(crate) fn clip_serial() -> u64 {
 }
 
 fn file_urls(paths: &[PathBuf]) -> Result<Vec<String>> {
-    paths.iter().map(|path| {
-        let url = url::Url::from_file_path(path).map_err(|_| anyhow::anyhow!("ファイルの場所が無効"))?;
-        Ok(url.into())
-    }).collect()
+    paths
+        .iter()
+        .map(|path| {
+            let url = url::Url::from_file_path(path)
+                .map_err(|_| anyhow::anyhow!("ファイルの場所が無効"))?;
+            Ok(url.into())
+        })
+        .collect()
 }
 
 // Never open arbitrary file URLs advertised by another application's
@@ -59,7 +67,10 @@ fn materialize(engine: &Engine, raw: Raw) -> Result<Data> {
     match raw {
         Raw::Content(event) => Ok(event),
         Raw::Bitmap(bytes, format) => {
-            ensure!(!bytes.is_empty() && bytes.len() <= MAX_BITMAP, "画像サイズが上限を超えた");
+            ensure!(
+                !bytes.is_empty() && bytes.len() <= MAX_BITMAP,
+                "画像サイズが上限を超えた"
+            );
             let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&*bytes), format);
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(MAX_BITMAP as u64);
@@ -77,9 +88,13 @@ fn materialize(engine: &Engine, raw: Raw) -> Result<Data> {
 }
 
 fn capture(engine: &'static Arc<Engine>, at: SystemTime, raw: Raw, target: Option<String>) {
-    if matches!(raw, Raw::Own) { return; }
+    if matches!(raw, Raw::Own) {
+        return;
+    }
     engine.clip_changed(at);
-    if matches!(raw, Raw::Other) { return; }
+    if matches!(raw, Raw::Other) {
+        return;
+    }
     // Image conversion and the local privacy classifier must not block input.
     tokio::task::spawn_blocking(move || match materialize(engine, raw) {
         Ok(event) => match target {
@@ -93,44 +108,83 @@ fn capture(engine: &'static Arc<Engine>, at: SystemTime, raw: Raw, target: Optio
 pub(crate) fn send_clip(engine: &'static Arc<Engine>, target: &str) -> Result<()> {
     let at = SystemTime::now();
     let mask = engine.target_clip_mask(target);
-    ensure!(!isolated() && mask & (TEXT | MEDIA) != 0, "送信を許可した機器に接続してから実行する");
+    ensure!(
+        !isolated() && mask & (TEXT | MEDIA) != 0,
+        "送信を許可した機器に接続してから実行する"
+    );
     let serial = native::sequence();
     let raw = native::read(mask)?;
     ensure!(serial == native::sequence(), "クリップボードが変更された");
-    ensure!(!matches!(raw, Raw::Other | Raw::Own), "送信できるテキストまたは画像がない");
+    ensure!(
+        !matches!(raw, Raw::Other | Raw::Own),
+        "送信できるテキストまたは画像がない"
+    );
     capture(engine, at, raw, Some(target.to_owned()));
     Ok(())
 }
 
-pub(crate) async fn send_paths(engine: &'static Arc<Engine>, target: String, folder: bool) -> Result<()> {
+pub(crate) async fn send_paths(
+    engine: &'static Arc<Engine>,
+    target: String,
+    folder: bool,
+) -> Result<()> {
     let dialog = rfd::AsyncFileDialog::new().set_title("この機器に送る項目を選択");
-    let files = if folder { dialog.pick_folders().await } else { dialog.pick_files().await };
-    let Some(files) = files else { return Ok(()); };
+    let files = if folder {
+        dialog.pick_folders().await
+    } else {
+        dialog.pick_files().await
+    };
+    let Some(files) = files else {
+        return Ok(());
+    };
     let mask = engine.target_clip_mask(&target);
     let kinds = if folder { FOLDERS } else { FILES | MEDIA };
     ensure!(mask & kinds != 0, "機器の接続と許可した種類を確認する");
-    let paths = files.into_iter().map(|file| file.path().to_owned()).collect::<Vec<_>>();
-    ensure!(!paths.is_empty() && paths.len() <= 4096, "選んだ項目数が上限を超えた");
+    let paths = files
+        .into_iter()
+        .map(|file| file.path().to_owned())
+        .collect::<Vec<_>>();
+    ensure!(
+        !paths.is_empty() && paths.len() <= 4096,
+        "選んだ項目数が上限を超えた"
+    );
     for path in &paths {
         let md = path.symlink_metadata()?;
-        let name = path.file_name().and_then(|name| name.to_str()).context("ファイル名が無効")?;
-        ensure!(path.is_absolute() && if folder { md.is_dir() } else { md.is_file() },
-            "通常のファイル・フォルダーだけを送信できる");
-        ensure!(crate::service::clipboard::included(mask, name, folder), "許可していない種類を含んでいる");
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("ファイル名が無効")?;
+        ensure!(
+            path.is_absolute() && if folder { md.is_dir() } else { md.is_file() },
+            "通常のファイル・フォルダーだけを送信できる"
+        );
+        ensure!(
+            crate::service::clipboard::included(mask, name, folder),
+            "許可していない種類を含んでいる"
+        );
     }
-    capture(engine, SystemTime::now(), Raw::Content(Data::Paths(paths, None)), Some(target));
+    capture(
+        engine,
+        SystemTime::now(),
+        Raw::Content(Data::Paths(paths, None)),
+        Some(target),
+    );
     Ok(())
 }
 
 pub(crate) fn copy_clipboard(engine: &Engine, serial: u64, auto: bool) -> Result<()> {
     ensure!(!isolated(), "テスト中はクリップボードを使用できない");
-    let data = engine.desktop_clip(serial, auto).context("受信内容の期限が切れた")?;
+    let data = engine
+        .desktop_clip(serial, auto)
+        .context("受信内容の期限が切れた")?;
     native::write(data)
 }
 
 pub(crate) fn use_desktop(engine: &'static Arc<Engine>) {
     dioxus::prelude::use_future(move || async move {
-        if isolated() { return; }
+        if isolated() {
+            return;
+        }
         native::initialize();
         let mut last = native::sequence();
         let mut previous = SystemTime::now();
@@ -152,9 +206,15 @@ pub(crate) fn use_desktop(engine: &'static Arc<Engine>) {
                         Ok(_) => {}
                         Err(_) => {
                             engine.clip_changed(previous);
-                            if mask != 0 { engine.clip_notice("コピーを読み取れなかった"); }
+                            if mask != 0 {
+                                engine.clip_notice("コピーを読み取れなかった");
+                            }
                         }
                     }
+                } else {
+                    // A local edit also takes precedence during a receive-only
+                    // transfer. No clipboard payload needs to be inspected.
+                    engine.clip_changed(previous);
                 }
             }
             previous = now;
@@ -162,20 +222,27 @@ pub(crate) fn use_desktop(engine: &'static Arc<Engine>) {
                 && delivered != Some(serial)
             {
                 delivered = Some(serial);
-                let copied = enabled && automatic() && last == native::sequence()
+                let copied = enabled
+                    && automatic()
+                    && last == native::sequence()
                     && copy_clipboard(engine, serial, true).is_ok();
-                engine.notify_os(NoticeKind::Receipt, if copied {
-                    "受信した内容をコピーした"
-                } else {
-                    "受信した内容は同期画面からコピーできる"
-                });
+                engine.notify_os(
+                    NoticeKind::Receipt,
+                    if copied {
+                        "受信した内容をコピーした"
+                    } else {
+                        "受信した内容は同期画面からコピーできる"
+                    },
+                );
             }
         }
     });
 }
 
 pub(crate) fn notice(kind: NoticeKind, message: &str) {
-    if isolated() { return; }
+    if isolated() {
+        return;
+    }
     // Notification daemons may stall. A bounded mailbox keeps both the UI
     // and sync workers responsive, even when the session bus is unavailable.
     static QUEUE: LazyLock<mpsc::SyncSender<(NoticeKind, String)>> = LazyLock::new(|| {
@@ -187,7 +254,11 @@ pub(crate) fn notice(kind: NoticeKind, message: &str) {
         });
         tx
     });
-    let clean = message.chars().filter(|c| !c.is_control() || *c == '\n').take(256).collect();
+    let clean = message
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(256)
+        .collect();
     let _ = QUEUE.try_send((kind, clean));
 }
 

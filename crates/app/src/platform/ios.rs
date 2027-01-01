@@ -1,14 +1,20 @@
 //! iOS uses the same authenticated scheduler as Android. UIKit only handles
 //! gestures, scoped URLs, PhotoKit resources, and process lifecycle events.
 use super::{Platform, WatchScope};
-use crate::{data::{NoticeKind, Profile, Settings}, service};
+use crate::{
+    data::{NoticeKind, Profile, Settings},
+    service,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     ffi::{CStr, CString, c_char},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -33,7 +39,9 @@ fn call(request: Value) -> Result<Value> {
     let result = unsafe { serde_json::from_slice::<Value>(CStr::from_ptr(reply).to_bytes()) };
     unsafe { n2k_ios_free(reply) };
     let value = result?;
-    if let Some(message) = value["error"].as_str() { bail!("{message}") }
+    if let Some(message) = value["error"].as_str() {
+        bail!("{message}")
+    }
     Ok(value)
 }
 
@@ -47,14 +55,22 @@ pub fn configure(resident: bool) {
 
 pub fn info() -> Result<Platform> {
     let info: Platform = serde_json::from_value(call(json!({"op":"info"}))?)?;
-    ensure!(info.state.is_absolute() && info.inbox.is_absolute(), "iOS の保存先が不正");
+    ensure!(
+        info.state.is_absolute() && info.inbox.is_absolute(),
+        "iOS の保存先が不正"
+    );
     std::fs::create_dir_all(&info.inbox)?;
-    ensure!(info.inbox.symlink_metadata()?.is_dir(), "受信用フォルダーにリンクは使えない");
+    ensure!(
+        info.inbox.symlink_metadata()?.is_dir(),
+        "受信用フォルダーにリンクは使えない"
+    );
     Ok(info)
 }
 
 pub fn charging() -> bool {
-    call(json!({"op":"power"})).ok().is_some_and(|v|v["charging"]==true)
+    call(json!({"op":"power"}))
+        .ok()
+        .is_some_and(|v| v["charging"] == true)
 }
 
 pub fn scan_start() -> Result<()> {
@@ -109,7 +125,13 @@ pub(crate) fn check_access(profile: &Profile, p: &Platform) -> Result<()> {
     if let Some(bookmark) = &profile.bookmark {
         call(json!({"op":"access","path":profile.root,"bookmark":bookmark}))?;
     } else {
-        ensure!(profile.root.canonicalize()?.starts_with(p.shared.canonicalize()?), "「ファイル」で保存先を指定し直す");
+        ensure!(
+            profile
+                .root
+                .canonicalize()?
+                .starts_with(p.shared.canonicalize()?),
+            "「ファイル」で保存先を指定し直す"
+        );
     }
     Ok(())
 }
@@ -118,16 +140,28 @@ pub(crate) fn restore(settings: &mut Settings, p: &Platform) -> Result<()> {
     // iOS can move the app container at update time. Only remap a previously
     // recorded internal Documents root. External roots require their bookmark.
     for t in &mut settings.targets {
-        if t.sharing.is_clipboard() || t.profile.tree_uri.is_some() { continue; }
+        if t.sharing.is_clipboard() || t.profile.tree_uri.is_some() {
+            continue;
+        }
         if t.profile.bookmark.is_some() {
             // Revoked roots are checked again on access. Do not prevent startup
             // or silently fall back to another, less restricted destination.
             let _ = check_access(&t.profile, p);
-        } else if let Some(relative) = t.profile.root.iter().position(|c| c=="Documents")
-            .map(|at|t.profile.root.iter().skip(at+1).collect::<PathBuf>())
-            && relative.components().all(|c| matches!(c,std::path::Component::Normal(_))) {
+        } else if let Some(relative) = t
+            .profile
+            .root
+            .iter()
+            .position(|c| c == "Documents")
+            .map(|at| t.profile.root.iter().skip(at + 1).collect::<PathBuf>())
+            && relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
             let root = p.shared.join(relative);
-            if root.canonicalize().is_ok_and(|path| path.starts_with(&p.shared) && path == root) {
+            if root
+                .canonicalize()
+                .is_ok_and(|path| path.starts_with(&p.shared) && path == root)
+            {
                 t.scope.resolved = root.clone();
                 t.profile.root = root;
             }
@@ -140,8 +174,13 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn n2k_ios_event(raw: *const c_char) {
-    if raw.is_null() { return }
-    let Ok(event) = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(raw).to_bytes() }) else {return};
+    if raw.is_null() {
+        return;
+    }
+    let Ok(event) = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(raw).to_bytes() })
+    else {
+        return;
+    };
     match event["op"].as_str() {
         Some("picked") => {
             if let Some(tx) = PICKER.lock().unwrap().take() {
@@ -159,20 +198,29 @@ unsafe extern "C" fn n2k_ios_event(raw: *const c_char) {
             }
         }
         Some("active") => {
-            ACTIVE.store(event["value"]==true, Ordering::Release);
+            ACTIVE.store(event["value"] == true, Ordering::Release);
             if ACTIVE.load(Ordering::Acquire) {
-                std::thread::spawn(|| if let Ok(e) = service::engine() {e.wake()});
+                std::thread::spawn(|| {
+                    if let Ok(e) = service::engine() {
+                        e.wake()
+                    }
+                });
             }
         }
         Some("background") => {
             std::thread::spawn(move || {
                 if let Ok(engine) = service::engine()
-                    && engine.settings().resident {
+                    && engine.settings().resident
+                {
                     engine.wake();
                     for n in 0..100 {
                         std::thread::sleep(Duration::from_secs(1));
-                        if !engine.settings().resident || ACTIVE.load(Ordering::Acquire)
-                            || (n >= 10 && engine.snapshot().1.active.is_none()) {break}
+                        if !engine.settings().resident
+                            || ACTIVE.load(Ordering::Acquire)
+                            || (n >= 10 && engine.snapshot().1.active.is_none())
+                        {
+                            break;
+                        }
                     }
                 }
                 let _ = call(json!({"op":"finished","task":event["task"]}));

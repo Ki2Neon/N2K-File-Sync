@@ -34,14 +34,33 @@ async function suggestPackage() {
   const main = $("#recommended");
   if (matches.length === 1 && targets.length === 1) {
     const link = matches[0];
-    main.href = link.href;
+    main.href = link.dataset.package === "ios" && $("#altstore") ? "#altstore" : link.href;
     main.querySelector("span").textContent = {
       "windows-x64":"Windows x64 版", "windows-arm64":"Windows ARM64 版",
-      android:"Android 版", macos:"Mac 版", ios:"iOS 版 IPA",
+      android:"Android 版", macos:"Mac 版", ios:"iOS 版を入手",
     }[link.dataset.package];
   }
 }
 suggestPackage();
+const copySource = $("#copy-source");
+if (copySource && navigator.clipboard?.writeText) {
+  copySource.hidden = false;
+  const label = copySource.querySelector("span");
+  const initialLabel = label.textContent;
+  let resetLabel;
+  copySource.addEventListener("click", async () => {
+    const source = $("#source-url");
+    try {
+      await navigator.clipboard.writeText(source.href);
+      label.textContent = "コピー済み";
+    } catch {
+      window.getSelection()?.selectAllChildren(source);
+      label.textContent = "手動でコピー";
+    }
+    clearTimeout(resetLabel);
+    resetLabel = setTimeout(() => { label.textContent = initialLabel; }, 3000);
+  });
+}
 const menu = $(".menu");
 const nav = $("#nav");
 function toggleMenu(open) {

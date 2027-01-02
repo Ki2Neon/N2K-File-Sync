@@ -31,7 +31,8 @@ PC とスマホ、または PC 同士でファイルやクリップボードを�
 <!-- downloads:end -->
 
 - **Windows・Linux**　Windows 版は未署名。Linux では Ubuntu・Debian 向けの DEB または Fedora 向けの RPM から CPU に合うものを選ぶ。
-- **macOS・iOS**　Mac 版はアドホック署名で未公証。iOS 版の IPA は未署名で、インストールには自分の Apple Account での再署名が必要。[導入時の注意](docs/distribution.md#os-ごとの注意)を確認する。
+- **macOS**　アドホック署名で未公証。[導入時の注意](docs/distribution.md#os-ごとの注意)を確認する。
+- **iOS**　iPhone・iPad で [AltStore Classic に N2K を追加する](https://ki2neon.github.io/N2K-File-Sync/#altstore)。上の表から未署名の IPA を直接入手することもできる。どちらも自分の Apple Account での再署名が必要。無料アカウントでは [7 日の期限前に署名を更新する](docs/distribution.md#altstore-classic-で-n2k-を使う)。
 - **Android**　配布用の鍵で署名済み。開発用の local 版からは上書きできない。0.4.x 以前の Android 版は、移行後の端末鍵を読み取れない。更新前に[更新時の注意](#以前の版からの更新)を確認する。
 
 ## 同期するのは、今使う分だけ

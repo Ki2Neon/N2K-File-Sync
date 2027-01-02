@@ -1,0 +1,36 @@
+{
+  "name": "N2K",
+  "website": "https://ki2neon.github.io/N2K-File-Sync/",
+  "apps": [
+    {
+      "name": "N2K",
+      "bundleIdentifier": "io.n2k.sync",
+      "developerName": "Ki2Neon",
+      "subtitle": "PC と iPhone・iPad を LAN で直接同期",
+      "localizedDescription": "ファイルの同期、写真・動画のバックアップ、クリップボードの共有に対応。クラウドや N2K アカウントは不要。クリップボードはアプリを前面にして使用。バックグラウンド同期は iOS の制限を受ける。",
+      "iconURL": "https://ki2neon.github.io/N2K-File-Sync/assets/n2k.png",
+      "tintColor": "#2364F0",
+      "category": "utilities",
+      "versions": [
+        {
+          "version": "0.7.0",
+          "buildVersion": "7001",
+          "date": "2027-01-01T14:21:05Z",
+          "downloadURL": "https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-iOS-arm64.ipa",
+          "size": 6536912,
+          "sha256": "00922aae6748a8f5b8b43a517630c2340357ffebac519d9ef04511fed7c39348",
+          "minOSVersion": "16.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "PC に表示した 2 枚の QR コードを読み取り、同期する機器を登録する。",
+          "NSLocalNetworkUsageDescription": "許可した機器と LAN で接続し、ファイルやクリップボードを直接同期する。",
+          "NSPhotoLibraryUsageDescription": "許可した写真と動画を登録先にバックアップする。容量解放を有効にした場合、保存確認後に原本の削除を確認する。"
+        }
+      }
+    }
+  ],
+  "news": []
+}

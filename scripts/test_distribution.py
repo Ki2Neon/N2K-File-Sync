@@ -1,12 +1,15 @@
 import os
 import json
+import plistlib
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 from zipfile import ZipFile
 
+import altstore
 import distribution as d
 import downloads
 import sign_android
@@ -25,6 +28,7 @@ class DistributionTest(unittest.TestCase):
             page = root / "docs/index.html"
             first = page.read_text(encoding="utf-8")
             self.assertEqual(first.count("data-package="), 2)
+            self.assertNotIn("altstore-classic://", first)
             self.assertNotIn("/n2k.exe", first)
             self.assertNotIn("releases/download/v0.6.2/", first)
             downloads.update("1.2.3", files, root)
@@ -36,9 +40,68 @@ class DistributionTest(unittest.TestCase):
                 for name in full:
                     self.assertIn("/v2.0.1/" + name, text)
             self.assertEqual(page.read_text(encoding="utf-8").count("data-package="), 9)
+            self.assertIn("altstore-classic://source?url=" + quote(altstore.SOURCE_URL, safe=""),
+                          page.read_text(encoding="utf-8"))
             self.assertNotIn(d.DEVICE_NOTICE["0.7.0"], page.read_text(encoding="utf-8"))
             downloads.update("0.7.0", [d.filename(t, "0.7.0") for t in d.TARGETS], root)
             self.assertIn(d.DEVICE_NOTICE["0.7.0"], page.read_text(encoding="utf-8"))
+
+    def test_altstore_uses_ipa_metadata_and_preserves_version_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source.json"
+            ipa = Path(tmp) / "N2K.ipa"
+            date = "2027-01-01T14:21:05Z"
+            privacy = {"NSCameraUsageDescription": "登録用の QR コードを読む。"}
+
+            def pack(ver, build):
+                info = dict(privacy, CFBundleIdentifier="io.n2k.sync", CFBundleShortVersionString=ver,
+                            CFBundleVersion=build, MinimumOSVersion="16.0")
+                with ZipFile(ipa, "w") as z:
+                    z.writestr("Payload/N2K.app/N2K", bytes(101000))
+                    z.writestr("Payload/N2K.app/Info.plist", plistlib.dumps(info))
+
+            pack("0.7.0", "7001")
+            altstore.update(path, ipa, "0.7.0", date)
+            old = json.loads(path.read_bytes())["apps"][0]["versions"][0]
+            self.assertEqual(old["buildVersion"], "7001")
+            self.assertEqual(old["sha256"], d.sha256(ipa))
+            self.assertEqual(old["size"], ipa.stat().st_size)
+            self.assertEqual(old["date"], date)
+            self.assertEqual(old["minOSVersion"], "16.0")
+            self.assertTrue(old["downloadURL"].endswith("/v0.7.0/N2K-0.7.0-iOS-arm64.ipa"))
+            with self.assertRaisesRegex(ValueError, "IPA identity"):
+                altstore.update(path, ipa, "0.7.1", date)
+            pack("0.7.1", "7002")
+            altstore.update(path, ipa, "0.7.1", date)
+            expected = path.read_bytes()
+            altstore.update(path, ipa, "0.7.1", date)
+            app, = json.loads(expected)["apps"]
+            self.assertEqual(app["bundleIdentifier"], "io.n2k.sync")
+            self.assertEqual(app["appPermissions"], {"entitlements": [], "privacy": privacy})
+            self.assertEqual(app["versions"][0]["version"], "0.7.1")
+            self.assertEqual(app["versions"][1:], [old])
+            pack("0.7.1", "7003")
+            with self.assertRaisesRegex(ValueError, "replace"):
+                altstore.update(path, ipa, "0.7.1", date)
+            pack("0.7.0", "7001")
+            with self.assertRaisesRegex(ValueError, "roll back"):
+                altstore.update(path, ipa, "0.7.0", date)
+            self.assertEqual(path.read_bytes(), expected)
+
+    @patch.dict(os.environ, {"GITHUB_SHA": "abc", "BUILD_DIGESTS": '{"ios":"wrong"}'})
+    def test_altstore_only_uses_the_public_tag_and_original_build(self):
+        release = {"draft": False, "prerelease": False, "tag_name": "v" + d.version(), "target_commitish": "abc",
+                   "published_at": "2027-01-01T14:21:05Z", "assets": [{"name": d.filename("ios")}]}
+        for edit in ({"draft": True}, {"prerelease": True}, {"target_commitish": "def"}, {"tag_name": "v0.0.0"}):
+            with patch.object(d, "api", return_value={**release, **edit}), self.assertRaisesRegex(ValueError, "public"):
+                altstore.publish_source(None)
+
+        def collect(directory, release, names):
+            (directory / names[0]).write_bytes(b"changed")
+
+        with patch.object(d, "api", return_value=release), patch.object(d, "collect", side_effect=collect), \
+                self.assertRaisesRegex(ValueError, "differs from ios build"):
+            altstore.publish_source(None)
 
     def test_device_qa_deferral_only_for_the_seven_launch_packages(self):
         last = {"tag_name": "v0.6.3", "assets": [{"name": d.filename(t, "0.6.3")}

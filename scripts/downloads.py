@@ -1,6 +1,9 @@
 """Generate static, JS-optional download links, including for old browsers."""
 import re
 from pathlib import Path
+from urllib.parse import quote
+
+from altstore import SOURCE_URL
 from distribution import DEVICE_NOTICE, REPO, TARGETS, filename, require, VERSION_PATTERN
 
 PORTAL = "https://github.com/" + REPO
@@ -26,6 +29,21 @@ def replace(text, fragment):
     return before + start + "\n" + fragment + "\n" + end + after
 
 
+def ios_options(ipa):
+    add = "altstore-classic://source?url=" + quote(SOURCE_URL, safe="")
+    return f"""      <div id="altstore" role="group" aria-label="iOS 版のインストール">
+        <div class="ios-actions">
+          {ipa}
+          <a class="source-add" href="{add}"><svg><use href="#plus"/></svg>AltStore Classic に追加</a>
+        </div>
+        <p>PC で AltServer を起動し、同じ Wi-Fi か USB で接続。無料署名は 7 日間有効。<a href="{PORTAL}/blob/main/docs/distribution.md#altstore-classic-で-n2k-を使う">導入・更新手順 <svg><use href="#external"/></svg></a></p>
+        <div class="source-url">
+          <a id="source-url" href="{SOURCE_URL}">{SOURCE_URL}</a>
+          <button type="button" id="copy-source" hidden><svg aria-hidden="true"><use href="#clipboard-icon"/></svg><span aria-live="polite">ソース URL をコピー</span></button>
+        </div>
+      </div>"""
+
+
 def update(ver, files, base=Path(".")):
     require(re.fullmatch(VERSION_PATTERN, ver), "Invalid download version")
     targets = {t: filename(t, ver) for t in TARGETS}
@@ -41,9 +59,10 @@ def update(ver, files, base=Path(".")):
             continue
         label, subtitle, ext, icon = DETAIL[key]
         md.append(f"| **[{label} {ver} · {ext}]({url}{name})** | {subtitle} |")
-        html.append(f'      <a class="package" data-package="{key}" href="{url}{name}">'
-                    f'<svg><use href="#{icon}"/></svg><span><strong>{label}</strong>'
-                    f'<span>{subtitle}</span></span><b>{ext}<svg><use href="#download-icon"/></svg></b></a>')
+        link = (f'<a class="package" data-package="{key}" href="{url}{name}">'
+                f'<svg><use href="#{icon}"/></svg><span><strong>{label}</strong>'
+                f'<span>{subtitle}</span></span><b>{ext}<svg><use href="#download-icon"/></svg></b></a>')
+        html.append(ios_options(link) if key == "ios" else "      " + link)
     md.extend(["", f"[SHA-256]({url}SHA256SUMS.txt) ・ [インストール手順と OS ごとの制限](docs/distribution.md) ・ "
                "[検証記録](docs/verification.md) ・ [ソースからビルド](#ソースからビルド)"])
     html.extend(['    </div>', '    <div class="links">'

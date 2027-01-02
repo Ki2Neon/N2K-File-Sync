@@ -18,13 +18,14 @@
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" type="image/png" href="assets/n2k.png">
   <link rel="apple-touch-icon" href="assets/n2k.png">
-  <link rel="stylesheet" href="style.css?v=0.7.0">
-  <script src="app.js?v=0.7.0" defer></script>
+  <link rel="stylesheet" href="style.css?v=0.7.0&amp;rev=2">
+  <script src="app.js?v=0.7.0&amp;rev=2" defer></script>
 </head>
 <body>
 <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <symbol id="download-icon" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></symbol>
   <symbol id="external" viewBox="0 0 24 24"><path d="m5 19 14-14M6 5h13v13"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
   <symbol id="win" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M1 1h10.2v10.2H1zm11.8 0H23v10.2H12.8zM1 12.8h10.2V23H1zm11.8 0H23V23H12.8z"/></symbol>
   <symbol id="android" viewBox="0 0 24 24"><path stroke-width="1.2" d="m5 4 3 5m11-5-3 5"/><path fill="currentColor" stroke="none" fill-rule="evenodd" d="M0 18.5a12 11.5 0 0 1 24 0H0Zm7.3-5a1.05 1.05 0 1 0-2.1 0 1.05 1.05 0 0 0 2.1 0Zm11.5 0a1.05 1.05 0 1 0-2.1 0 1.05 1.05 0 0 0 2.1 0Z"/></symbol>
   <symbol id="sync" viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 15-5l3 3m0-6v6h-6M21 13a9 9 0 0 1-15 5l-3-3m0 6v-6h6"/></symbol>
@@ -263,7 +264,17 @@
       <a class="package" data-package="rpm-arm64" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-Linux-aarch64.rpm"><svg><use href="#screen"/></svg><span><strong>Fedora</strong><span>ARM64 · サポート期間内の OS</span></span><b>RPM<svg><use href="#download-icon"/></svg></b></a>
       <a class="package" data-package="macos" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-macOS-Universal.dmg"><svg><use href="#screen"/></svg><span><strong>macOS</strong><span>13+ · Intel / Apple Silicon</span></span><b>DMG<svg><use href="#download-icon"/></svg></b></a>
       <a class="package" data-package="android" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-Android.apk"><svg><use href="#android"/></svg><span><strong>Android</strong><span>11+ · arm64-v8a / x86_64</span></span><b>APK<svg><use href="#download-icon"/></svg></b></a>
-      <a class="package" data-package="ios" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-iOS-arm64.ipa"><svg><use href="#phone"/></svg><span><strong>iOS</strong><span>16+ · ARM64 · 再署名が必要</span></span><b>IPA<svg><use href="#download-icon"/></svg></b></a>
+      <div id="altstore" role="group" aria-label="iOS 版のインストール">
+        <div class="ios-actions">
+          <a class="package" data-package="ios" href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/N2K-0.7.0-iOS-arm64.ipa"><svg><use href="#phone"/></svg><span><strong>iOS</strong><span>16+ · ARM64 · 再署名が必要</span></span><b>IPA<svg><use href="#download-icon"/></svg></b></a>
+          <a class="source-add" href="altstore-classic://source?url=https%3A%2F%2Fki2neon.github.io%2FN2K-File-Sync%2Fsource.json"><svg><use href="#plus"/></svg>AltStore Classic に追加</a>
+        </div>
+        <p>PC で AltServer を起動し、同じ Wi-Fi か USB で接続。無料署名は 7 日間有効。<a href="https://github.com/Ki2Neon/N2K-File-Sync/blob/main/docs/distribution.md#altstore-classic-で-n2k-を使う">導入・更新手順 <svg><use href="#external"/></svg></a></p>
+        <div class="source-url">
+          <a id="source-url" href="https://ki2neon.github.io/N2K-File-Sync/source.json">https://ki2neon.github.io/N2K-File-Sync/source.json</a>
+          <button type="button" id="copy-source" hidden><svg aria-hidden="true"><use href="#clipboard-icon"/></svg><span aria-live="polite">ソース URL をコピー</span></button>
+        </div>
+      </div>
     </div>
     <div class="links"><a href="https://github.com/Ki2Neon/N2K-File-Sync/blob/main/docs/distribution.md">導入手順と制限</a><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases/download/v0.7.0/SHA256SUMS.txt">SHA-256</a><a href="https://github.com/Ki2Neon/N2K-File-Sync/releases">すべてのリリース <svg><use href="#external"/></svg></a></div>
     <p class="fine">Windows ARM64、Linux 全 4 種、macOS、iOS は実機未検証。<br>Windows 版は未署名。WebView2 と Visual C++ ランタイムが必要。<br>Android 版は配布用署名済み。開発版からの上書きはできない。<br>Mac 版は未公証。DMG から「アプリケーション」にコピー。<br>iOS 版はサイドローディング用。インストールには利用者の署名が必要。<br><a href="https://github.com/Ki2Neon/N2K-File-Sync#以前の版からの更新">更新時の注意</a></p>
